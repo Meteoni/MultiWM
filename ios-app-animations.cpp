@@ -70,6 +70,9 @@ one of their windows animates.
   (Windows Animations, Mobile Open Animation) to avoid double animations.
 - UWP apps (Settings, Calculator, ...) have their own system animations and
   are left alone.
+- With **MultiWM**, opening and restored windows are tiled while they animate,
+  so the animation ends in the window's tile and the other windows make room
+  at the same time. With **MultiWM Companion** too, it starts there.
 */
 // ==/WindhawkModReadme==
 
@@ -214,12 +217,17 @@ static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
   Slot* a = ClaimSlot(h, kind, s);
   if (!a) return nullptr;
   a->hookIcon = HookIcon(h);
+  // Marked before the cloak, so a window manager reacting to the cloak or the
+  // show already sees the mark. RestoreTargetCloak clears it.
+  MarkAnimationCloak(h);
   if (GetCloakedFlags(h) & DWM_CLOAKED_APP) {
     // Chromium and friends cloak their window until the first frame; their
     // own uncloak becomes our ready signal.
     a->appCloak.store(1);
   } else if (SetCloak(h, true)) {
     a->cloakedByUs.store(true);
+  } else {
+    ClearAnimationCloak(h);
   }
   SetTransitionsDisabled(h, true);
   return a;

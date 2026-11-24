@@ -162,13 +162,16 @@ static void UnrefSlot(Slot* a) {
 }
 
 // Puts the window back the way the app wants it: visible unless the app asked
-// for its own cloak while we held ours.
+// for its own cloak while we held ours. Every opening or restoring window's
+// cloak ends here, so the window manager mark (MarkAnimationCloak) goes too,
+// after the uncloak: a window the app keeps cloaked then reads as hidden.
 static void RestoreTargetCloak(Slot* a) {
   HWND h = a->target;
   if (!h || !IsWindow(h)) return;
   const int app = a->appCloak.load();
   if (a->cloakedByUs.load() || app != -1) SetCloak(h, app == 1);
   a->cloakedByUs.store(false);
+  ClearAnimationCloak(h);
 }
 
 static DWORD WINAPI AnimThreadProc(void*);

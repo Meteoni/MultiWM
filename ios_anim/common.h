@@ -111,6 +111,22 @@ static void SetTransitionsDisabled(HWND hwnd, bool disabled) {
   g_origDwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &v, sizeof(v));
 }
 
+// Tells window managers that the cloak on an opening or restoring window is
+// only this animation's, so they lay the window out as shown rather than
+// waiting for it to appear: MultiWM tiles it at once, and the animation, which
+// follows the window's frame, ends in its tile. The value is the tick count
+// when the mark was set, never 0; MultiWM ignores a mark older than 10 seconds.
+static const wchar_t kAnimationCloakProperty[] = L"MultiWM.AnimationCloak";
+
+static void MarkAnimationCloak(HWND hwnd) {
+  const DWORD now = GetTickCount();
+  SetPropW(hwnd, kAnimationCloakProperty, (HANDLE)(ULONG_PTR)(now ? now : 1));
+}
+
+static void ClearAnimationCloak(HWND hwnd) {
+  RemovePropW(hwnd, kAnimationCloakProperty);
+}
+
 static DWORD GetCloakedFlags(HWND hwnd) {
   DWORD v = 0;
   if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &v, sizeof(v)))) return 0;
