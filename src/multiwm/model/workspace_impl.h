@@ -381,6 +381,10 @@ bool Workspace::ActivateTiled(HWND hwnd) {
     record->pendingDefaultFloatingCenter = false;
     changed = true;
   }
+  if (record->pendingFloatingPlacement) {
+    record->pendingFloatingPlacement.reset();
+    changed = true;
+  }
   if (record->state != ManageState::Tiled || record->hasSavedSlot ||
       record->suspensionReason != SuspensionReason::None) {
     record->state = ManageState::Tiled;
@@ -925,6 +929,9 @@ bool Workspace::Restore(HWND hwnd) {
   record->suspensionReason = SuspensionReason::None;
   record->savedSlot = {};
   record->hasSavedSlot = false;
+  // It may have been suspended before this workspace entered the Floating
+  // layout, so it missed that layout's restore of remembered frames.
+  if (layout_ == TileLayout::Floating) record->pendingFloatingPlacement = Placement::FloatingPlacementHint{};
   SyncLayoutState();
   DebugValidateMutation(L"Workspace::Restore");
   return true;
@@ -950,6 +957,7 @@ bool Workspace::Float(HWND hwnd) {
   record->state = ManageState::Floating;
   record->settling = false;
   record->pendingDefaultFloatingCenter = false;
+  record->pendingFloatingPlacement.reset();
   record->suspensionReason = SuspensionReason::None;
   record->savedSlot = {};
   record->hasSavedSlot = false;
@@ -1070,6 +1078,9 @@ void Workspace::AdmitMigrated(WindowRecord record, HWND anchor) {
     // receives the first opportunity to find a viable destination slot.
     record.tilingGeneration = NextTilingGeneration();
     record.settling = true;
+    // A floating placement it waited for belonged to the source's Floating
+    // layout; the destination decides its frame afresh.
+    record.pendingFloatingPlacement.reset();
   }
   Forget(hwnd);
 
@@ -1170,6 +1181,12 @@ void Workspace::SetLayout(TileLayout layout) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SetLayout");
   if (layout_ == layout) return;
 
+  if (layout_ == TileLayout::Floating) {
+    // Tiling places these windows afresh; per-window floats keep theirs.
+    for (auto& [hwnd, record] : records_) {
+      if (record.state != ManageState::Floating) record.pendingFloatingPlacement.reset();
+    }
+  }
   RememberCurrentLayoutGeometry();
   layout_ = layout;
   inheritedSlotWeights_.clear();
@@ -1462,6 +1479,34 @@ bool Workspace::ClearDefaultFloatingCenter(HWND hwnd) {
   record->pendingDefaultFloatingCenter = false;
   DebugValidateMutation(L"Workspace::ClearDefaultFloatingCenter");
   return true;
+}
+
+bool Workspace::AwaitFloatingPlacement(HWND hwnd, const Placement::FloatingPlacementHint& hint) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::AwaitFloatingPlacement");
+  WindowRecord* record = FindMutable(hwnd);
+  if (!record || layout_ != TileLayout::Floating || record->state == ManageState::Floating) return false;
+  record->pendingFloatingPlacement = hint;
+  DebugValidateMutation(L"Workspace::AwaitFloatingPlacement");
+  return true;
+}
+
+bool Workspace::ClearPendingFloatingPlacement(HWND hwnd) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::ClearPendingFloatingPlacement");
+  WindowRecord* record = FindMutable(hwnd);
+  if (!record || !record->pendingFloatingPlacement) return false;
+  record->pendingFloatingPlacement.reset();
+  DebugValidateMutation(L"Workspace::ClearPendingFloatingPlacement");
+  return true;
+}
+
+std::vector<HWND> Workspace::WindowsAwaitingFloatingPlacement() const {
+  std::vector<HWND> waiting;
+  if (layout_ != TileLayout::Floating) return waiting;
+  for (HWND hwnd : windows_) {
+    const WindowRecord* record = Find(hwnd);
+    if (record && record->pendingFloatingPlacement) waiting.push_back(hwnd);
+  }
+  return waiting;
 }
 
 bool Workspace::EnforceAlwaysFloating(HWND hwnd) {

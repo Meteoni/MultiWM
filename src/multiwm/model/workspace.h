@@ -180,6 +180,11 @@ struct WindowRecord {
   // Default-floating admission can precede a usable restored rectangle. Retain
   // the centering request until discovery can place the restored HWND.
   bool pendingDefaultFloatingCenter = false;
+  // A floating placement this window is waiting for: it became a member of the
+  // Floating layout (it arrived from a tiled layout, or was restored) and still
+  // holds a frame that isn't its own. Arrangement applies it once the window can
+  // be placed, so a window still cloaked or on an inactive desktop gets it later.
+  std::optional<Placement::FloatingPlacementHint> pendingFloatingPlacement;
   // Set by an Always-floating rule. The policy is retained on the record so a
   // title change cannot make an explicitly protected window tileable by accident.
   bool alwaysFloating = false;
@@ -337,6 +342,7 @@ class Workspace {
 
   // Switches layout. Remembered geometry for the new layout family is reused if
   // the tiled windows are unchanged since it was saved. No-op if already active.
+  // Leaving the Floating layout drops the floating placements its members wait for.
   void SetLayout(TileLayout layout);
   // Moves to the layout after the current one in `cycle` (wrapping; the first
   // entry if the current layout is not listed). False if `cycle` is empty or
@@ -366,6 +372,15 @@ class Workspace {
   bool MarkSettled(HWND hwnd);
   // Clears the request to center a default-floating window once it is placed.
   bool ClearDefaultFloatingCenter(HWND hwnd);
+  // Records that a tiled or suspended member of the Floating layout waits for
+  // `hint` (see WindowRecord::pendingFloatingPlacement). False in another layout
+  // or for a per-window float.
+  bool AwaitFloatingPlacement(HWND hwnd, const Placement::FloatingPlacementHint& hint);
+  // Drops the floating placement `hwnd` waits for: it was placed, or the user
+  // put the window somewhere. False when there was none.
+  bool ClearPendingFloatingPlacement(HWND hwnd);
+  // Tiled members of the Floating layout waiting for a floating placement.
+  std::vector<HWND> WindowsAwaitingFloatingPlacement() const;
   // Applies an Always-floating rule: marks the record and floats it if needed.
   bool EnforceAlwaysFloating(HWND hwnd);
 
@@ -421,7 +436,8 @@ class Workspace {
   bool Suspend(HWND hwnd, SuspensionReason reason);
   // Returns a suspended window to its saved slot with its saved weight, and marks
   // it as settling again (except in the Floating layout) so arrangement may move
-  // it if that slot no longer fits.
+  // it if that slot no longer fits. In the Floating layout it waits for its
+  // remembered floating frame instead (AwaitFloatingPlacement).
   bool Restore(HWND hwnd);
   // Makes a window Floating and closes the gap it leaves. False if already
   // floating or unknown.
@@ -438,6 +454,7 @@ class Workspace {
   bool ExtractForMigration(HWND hwnd, WindowRecord* outRecord);
   // Tiled arrivals use the same insertion as admission: after a tiled `anchor`
   // or at the end. Suspended arrivals reserve that slot; floating stays floating.
+  // A tiled or suspended arrival drops any floating placement it was waiting for.
   void AdmitMigrated(WindowRecord record, HWND anchor = nullptr);
   // Copies remembered floating frames from `source` for windows known here.
   void MergeRememberedFloatingGeometryFrom(const Workspace& source);
@@ -703,6 +720,8 @@ class WorkspaceRepository {
   bool IsTiled(HWND hwnd) const;
   // True when some owning workspace holds `hwnd` suspended because it is maximized.
   bool IsSuspendedMaximized(HWND hwnd) const;
+  // The owning workspaces in which `hwnd` waits for a floating placement.
+  std::vector<DesktopMonitorKey> OwnersAwaitingFloatingPlacement(HWND hwnd) const;
   // Workspaces with a record for `hwnd`. Normally zero or one; more than one
   // means ownership needs repair (Reconcile::EnsureUniqueWindowOwnership).
   std::vector<DesktopMonitorKey> OwnersOf(HWND hwnd) const;

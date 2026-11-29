@@ -1,0 +1,8 @@
+# A floating placement waits on the record until arrangement can apply it
+
+When a window becomes a member of the Floating layout by moving in from a tiled layout or by being restored, MultiWM records the floating placement the window waits for on its record (`WindowRecord::pendingFloatingPlacement`), and `ArrangeWorkspace` applies it once the window can be placed (`Placement::PlaceWindowsAwaitingFloatingPlacement`). The change itself never places the window. Placing it right then fails when the window can't be placed yet, and nothing tried again, because arranging a Floating-layout workspace places no window: a desktop move is reconciled before the switch that follows it whenever that switch takes longer than the settle delay (Explorer's animated switch takes about 60 ms to commit), and the window, still cloaked on its old desktop, kept the tile from its old desktop. Tiled layouts never had this problem because arrangement recomputes every tile each time it runs; this gives Floating-layout members the same footing. A placement that still can't be applied (the window is cloaked, suspended or hung) waits for the next arrangement, which the window's own next event triggers in the settled pass, so nothing polls.
+
+## Considered Options
+
+- **Place at the change, and retry only when the placement is refused**: keeps a second path for the same intent, and every change that makes a window a Floating member would need its own retry.
+- **Have arrangement of the Floating layout restore every member's remembered frame**: would undo every frame the user or the app chose since, so the layout would no longer float.

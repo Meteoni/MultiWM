@@ -1121,6 +1121,9 @@ static void ArrangeWorkspace(
   context.mayRebuildBspTree = mayRebuildBspTree;
   EnforceAutomaticWindowLimit(key, workspace, monitor, context.localFloats);
   DropStaleLayoutMutation(key, workspace, L"before arrangement");
+  // Floating-layout members get a floating placement they wait for here, now
+  // their desktop is active; the Floating branch below saves the workspace.
+  PlaceWindowsAwaitingFloatingPlacement(key, workspace);
   // Native reports are cached between arrangements. The first pass below probes
   // missing/stale reports and settling windows before geometry is solved.
   const size_t maxPasses = workspace.ActiveCount() * 5 + 8;

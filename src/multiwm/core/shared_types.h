@@ -335,6 +335,29 @@ struct FloatingDefaultSize {
   LONG height = 640;
 };
 
+namespace Placement {
+// Where Placement::PlaceFloatingWindowByHint (placement/floating.h) should put a
+// window that becomes floating. Here rather than in placement/, because a window
+// record can hold one it waits for (WindowRecord::pendingFloatingPlacement).
+enum class FloatingPlacementIntent {
+  PassiveRestore,          // Reuse the remembered floating frame when it is on this monitor.
+  PreserveAnchor,          // Keep the window centered on `anchor` (where the user dropped it).
+  CenterWithFloatingSize,  // Center on the workspace at the remembered/default floating size.
+  NewWindowCenter,         // Center at the size a new floating window gets (rules apply).
+                           // Also what Reset Window Size does to a floating window.
+  RuleFloatedCenter,       // A window a floating rule admitted: centered at its own size, or
+                           // at the size its override_size rule names (Automatic mode).
+                           // Does nothing if the frame is unknown.
+  FailureCenter,           // Fallback after a failed tile: back to the remembered floating
+                           // frame, as PassiveRestore; without one (a new window), like
+                           // NewWindowCenter, but rules that preserve the app's size are ignored.
+};
+struct FloatingPlacementHint {
+  FloatingPlacementIntent intent = FloatingPlacementIntent::PassiveRestore;
+  POINT anchor{};  // Physical screen pixels; used only by PreserveAnchor.
+};
+}  // namespace Placement
+
 enum class RuleMonitor { Any, Primary, NonPrimary, Specific };
 
 struct WindowRule {

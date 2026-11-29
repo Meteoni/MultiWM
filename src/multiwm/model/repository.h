@@ -95,6 +95,20 @@ bool WorkspaceRepository::IsSuspendedMaximized(HWND hwnd) const {
   return false;
 }
 
+std::vector<DesktopMonitorKey> WorkspaceRepository::OwnersAwaitingFloatingPlacement(HWND hwnd) const {
+  std::vector<DesktopMonitorKey> owners;
+  if (!hwnd) return owners;
+  auto ownersIt = ownersByWindow_.find(hwnd);
+  if (ownersIt == ownersByWindow_.end()) return owners;
+  for (const auto& key : ownersIt->second) {
+    auto stateIt = states_.find(key);
+    if (stateIt == states_.end()) continue;
+    const WindowRecord* record = stateIt->second.Find(hwnd);
+    if (record && record->pendingFloatingPlacement) owners.push_back(key);
+  }
+  return owners;
+}
+
 std::vector<DesktopMonitorKey> WorkspaceRepository::OwnersOf(HWND hwnd) const {
   if (!hwnd) return {};
   auto it = ownersByWindow_.find(hwnd);

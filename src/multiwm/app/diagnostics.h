@@ -544,6 +544,11 @@ static DiagnosticRecordAudit DiagnosticDumpWindowRecord(
   } else {
     report.Line(L"      floatingGeometry=none");
   }
+  if (record.pendingFloatingPlacement) {
+    report.Line(L"      awaitingFloatingPlacement: intent=%d anchor=(%ld,%ld)",
+                static_cast<int>(record.pendingFloatingPlacement->intent),
+                record.pendingFloatingPlacement->anchor.x, record.pendingFloatingPlacement->anchor.y);
+  }
 
   if (record.hasSavedSlot) {
     report.Line(

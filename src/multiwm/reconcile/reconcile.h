@@ -477,12 +477,13 @@ static bool MigrateManagedWindow(
     // when the completed user gesture supplies an explicit anchor.
     if (RuntimeLifecycle::IsAutomaticMode() ||
         hint.intent == Placement::FloatingPlacementIntent::PreserveAnchor) {
-      const bool repaired = Placement::PlaceFloatingWindowByHint(targetKey, target, hwnd, hint);
-      if (repaired && hint.intent == Placement::FloatingPlacementIntent::PreserveAnchor) {
-        // The completed gesture has already served as migration context. Clear it
-        // so a deferred desktop migration cannot leave an old drag sample behind.
-        Gestures::ClearMoveSizeSamples(hwnd);
-      }
+      // Arrangement places it. A desktop move can be reconciled before the
+      // switch that follows it, while the window is still cloaked and its
+      // desktop inactive, so placing it here could be refused for good.
+      target.AwaitFloatingPlacement(hwnd, hint);
+      // The hint holds the drop point now. Clear the gesture so a deferred
+      // desktop migration cannot leave an old drag sample behind.
+      if (hint.intent == Placement::FloatingPlacementIntent::PreserveAnchor) Gestures::ClearMoveSizeSamples(hwnd);
     }
   }
 
@@ -684,7 +685,6 @@ static void ReconcileWindowParticipation(
         EffectiveSuspensionReason(ownerKey, workspace, hwnd, record->state, physicalReason);
 
     bool changed = false;
-    bool restoredIntoFloatingLayout = false;
     const bool settlingBeforeSuspension =
         record->state == ManageState::Tiled &&
         record->settling;
@@ -716,10 +716,9 @@ static void ReconcileWindowParticipation(
           continue;
         }
         g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
-        const bool restored = workspace.Restore(hwnd);
-        changed |= restored;
-        restoredIntoFloatingLayout =
-            restored && workspace.Layout() == TileLayout::Floating;
+        // In the Floating layout it now waits for its floating frame, which
+        // arranging its workspace applies.
+        changed |= workspace.Restore(hwnd);
       } else {
         if (workspace.Suspend(hwnd, reason)) {
           changed = true;
@@ -728,13 +727,6 @@ static void ReconcileWindowParticipation(
     }
 
     if (changed) {
-      // A member that was suspended while its workspace entered Floating missed
-      // the layout-transition restore. Apply the same passive remembered-geometry
-      // policy when it becomes active again.
-      if (restoredIntoFloatingLayout) {
-        Placement::PlaceFloatingWindowByHint(
-            ownerKey, workspace, hwnd, Placement::FloatingPlacementHint{});
-      }
       g_workspaces.Save(ownerKey, workspace);
       if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
     }
@@ -1374,6 +1366,15 @@ static void ReconcileSettledKnownWindows(
     ReconcileKnownWindows(ReconcileScope::Desktop, changedKeys, hwnd);
   }
   ReconcileKnownWindows(ReconcileScope::Participation, changedKeys);
+  // A dirty window still waiting for a floating placement (it was cloaked when
+  // its workspace was last arranged, say) may be placeable now. Arranging its
+  // workspace tries again; its own events are the retries, so nothing polls.
+  if (!changedKeys) return;
+  for (HWND hwnd : dirtyWindows) {
+    for (const auto& key : g_workspaces.OwnersAwaitingFloatingPlacement(hwnd)) {
+      AddUniqueWorkspaceKey(*changedKeys, key);
+    }
+  }
 }
 
 // After a lifecycle burst settles, reconcile tracked-window physical and desktop

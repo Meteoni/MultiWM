@@ -719,11 +719,12 @@ void ApplyUserMoveSize(HWND hwnd) {
   if (directRecord &&
       (state.Layout() == TileLayout::Floating ||
        directRecord->state == ManageState::Floating)) {
-    if (Placement::RememberCurrentFloatingGeometry(key, state, hwnd)) {
-      g_workspaces.Save(key, state);
-      if (gesture.intent != MoveSizeIntent::None) {
-        ++Diagnostics::g_runtime.counters.floatingGeometryUserUpdates;
-      }
+    // Where the user put it wins over a floating placement it still waits for.
+    const bool released = state.ClearPendingFloatingPlacement(hwnd);
+    const bool remembered = Placement::RememberCurrentFloatingGeometry(key, state, hwnd);
+    if (released || remembered) g_workspaces.Save(key, state);
+    if (remembered && gesture.intent != MoveSizeIntent::None) {
+      ++Diagnostics::g_runtime.counters.floatingGeometryUserUpdates;
     }
     return;
   }

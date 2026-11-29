@@ -759,6 +759,21 @@ class FloatingWindowFixture {
   // The desktop Windows reports for every test window (GUID_NULL: none yet).
   void SetWindowDesktop(const GUID& desktop) { windows_.desktop = desktop; }
 
+  // Switches the fake current desktop and has MultiWM observe the switch, as
+  // the native notification does. No switch toasts are left queued.
+  void SwitchToDesktop(const GUID& desktop) {
+    manager_.desktop.id = desktop;
+    Reconcile::ObserveCurrentDesktop(desktop, true);
+    g_wm.desktop.pendingSwitchToasts = false;
+  }
+
+  // DWM-cloaks or uncloaks `window`, as a desktop switch does to it.
+  void Cloak(HWND window, bool cloaked) {
+    const BOOL value = cloaked ? TRUE : FALSE;
+    check_(SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_CLOAK, &value, sizeof(value))),
+           cloaked ? "cloak the test window" : "uncloak the test window");
+  }
+
   DesktopMonitorKey key;
   Platform::Monitors::WorkspaceMetrics metrics;
   RECT workArea{};
@@ -2724,13 +2739,146 @@ static void RunHiddenArrivalTests() {
   Reconcile::ForgetManagedWindow(hwnd);
   f.SetWindowDesktop(f.key.desktopId);
   g_workspaces.Save(f.key, source);
+  changed.clear();
   Reconcile::ReconcileSettledKnownWindows(dirty, false, &changed);
+  for (const auto& key : changed) Placement::ArrangeWorkspace(key);  // As the settled pass does.
   check(stateIn(f.key) == ManageState::Tiled && repairs() == repairsBefore + 1 &&
             Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), floatingFrame, 0),
         "shown on its own desktop it returns to its floating frame");
   g_workspaces.Save(arrival, Workspace{});
   g_wm.lifecycle.dirtyWindows.clear();
   std::printf("Passed %u hidden arrival checks.\n", check.passed);
+}
+
+// A tiled window that moves to a Floating-layout desktop goes back to its
+// floating frame. A switch that follows the move can be noticed only after the
+// move: the window is still cloaked then and its desktop isn't active yet, so
+// the frame must still be applied once the window can be placed. One invisible
+// test window on fake desktops; arrangement runs as the settled pass runs it.
+static void RunFloatingArrivalTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  g_wm.managementMode = ManagementMode::Automatic;
+  f.Seed(TileLayout::Floating);
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::CenterWithFloatingSize), "give it a floating frame");
+  FloatingWindowFixture::ClearLeases();
+  const RECT floatingFrame = FloatingWindowFixture::Frame(hwnd);
+  const DesktopMonitorKey floatingKey = f.key;
+  DesktopMonitorKey bspKey = f.key;
+  bspKey.desktopId.Data1 = 0xB5B;
+
+  Workspace floating = f.Load();
+  WindowRecord record;
+  check(floating.ExtractForMigration(hwnd, &record), "take it out of the Floating workspace");
+  g_workspaces.Save(floatingKey, floating);
+
+  auto ownerState = [&](const DesktopMonitorKey& key) {
+    Workspace workspace;
+    const WindowRecord* found = g_workspaces.Load(key, &workspace) ? workspace.Find(hwnd) : nullptr;
+    return found ? std::optional<ManageState>(found->state) : std::nullopt;
+  };
+  auto awaiting = [&](const DesktopMonitorKey& key) {
+    Workspace workspace;
+    const WindowRecord* found = g_workspaces.Load(key, &workspace) ? workspace.Find(hwnd) : nullptr;
+    return found && found->pendingFloatingPlacement.has_value();
+  };
+  auto at = [&](const RECT& frame) { return Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), frame, 0); };
+  auto arrange = [](const std::vector<DesktopMonitorKey>& keys) {
+    for (const auto& key : keys) Placement::ArrangeWorkspace(key);
+  };
+  // It was moved to a BSP desktop, followed there, and tiled at `tileFrame`.
+  const RECT tileFrame{f.workArea.left + 40, f.workArea.top + 40, f.workArea.left + 540, f.workArea.top + 390};
+  auto tileOnBsp = [&] {
+    Reconcile::ForgetManagedWindow(hwnd);
+    f.Cloak(hwnd, false);
+    Workspace bsp;
+    bsp.SetLayout(TileLayout::Bsp);
+    bsp.AdmitMigrated(record);
+    bsp.MarkSettled(hwnd);
+    g_workspaces.Save(bspKey, bsp);
+    f.SetWindowDesktop(bspKey.desktopId);
+    f.SwitchToDesktop(bspKey.desktopId);
+    FloatingWindowFixture::AppMove(hwnd, tileFrame.left, tileFrame.top, tileFrame.right - tileFrame.left,
+                                   tileFrame.bottom - tileFrame.top);
+    check(at(tileFrame), "the window sits on its BSP tile");
+  };
+  // Moved back while the BSP desktop is current. The settled pass sees the move
+  // before the switch that follows it, as when that switch is animated.
+  std::vector<DesktopMonitorKey> changed;
+  auto moveBackCloaked = [&] {
+    changed.clear();
+    f.Cloak(hwnd, true);
+    f.SetWindowDesktop(floatingKey.desktopId);
+    Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Desktop, &changed, hwnd);
+    arrange(changed);
+  };
+
+  tileOnBsp();
+  moveBackCloaked();
+  check(ownerState(floatingKey) == ManageState::Tiled && !ownerState(bspKey),
+        "the move is reconciled: it belongs to the Floating workspace again");
+  check(at(tileFrame) && awaiting(floatingKey),
+        "while cloaked on the old desktop it stays where it is, waiting for its floating frame");
+  f.Cloak(hwnd, false);
+  f.SwitchToDesktop(floatingKey.desktopId);
+  Placement::ArrangeWorkspace(floatingKey);  // The incoming desktop's workspace is arranged.
+  check(at(floatingFrame) && !awaiting(floatingKey),
+        "on its desktop it returns to its floating frame, not the BSP tile");
+
+  // Still cloaked when the incoming workspace is arranged: its uncloak retries.
+  tileOnBsp();
+  moveBackCloaked();
+  f.SwitchToDesktop(floatingKey.desktopId);
+  Placement::ArrangeWorkspace(floatingKey);
+  check(at(tileFrame) && awaiting(floatingKey), "a window still cloaked keeps waiting");
+  f.Cloak(hwnd, false);
+  changed.clear();
+  Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
+  check(std::find(changed.begin(), changed.end(), floatingKey) != changed.end(),
+        "its uncloak has the settled pass arrange its workspace");
+  arrange(changed);
+  check(at(floatingFrame) && !awaiting(floatingKey), "and then it returns to its floating frame");
+
+  // Moved back and forth before either switch landed: the BSP desktop tiles it
+  // afresh, with nothing left over from the Floating layout.
+  tileOnBsp();
+  moveBackCloaked();
+  f.SetWindowDesktop(bspKey.desktopId);
+  changed.clear();
+  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Desktop, &changed, hwnd);
+  check(ownerState(bspKey) == ManageState::Tiled && !awaiting(bspKey),
+        "a tiled arrival waits for no floating placement");
+
+  // Restored in the Floating workspace while another desktop is current: placed
+  // when its desktop becomes current, not before.
+  tileOnBsp();
+  Reconcile::ForgetManagedWindow(hwnd);
+  Workspace suspended;
+  suspended.SetLayout(TileLayout::Floating);
+  suspended.AdmitMigrated(record);
+  check(suspended.Suspend(hwnd, SuspensionReason::Hidden), "hide it in the Floating workspace");
+  g_workspaces.Save(floatingKey, suspended);
+  f.SetWindowDesktop(floatingKey.desktopId);
+  changed.clear();
+  Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
+  arrange(changed);
+  check(ownerState(floatingKey) == ManageState::Tiled && awaiting(floatingKey) && at(tileFrame),
+        "restored on an inactive desktop, it waits for its floating frame");
+  f.SwitchToDesktop(floatingKey.desktopId);
+  Placement::ArrangeWorkspace(floatingKey);
+  check(at(floatingFrame) && !awaiting(floatingKey), "its desktop's arrangement restores its floating frame");
+
+  // Arriving on the current desktop, visible: placed in the same pass.
+  tileOnBsp();
+  f.SwitchToDesktop(floatingKey.desktopId);
+  f.SetWindowDesktop(floatingKey.desktopId);
+  Reconcile::ReconcileManagedWindowStateNow(hwnd, Reconcile::ReconcileScope::Desktop);
+  check(ownerState(floatingKey) == ManageState::Tiled && at(floatingFrame) && !awaiting(floatingKey),
+        "a visible arrival on the current desktop gets its floating frame at once");
+
+  g_workspaces.Save(bspKey, Workspace{});
+  std::printf("Passed %u floating arrival checks.\n", check.passed);
 }
 
 // Constraint recovery for settled windows and new or returning members.
@@ -4032,6 +4180,7 @@ int main() {
   RunRuleFloatedSizeTests();
   RunFirstFloatingSizeTests();
   RunHiddenArrivalTests();
+  RunFloatingArrivalTests();
   RunOverflowDestinationProbeTests();
   RunOverflowDestinationFitTests();
   RunCommandReleaseTests();
