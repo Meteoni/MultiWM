@@ -285,39 +285,41 @@ static void RememberFloatingLayoutFrames(Workspace& workspace, UINT dpi) {
   }
 }
 
-// Places each tiled member of the Floating layout that waits for a floating
-// placement (WindowRecord::pendingFloatingPlacement) and can be placed now, and
-// clears what it placed. One that can't be placed yet (cloaked, suspended or
-// hung) keeps waiting for a later arrangement. True when any was placed.
-static bool PlaceWindowsAwaitingFloatingPlacement(const DesktopMonitorKey& key, Workspace& workspace) {
-  bool placed = false;
+// Places each window of the workspace at `key` that waits for a floating
+// placement (WindowRecord::pendingFloatingPlacement) and can be placed now,
+// clears what it placed and saves the workspace if it placed any. One that
+// can't be placed yet (minimized, cloaked or hung) keeps waiting for a later
+// arrangement; one MultiWM can't move stops waiting. Called by ArrangeWorkspace
+// once the layout is settled, so it works on the saved workspace.
+static void PlaceWindowsAwaitingFloatingPlacement(const DesktopMonitorKey& key) {
+  Workspace workspace;
+  if (!g_workspaces.Load(key, &workspace)) return;
+  bool changed = false;
   for (HWND hwnd : workspace.WindowsAwaitingFloatingPlacement()) {
-    if (Platform::Windows::IsSuspendedOrCloaked(hwnd)) continue;
     const WindowRecord* record = workspace.Find(hwnd);
     if (!record || !record->pendingFloatingPlacement) continue;
+    if (!record->canMove) {
+      changed |= workspace.ClearPendingFloatingPlacement(hwnd);
+      continue;
+    }
+    if (Platform::Windows::IsSuspendedOrCloaked(hwnd)) continue;
     const FloatingPlacementHint hint = *record->pendingFloatingPlacement;
     if (PlaceFloatingWindowByHint(key, workspace, hwnd, hint)) {
       workspace.ClearPendingFloatingPlacement(hwnd);
-      placed = true;
+      changed = true;
     }
   }
-  return placed;
+  if (changed) g_workspaces.Save(key, workspace);
 }
 
 // Entering the workspace-level Floating layout is a state restoration, not a
-// per-window drag/float command. Restore each active tiled member's complete
-// remembered floating rectangle; windows without memory use the configured
-// centered fallback. Per-window Floating records are already user-positioned and
-// deliberately remain untouched.
-static void RestoreWorkspaceFloatingGeometry(
-    const DesktopMonitorKey& key, Workspace& workspace) {
+// per-window drag/float command: each tiled member waits for its complete
+// remembered floating frame, which arranging the workspace applies. Windows
+// without one get the configured centered fallback. Per-window Floating records
+// are already user-positioned and deliberately remain untouched.
+static void AwaitRememberedFloatingFrames(Workspace& workspace) {
   if (workspace.Layout() != TileLayout::Floating) return;
-
-  const std::vector<HWND> active = workspace.TiledWindows();
-  const FloatingPlacementHint passiveRestore{};
-  for (HWND hwnd : active) {
-    PlaceFloatingWindowByHint(key, workspace, hwnd, passiveRestore);
-  }
+  for (HWND hwnd : workspace.TiledWindows()) workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{});
 }
 
 } // namespace Placement

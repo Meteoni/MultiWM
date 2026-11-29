@@ -323,7 +323,7 @@ static bool CommitUserLayoutMutation(const UserLayoutMutation& mutation, Workspa
     // Floating leases end with the layout; tiling places every window afresh.
     for (HWND hwnd : candidate.TiledWindows()) CancelConformanceLease(hwnd);
   } else if (!wasFloating && isFloating) {
-    RestoreWorkspaceFloatingGeometry(key, candidate);
+    AwaitRememberedFloatingFrames(candidate);  // Placed by the arrangement below.
   }
 
   g_workspaces.Save(key, candidate);
@@ -405,9 +405,8 @@ static bool TryRollbackPendingLayoutMutation(
   }
 
   for (HWND hwnd : workspace->TiledWindows()) CancelConformanceLease(hwnd);
-  if (restored.Layout() == TileLayout::Floating) {
-    RestoreWorkspaceFloatingGeometry(key, restored);
-  }
+  // Rolled back to Floating: the arrangement that follows a rollback places them.
+  AwaitRememberedFloatingFrames(restored);
   ReportRejectedLayoutMutation(
       key, monitor, mutation.kind, mutation.action, mutation.subject,
       *workspace, rejectedRects, culpritHint);

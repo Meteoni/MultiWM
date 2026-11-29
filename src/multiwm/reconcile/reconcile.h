@@ -181,7 +181,11 @@ static std::optional<WindowRecord> MakeFloatingAdmissionRecord(
   const bool startsFloating = Platform::Windows::ShouldWindowStartFloating(hwnd, &alwaysFloating);
   if (!alwaysFloating && !(useAutomaticAdmissionPolicy && startsFloating)) return std::nullopt;
   WindowRecord record = Platform::Windows::MakeWindowRecord(hwnd, ManageState::Floating);
-  record.pendingDefaultFloatingCenter = true;
+  // Automatic discovery owns its first floating geometry: centered once it can be
+  // placed (arrangement does it). Manual Tile Workspace leaves it where it is.
+  if (RuntimeLifecycle::IsAutomaticMode()) {
+    record.pendingFloatingPlacement = Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RuleFloatedCenter};
+  }
   record.alwaysFloating = alwaysFloating;
   return record;
 }
@@ -872,8 +876,9 @@ struct WorkspaceDiscovery {
 // WM thread only. Merges a desktop-bound snapshot; absence never removes a record.
 // Tracked ownership is verified separately from Automatic-only new admission.
 // DesktopChanged schedules a retry without importing this snapshot. Other outcomes
-// may query/place native floating windows and save ownership repairs; Saved means
-// the requested workspace itself was saved. Input snapshots are never retained.
+// may query native windows and save ownership repairs; nothing is placed here
+// (arrangement places new floating windows). Saved means the requested workspace
+// itself was saved. Input snapshots are never retained.
 static WorkspaceDiscovery DiscoverWorkspaceWindows(
     HMONITOR monitor, const GUID& desktopId, const std::vector<HWND>& snapshot,
     const std::vector<HWND>* suspendedSnapshot = nullptr) {
@@ -923,43 +928,16 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
     changed = true;
   }
 
-  // A default-floating HWND can be admitted during initial seeding or while it
-  // is suspended. Once it appears in the active snapshot, route the retained
-  // centering request through the same placement pass.
-  for (HWND hwnd : snapshot) {
-    const WindowRecord* record = workspace.Find(hwnd);
-    if (record && record->state == ManageState::Floating &&
-        record->pendingDefaultFloatingCenter &&
-        !Model::ContainsWindow(newlyAdmittedWindows, hwnd)) {
-      newlyAdmittedWindows.push_back(hwnd);
-    }
-  }
-
   // Automatic discovery owns the first floating geometry of a genuinely new
-  // restored window. A rule-floated admission keeps its application-selected
-  // size unless a size rule overrides it, including when the whole workspace is
-  // already Floating. Other Floating-workspace admissions use the configured
-  // sizing policy.
-  if (admitUntracked) {
+  // window; arrangement applies it. A rule-floated admission already waits to be
+  // centered (MakeFloatingAdmissionRecord), including when the whole workspace is
+  // Floating. Other Floating-layout admissions get the configured sizing policy.
+  if (workspace.Layout() == TileLayout::Floating) {
     for (HWND hwnd : newlyAdmittedWindows) {
       const WindowRecord* record = workspace.Find(hwnd);
-      const bool pendingDefaultCenter =
-          record && record->state == ManageState::Floating &&
-          record->pendingDefaultFloatingCenter;
-      if (!record ||
-          (workspace.Layout() != TileLayout::Floating &&
-           !pendingDefaultCenter)) {
-        continue;
-      }
-
-      Placement::FloatingPlacementHint newWindowHint;
-      newWindowHint.intent =
-          pendingDefaultCenter
-              ? Placement::FloatingPlacementIntent::RuleFloatedCenter
-              : Placement::FloatingPlacementIntent::NewWindowCenter;
-      if (Placement::PlaceFloatingWindowByHint(key, workspace, hwnd, newWindowHint)) {
-        workspace.ClearDefaultFloatingCenter(hwnd);
-        changed = true;
+      if (record && record->state == ManageState::Tiled && !record->pendingFloatingPlacement) {
+        workspace.AwaitFloatingPlacement(
+            hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::NewWindowCenter});
       }
     }
   }

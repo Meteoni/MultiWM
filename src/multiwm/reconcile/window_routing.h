@@ -892,7 +892,7 @@ static OverflowRequestResult ProcessOverflowRequest(
 
   source.incoming = *sourceRecord;
   source.incoming.state = ManageState::Tiled;
-  source.incoming.pendingDefaultFloatingCenter = false;
+  source.incoming.pendingFloatingPlacement.reset();
   source.incoming.constraints = Platform::Windows::ProbeWindowConstraints(hwnd);
   if (!source.incoming.constraints.valid || !source.incoming.constraints.dpi) {
     // A missing startup constraint report is not evidence that the app cannot

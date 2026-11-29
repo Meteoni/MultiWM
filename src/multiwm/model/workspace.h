@@ -177,13 +177,12 @@ struct WindowRecord {
   // True when an "Open on monitor" rule chose this window's monitor, so overflow
   // must not move it to another monitor.
   bool automaticOverflowMonitorFixed = false;
-  // Default-floating admission can precede a usable restored rectangle. Retain
-  // the centering request until discovery can place the restored HWND.
-  bool pendingDefaultFloatingCenter = false;
-  // A floating placement this window is waiting for: it became a member of the
-  // Floating layout (it arrived from a tiled layout, or was restored) and still
+  // A floating placement this window is waiting for: a floating rule admitted
+  // it, or it became a member of the Floating layout (admitted, moved in from a
+  // tiled layout, restored, or its workspace switched to Floating), and it still
   // holds a frame that isn't its own. Arrangement applies it once the window can
-  // be placed, so a window still cloaked or on an inactive desktop gets it later.
+  // be placed, so a window still minimized, cloaked or on an inactive desktop
+  // gets it later.
   std::optional<Placement::FloatingPlacementHint> pendingFloatingPlacement;
   // Set by an Always-floating rule. The policy is retained on the record so a
   // title change cannot make an explicitly protected window tileable by accident.
@@ -370,16 +369,15 @@ class Workspace {
   bool MoveSettlingWindowToIndex(HWND hwnd, size_t targetIndex);
   // Marks a settling window as settled in its slot.
   bool MarkSettled(HWND hwnd);
-  // Clears the request to center a default-floating window once it is placed.
-  bool ClearDefaultFloatingCenter(HWND hwnd);
-  // Records that a tiled or suspended member of the Floating layout waits for
-  // `hint` (see WindowRecord::pendingFloatingPlacement). False in another layout
-  // or for a per-window float.
+  // Records that `hwnd` waits for `hint` (see WindowRecord::pendingFloatingPlacement):
+  // a per-window float in any layout, or a tiled or suspended member of the
+  // Floating layout. False for a tiled or suspended window in another layout.
   bool AwaitFloatingPlacement(HWND hwnd, const Placement::FloatingPlacementHint& hint);
   // Drops the floating placement `hwnd` waits for: it was placed, or the user
   // put the window somewhere. False when there was none.
   bool ClearPendingFloatingPlacement(HWND hwnd);
-  // Tiled members of the Floating layout waiting for a floating placement.
+  // Per-window floats and tiled members of the Floating layout that wait for a
+  // floating placement.
   std::vector<HWND> WindowsAwaitingFloatingPlacement() const;
   // Applies an Always-floating rule: marks the record and floats it if needed.
   bool EnforceAlwaysFloating(HWND hwnd);

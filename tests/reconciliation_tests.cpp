@@ -2881,6 +2881,95 @@ static void RunFloatingArrivalTests() {
   std::printf("Passed %u floating arrival checks.\n", check.passed);
 }
 
+// Where a window goes when it becomes floating by admission or by its
+// workspace's layout: a new window in the Floating layout is centered; a window
+// a floating rule admits is centered once it can be placed, even when it was
+// admitted minimized; switching to the Floating layout, or rolling a switch
+// away from it back, returns each member to its remembered floating frame. One
+// invisible test window; the settled pass runs on a snapshot the test supplies.
+static void RunFloatingPlacementTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  const HMONITOR monitor = f.key.ResolveMonitor();
+  g_wm.managementMode = ManagementMode::Automatic;
+  const bool savedToasts = TrayUi::g_preferences.showToasts;
+  TrayUi::g_preferences.showToasts = false;
+
+  // Steps 2 and 4 of ReconcileDeferredLifecycle with `hwnd` dirty.
+  auto settledPass = [&](const std::vector<HWND>& snapshot, const std::vector<HWND>& suspended) {
+    std::vector<DesktopMonitorKey> changed;
+    Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
+    const auto arranged =
+        Reconcile::DiscoverAndArrangeMonitors(f.key.desktopId, {monitor}, {snapshot}, {suspended}, &changed);
+    for (const auto& key : changed) {
+      if (std::find(arranged.begin(), arranged.end(), key) == arranged.end()) Placement::ArrangeWorkspace(key);
+    }
+  };
+  auto record = [&]() -> std::optional<WindowRecord> {
+    Workspace workspace;
+    const WindowRecord* found = g_workspaces.Load(f.key, &workspace) ? workspace.Find(hwnd) : nullptr;
+    return found ? std::optional<WindowRecord>(*found) : std::nullopt;
+  };
+  auto settled = [&] { return record() && !record()->pendingFloatingPlacement; };
+  auto frame = [&] { return FloatingWindowFixture::Frame(hwnd); };
+  auto offCenter = [&] { FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 10, f.workArea.top + 10, 400, 300); };
+  auto fresh = [&](TileLayout layout) {
+    Reconcile::ForgetManagedWindow(hwnd);
+    Workspace workspace;
+    workspace.SetLayout(layout);
+    g_workspaces.Save(f.key, workspace);
+    offCenter();
+  };
+
+  fresh(TileLayout::Floating);
+  settledPass({hwnd}, {});
+  check(record() && record()->state == ManageState::Tiled && IsCenteredIn(frame(), f.center) && settled(),
+        "a new window in the Floating layout is centered");
+
+  WindowRule floatRule;
+  floatRule.treatment = WindowRuleTreatment::DefaultToFloating;
+  floatRule.classNames = {L"Static"};
+  g_settings.windowRules = {floatRule};
+  fresh(TileLayout::Columns);
+  ShowWindow(hwnd, SW_MINIMIZE);
+  settledPass({}, {hwnd});
+  check(record() && record()->state == ManageState::Floating, "a floating rule admits it floating while minimized");
+  ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+  check(!IsIconic(hwnd) && !IsCenteredIn(frame(), f.center), "restored where it was");
+  settledPass({hwnd}, {});
+  check(IsCenteredIn(frame(), f.center) && settled(), "once restored, a rule-floated window is centered");
+  g_settings.windowRules.clear();
+
+  // In the Floating layout at a frame of its own, then tiled, then back.
+  f.Seed(TileLayout::Floating);
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 80, f.workArea.top + 70, 520, 360);
+  const RECT floatingFrame = frame();
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Columns, monitor);
+  check(f.Load().Layout() == TileLayout::Columns && !Layout::RectsNear(frame(), floatingFrame, 0),
+        "switched to Columns, it is tiled");
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
+  check(Layout::RectsNear(frame(), floatingFrame, 0) && settled(),
+        "switched back to Floating, it returns to its floating frame");
+
+  // A switch away from Floating that the windows refuse is rolled back, as a
+  // conformance deadline does.
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Columns, monitor);
+  check(!Layout::RectsNear(frame(), floatingFrame, 0), "switched to Columns again, it is tiled");
+  Workspace rolledBack = f.Load();
+  check(Placement::TryRollbackPendingLayoutMutation(f.key, monitor, &rolledBack, {}, hwnd) &&
+            rolledBack.Layout() == TileLayout::Floating,
+        "the switch is rolled back to the Floating layout");
+  Placement::ArrangeWorkspace(f.key);
+  check(Layout::RectsNear(frame(), floatingFrame, 0) && settled(),
+        "rolled back to Floating, it returns to its floating frame");
+
+  FloatingWindowFixture::ClearLeases();
+  Placement::g_pendingProofs.DiscardLayoutMutation(f.key);
+  TrayUi::g_preferences.showToasts = savedToasts;
+  std::printf("Passed %u floating placement checks.\n", check.passed);
+}
+
 // Constraint recovery for settled windows and new or returning members.
 // Fake HWNDs only; toasts disabled; no native window is moved.
 static void RunSettledWindowRecoveryTests() {
@@ -3403,7 +3492,7 @@ static void RunDiagnosticReportShapeTest() {
   }
   // Includes the adaptive split settings measured from saved dividers.
   // Intentional report format changes must update this value.
-  if (digest != 0x8b240aa0738a3375ull) {
+  if (digest != 0x5ac705c43f48a9c1ull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
@@ -4181,6 +4270,7 @@ int main() {
   RunFirstFloatingSizeTests();
   RunHiddenArrivalTests();
   RunFloatingArrivalTests();
+  RunFloatingPlacementTests();
   RunOverflowDestinationProbeTests();
   RunOverflowDestinationFitTests();
   RunCommandReleaseTests();

@@ -377,10 +377,6 @@ bool Workspace::ActivateTiled(HWND hwnd) {
 
   const ManageState previousState = record->state;
   bool changed = false;
-  if (record->pendingDefaultFloatingCenter) {
-    record->pendingDefaultFloatingCenter = false;
-    changed = true;
-  }
   if (record->pendingFloatingPlacement) {
     record->pendingFloatingPlacement.reset();
     changed = true;
@@ -956,7 +952,6 @@ bool Workspace::Float(HWND hwnd) {
   if (!record) return false;
   record->state = ManageState::Floating;
   record->settling = false;
-  record->pendingDefaultFloatingCenter = false;
   record->pendingFloatingPlacement.reset();
   record->suspensionReason = SuspensionReason::None;
   record->savedSlot = {};
@@ -1472,19 +1467,10 @@ bool Workspace::MarkSettled(HWND hwnd) {
   return true;
 }
 
-bool Workspace::ClearDefaultFloatingCenter(HWND hwnd) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::ClearDefaultFloatingCenter");
-  WindowRecord* record = FindMutable(hwnd);
-  if (!record || !record->pendingDefaultFloatingCenter) return false;
-  record->pendingDefaultFloatingCenter = false;
-  DebugValidateMutation(L"Workspace::ClearDefaultFloatingCenter");
-  return true;
-}
-
 bool Workspace::AwaitFloatingPlacement(HWND hwnd, const Placement::FloatingPlacementHint& hint) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::AwaitFloatingPlacement");
   WindowRecord* record = FindMutable(hwnd);
-  if (!record || layout_ != TileLayout::Floating || record->state == ManageState::Floating) return false;
+  if (!record || (record->state != ManageState::Floating && layout_ != TileLayout::Floating)) return false;
   record->pendingFloatingPlacement = hint;
   DebugValidateMutation(L"Workspace::AwaitFloatingPlacement");
   return true;
@@ -1501,10 +1487,12 @@ bool Workspace::ClearPendingFloatingPlacement(HWND hwnd) {
 
 std::vector<HWND> Workspace::WindowsAwaitingFloatingPlacement() const {
   std::vector<HWND> waiting;
-  if (layout_ != TileLayout::Floating) return waiting;
-  for (HWND hwnd : windows_) {
-    const WindowRecord* record = Find(hwnd);
-    if (record && record->pendingFloatingPlacement) waiting.push_back(hwnd);
+  for (const auto& [hwnd, record] : records_) {
+    if (!record.pendingFloatingPlacement) continue;
+    if (record.state == ManageState::Floating ||
+        (record.state == ManageState::Tiled && layout_ == TileLayout::Floating)) {
+      waiting.push_back(hwnd);
+    }
   }
   return waiting;
 }
