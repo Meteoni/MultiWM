@@ -2,7 +2,7 @@
 // @id              multiwm
 // @name            MultiWM
 // @description     Lightweight, low-cortisol window manager with true per-virtual-desktop layouts. 
-// @version         1.16.1
+// @version         1.17.0
 // @author          meteoni
 // @github          https://github.com/Meteoni
 // @license         MIT

@@ -89,8 +89,8 @@ follow the configured destination insertion position, including after focus.
 A new window the companion moves onto its tile keeps the frame the app asked for
 on the window, so floating it later (Alt+F, a drag, the Floating layout) still uses
 the app's own size rather than the tile.
-Both mods must use snapshot ABI major 6: update MultiWM to 1.16.1 and Companion to
-0.3.2 together. Older major versions give no companion hints.
+Both mods must use snapshot ABI major 7: update MultiWM to 1.17.0 and Companion to
+0.4.0 together. Older major versions give no companion hints.
 
 Build the companion separately; WHAM produces
 `output/companion/multiwm-companion.wh.cpp`. The companion requires a running
