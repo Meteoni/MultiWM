@@ -194,7 +194,7 @@ void NotifyDisplayTopologyChanged();
 enum HotkeyIds {
   HK_TILE = 1,
   HK_LAYOUT = 2,
-  HK_LAYOUT_ACTION = 3,
+  HK_SWAP_MASTER = 3,
   HK_MANAGEMENT_MODE_TOGGLE = 4,
   HK_FLOAT_FOCUSED = 5,
   HK_DIAGNOSTIC_DUMP = 6,
@@ -254,8 +254,10 @@ inline const LayoutNames* FindLayoutNames(TileLayout layout) {
   return index < std::size(kLayoutNames) ? &kLayoutNames[index] : nullptr;
 }
 
-// What the layout action hotkey (Alt+M by default) does in a layout.
-enum class LayoutAction { None, PromoteToMaster, RotateSplit };
+// What Set Master (Alt+M by default) and Promote / Demote (Alt+, / .) do in a
+// layout: nothing; move the window through the slots; or, in a split tree,
+// trade places with the largest window and rotate the focused split.
+enum class OrderKeys { None, Slots, SplitTree };
 
 // How layouts differ in admission, overflow and commands: the choices code
 // outside layout/ and model/ would otherwise make by naming a layout. A new
@@ -273,7 +275,7 @@ struct LayoutPolicy {
   // Companion hints for a new or restored window whose first slot can't fit
   // use the slot settling recovery moves it to. Otherwise they give no tile.
   bool predictsRecoveredTile = false;
-  LayoutAction layoutAction = LayoutAction::PromoteToMaster;
+  OrderKeys orderKeys = OrderKeys::Slots;
 };
 
 inline constexpr LayoutPolicy kLayoutPolicies[] = {
@@ -283,9 +285,9 @@ inline constexpr LayoutPolicy kLayoutPolicies[] = {
     {},  // MasterStackH
     {},  // Dwindle
     {},  // Monocle
-    {.layoutAction = LayoutAction::None},  // Floating
+    {.orderKeys = OrderKeys::None},  // Floating
     {.burstChainsArrivals = false, .announcesSpaceFloats = true, .edgeDropZones = true,
-     .predictsRecoveredTile = true, .layoutAction = LayoutAction::RotateSplit},  // Bsp
+     .predictsRecoveredTile = true, .orderKeys = OrderKeys::SplitTree},  // Bsp
 };
 static_assert(std::size(kLayoutPolicies) == static_cast<size_t>(TileLayout::COUNT),
               "kLayoutPolicies needs one entry per TileLayout");
@@ -398,7 +400,7 @@ struct SettingsState {
   UINT tilingModifiers = MOD_ALT;
   UINT tileKey = 'T';
   UINT layoutKey = 'L';
-  UINT layoutActionKey = 'M';
+  UINT swapMasterKey = 'M';
   UINT promoteWindowKey = VK_OEM_COMMA;
   UINT demoteWindowKey = VK_OEM_PERIOD;
   UINT managementModeToggleKey = 'R';
@@ -474,7 +476,7 @@ struct HotkeyBinding {
 inline constexpr HotkeyBinding kHotkeyBindings[] = {
     {HK_TILE, L"hotkeys.TileKey", &SettingsState::tileKey, L"Tile Workspace", false},
     {HK_LAYOUT, L"hotkeys.LayoutKey", &SettingsState::layoutKey, L"Cycle Layout", false},
-    {HK_LAYOUT_ACTION, L"hotkeys.SwapMasterKey", &SettingsState::layoutActionKey, L"Layout Action", false},
+    {HK_SWAP_MASTER, L"hotkeys.SwapMasterKey", &SettingsState::swapMasterKey, L"Set Master Window", false},
     {HK_PROMOTE_WINDOW, L"hotkeys.PromoteWindowKey", &SettingsState::promoteWindowKey, L"Promote Focused Window",
      true},
     {HK_DEMOTE_WINDOW, L"hotkeys.DemoteWindowKey", &SettingsState::demoteWindowKey, L"Demote Focused Window", true},

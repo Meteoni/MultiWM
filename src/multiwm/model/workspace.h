@@ -358,6 +358,8 @@ class Workspace {
   // Exchanges two BSP sibling tiles, including their saved shares of the split.
   size_t BspSiblingDivider(HWND first, HWND second) const;
   bool SwapBspSiblingTiles(HWND first, HWND second);
+  // Swaps the two sides of BSP split `split`, so each keeps its share.
+  bool SwapBspSplitSides(size_t split);
   // Gives the source's space to its sibling and splits another BSP tile with it.
   bool MoveBspLeaf(HWND source, HWND target, bool allowAlternateDirection = false);
   // Lays the BSP tree out afresh, as a switch to BSP does: every saved split is

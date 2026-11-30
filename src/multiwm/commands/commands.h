@@ -65,61 +65,104 @@ static void ReportNoTargetWindow(const std::optional<ForegroundWorkspace>& curre
 
 static constexpr const wchar_t* kNotInFloatingLayout = L"Not available in the Floating layout";
 
-// Promote the focused window, or rotate its immediate divider in BSP.
-void ApplyLayoutAction(HWND foreground = GetForegroundWindow()) {
-  ++Diagnostics::g_runtime.counters.layoutActionCommands;
+// BSP has no master, so Set Master trades places with the largest window as
+// shown. `focused`, a tiled window, is returned when it is the largest or
+// within 1% of it, so two even halves don't swap for nothing; ties go to the
+// first. Pure; `workArea` and `gap` are physical.
+static HWND LargestBspWindow(const Workspace& workspace, HWND focused, const RECT& workArea, LONG gap) {
+  const std::vector<RECT> cells = Model::PlanBspCells(workspace, workArea, gap).rects;
+  const size_t focusedIndex = workspace.TiledIndex(focused);
+  if (cells.empty() || focusedIndex >= cells.size()) return nullptr;
+  size_t largest = 0;
+  for (size_t i = 1; i < cells.size(); ++i) {
+    if (Layout::RectAreaLL(cells[i]) > Layout::RectAreaLL(cells[largest])) largest = i;
+  }
+  if (Layout::RectAreaLL(cells[focusedIndex]) * 100 >= Layout::RectAreaLL(cells[largest]) * 99) return focused;
+  return workspace.TiledWindows()[largest];
+}
+
+// The window Set Master swaps `focused` with: the master (the first window),
+// or in a split tree the largest one. Null when the work area can't be read.
+static HWND SetMasterPartner(const Workspace& workspace, HWND focused, HMONITOR monitor) {
+  if (LayoutPolicyOf(workspace.Layout()).orderKeys != OrderKeys::SplitTree) return workspace.TiledWindows().front();
+  Platform::Monitors::WorkspaceMetrics metrics;
+  if (!Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) return nullptr;
+  return LargestBspWindow(workspace, focused, metrics.workArea, metrics.gap);
+}
+
+// Moves the focused window to the master slot (in BSP, the largest window's place).
+void SwapMaster(HWND foreground = GetForegroundWindow()) {
+  ++Diagnostics::g_runtime.counters.swapMasterCommands;
   auto current = LoadForegroundWorkspace(foreground);
   if (!current) return ReportNoTargetWindow(current);
   const Workspace& workspace = current->workspace;
-  const LayoutAction layoutAction = LayoutPolicyOf(workspace.Layout()).layoutAction;
-  if (layoutAction == LayoutAction::None) return ReportCommandRefused(kNotInFloatingLayout, current);
+  const OrderKeys orderKeys = LayoutPolicyOf(workspace.Layout()).orderKeys;
+  if (orderKeys == OrderKeys::None) return ReportCommandRefused(kNotInFloatingLayout, current);
 
   const HWND focused = Platform::Windows::ResolveToTiledWindow(current->foreground, workspace.TiledWindows());
   if (!focused) return ReportNoTargetWindow(current);
-  Workspace candidate = workspace;
-  using Kind = Placement::UserLayoutMutationKind;
-  const bool rotate = layoutAction == LayoutAction::RotateSplit;
-  const auto kind = rotate ? Kind::BspRotate : Kind::Order;
-  const wchar_t* action = rotate ? L"Rotate split" : L"Set master";
-  const BspTree& tree = workspace.Bsp();
-  size_t divider = BspTree::kNotFound;
-  HWND oldMaster = nullptr;
-  if (rotate) {
-    Platform::Monitors::WorkspaceMetrics metrics;
-    if (!Platform::Monitors::GetWorkspaceMetrics(current->monitor, &metrics)) return;
-    const size_t leaf = tree.FindLeaf(focused);
-    if (leaf != BspTree::kNotFound) divider = tree.Parent(leaf);
-    const auto shown = Model::PlanBspCells(workspace, metrics.workArea, metrics.gap);
-    if (std::ranges::none_of(shown.splits, [divider](const Layout::BspSplit& split) { return split.node == divider; })) {
-      return ReportCommandRefused(L"No shared split to rotate", current);
-    }
-    Layout::TurnBspSplit(candidate, divider, metrics.workArea);
-  } else {
-    if (focused == workspace.TiledWindows().front()) return ReportCommandRefused(L"Already the master window", current);
-    if (!candidate.MakeMaster(focused, &oldMaster)) return;
+  const bool tree = orderKeys == OrderKeys::SplitTree;
+  const HWND oldMaster = SetMasterPartner(workspace, focused, current->monitor);
+  if (!oldMaster) return;
+  if (focused == oldMaster) {
+    return ReportCommandRefused(tree ? L"Already the largest window" : L"Already the master window", current);
   }
-
-  if (!Placement::CommitUserLayoutMutation({current->key, current->monitor, workspace, focused, kind, action},
+  Workspace candidate = workspace;
+  if (tree ? !candidate.SwapTiled(focused, oldMaster) : !candidate.MakeMaster(focused)) return;
+  if (!Placement::CommitUserLayoutMutation({current->key, current->monitor, workspace, focused,
+                                            Placement::UserLayoutMutationKind::Order, L"Set master"},
                                            std::move(candidate))) {
     return;
   }
-  if (rotate) {
-    Diagnostics::RecordEvent(L"BSP split rotated hwnd=%p", focused);
-  } else {
-    Diagnostics::RecordEvent(L"Swap Master old=%p new=%p", oldMaster, focused);
+  Diagnostics::RecordEvent(L"Swap Master old=%p new=%p", oldMaster, focused);
+}
+
+// In a split tree, rotates the focused window's parent split a quarter turn:
+// clockwise, A|B becomes A over B; counter-clockwise, B over A. Each side keeps
+// its share. When the quarter turn doesn't fit, rotates a half turn instead
+// (B|A). False, doing nothing, when the layout has no split tree or the focused
+// window shares no shown split.
+static bool RotateFocusedSplit(bool clockwise, HWND foreground) {
+  auto current = LoadForegroundWorkspace(foreground);
+  if (!current || LayoutPolicyOf(current->workspace.Layout()).orderKeys != OrderKeys::SplitTree) return false;
+  const Workspace& workspace = current->workspace;
+  const HWND focused = Platform::Windows::ResolveToTiledWindow(current->foreground, workspace.TiledWindows());
+  if (!focused) return false;
+  Platform::Monitors::WorkspaceMetrics metrics;
+  if (!Platform::Monitors::GetWorkspaceMetrics(current->monitor, &metrics)) return true;
+  const BspTree& tree = workspace.Bsp();
+  const size_t leaf = tree.FindLeaf(focused);
+  const size_t divider = leaf == BspTree::kNotFound ? BspTree::kNotFound : tree.Parent(leaf);
+  const auto shown = Model::PlanBspCells(workspace, metrics.workArea, metrics.gap);
+  if (std::ranges::none_of(shown.splits, [divider](const Layout::BspSplit& split) { return split.node == divider; })) {
+    return false;
   }
+
+  using Kind = Placement::UserLayoutMutationKind;
+  Placement::UserLayoutMutation mutation{current->key, current->monitor, workspace, focused, Kind::BspRotate,
+                                         L"Rotate split"};
+  const Layout::Axis axis =
+      tree.Nodes()[divider].direction.value_or(Layout::DefaultBspSplitAxis(tree, divider, metrics.workArea));
+  Workspace candidate = workspace;
+  Layout::TurnBspSplit(candidate, divider, metrics.workArea);
+  // Clockwise, the left side goes on top and the top side goes right.
+  if (clockwise == (axis == Layout::Axis::Y)) candidate.SwapBspSplitSides(divider);
+  const bool halfTurn = !Placement::PlanUserLayoutMutation(mutation, candidate, metrics);
+  if (halfTurn) {
+    candidate = workspace;
+    candidate.SwapBspSplitSides(divider);
+    mutation.kind = Kind::Order;
+  }
+  if (Placement::CommitUserLayoutMutation(mutation, std::move(candidate))) {
+    Diagnostics::RecordEvent(L"BSP split rotated hwnd=%p clockwise=%d half=%d", focused, clockwise, halfTurn);
+  }
+  return true;
 }
 
 // Moves the focused tiled window one slot toward or away from the front of the
 // workspace's logical order. The operation is deliberately non-wrapping so the
 // first and last slots remain stable boundaries.
 static void MoveFocusedWindowOneSlot(bool promote, HWND foreground) {
-  if (promote) {
-    ++Diagnostics::g_runtime.counters.promoteWindowCommands;
-  } else {
-    ++Diagnostics::g_runtime.counters.demoteWindowCommands;
-  }
-
   auto current = LoadForegroundWorkspace(foreground);
   if (!current) return ReportNoTargetWindow(current);
   if (current->workspace.Layout() == TileLayout::Floating) return ReportCommandRefused(kNotInFloatingLayout, current);
@@ -153,12 +196,16 @@ static void MoveFocusedWindowOneSlot(bool promote, HWND foreground) {
       resolved, index, otherIndex);
 }
 
+// In BSP, Promote rotates the focused split counter-clockwise and Demote
+// clockwise; without a split to rotate, both move the window one slot.
 void PromoteFocusedWindow(HWND foreground = GetForegroundWindow()) {
-  MoveFocusedWindowOneSlot(true, foreground);
+  ++Diagnostics::g_runtime.counters.promoteWindowCommands;
+  if (!RotateFocusedSplit(false, foreground)) MoveFocusedWindowOneSlot(true, foreground);
 }
 
 void DemoteFocusedWindow(HWND foreground = GetForegroundWindow()) {
-  MoveFocusedWindowOneSlot(false, foreground);
+  ++Diagnostics::g_runtime.counters.demoteWindowCommands;
+  if (!RotateFocusedSplit(true, foreground)) MoveFocusedWindowOneSlot(false, foreground);
 }
 
 void FloatFocusedWindow() {

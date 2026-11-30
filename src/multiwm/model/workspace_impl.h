@@ -1379,6 +1379,16 @@ bool Workspace::SwapBspSiblingTiles(HWND first, HWND second) {
   return true;
 }
 
+bool Workspace::SwapBspSplitSides(size_t split) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::SwapBspSplitSides");
+  if (layout_ != TileLayout::Bsp || !bspTree_.SwapSides(split)) return false;
+  double& ratio = bspTree_.SplitRatio(split);
+  ratio = Layout::ClampSplitRatio(1.0 - ratio);
+  OrderTiledByBspLeaves();
+  DebugValidateMutation(L"Workspace::SwapBspSplitSides");
+  return true;
+}
+
 void Workspace::SetBspSplitDirection(size_t node, std::optional<Layout::Axis> direction) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SetBspSplitDirection");
   bspTree_.SetSplitDirection(node, direction);

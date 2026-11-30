@@ -44,13 +44,13 @@ continuous polling.
 - **Dwindle**: each new window takes half of the previous window's space.
 - **BSP**: a new window splits a specified tile in half.
   - Drag a window onto a tile's edge to split, or onto its center to swap. For two windows sharing a divider, a perpendicular edge rotates their split.
-  - Alt+M rotates the focused window's split.
+  - Alt+, / . rotate the focused window's split counter-clockwise / clockwise.
 
 ## Getting Started
 Move a tiled window to **float it** or **swap it with the window underneath**. In BSP, drop near an edge to split the target tile or in the center to swap. Windows sharing a divider swap on center and parallel edge drops, and rotate on perpendicular edge drops. The preview fills the destination of the dragged window and outlines the destination of the other window.
 
-By default, hotkeys are available for tiling (Alt+T), changing layouts (Alt+L), the layout action (Alt+M, rotates the focused split in BSP or promotes the focused window),
-moving windows through the logical order (Alt+, / .), resizing the focused window (Alt+= / - / 0),
+By default, hotkeys are available for tiling (Alt+T), changing layouts (Alt+L), setting the master window (Alt+M),
+moving windows through the logical order (Alt+, / .; in BSP, rotating the focused split), resizing the focused window (Alt+= / - / 0),
 floating a window (Alt+F), and switching between Automatic and Manual management (Alt+R).
 If another program already uses one of these shortcuts, a toast names it. A hotkey that can't act,
 such as promoting the first window, says why in a toast.
@@ -311,14 +311,14 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     $name: Cycle Layout
     $description: Switch to the next layout. Blank disables this shortcut.
   - SwapMasterKey: "M"
-    $name: Layout Action
-    $description: Rotate the focused window's parent split in BSP. In other tiled layouts, promote the focused window to the first slot. Blank disables this shortcut.
+    $name: Set Master Window
+    $description: Make the focused window the main window. In BSP, it trades places with the largest window. Blank disables this shortcut.
   - PromoteWindowKey: ","
     $name: Promote Focused Window
-    $description: Move the focused window one place earlier. Blank disables this shortcut.
+    $description: Move the focused window one place earlier. In BSP, rotate its split counter-clockwise, or a half turn if that doesn't fit. Blank disables this shortcut.
   - DemoteWindowKey: "."
     $name: Demote Focused Window
-    $description: Move the focused window one place later. Blank disables this shortcut.
+    $description: Move the focused window one place later. In BSP, rotate its split clockwise, or a half turn if that doesn't fit. Blank disables this shortcut.
   - ManagementModeToggleKey: "R"
     $name: Toggle Window Management Mode
     $description: Switch between Automatic and Manual mode. Blank disables this shortcut.

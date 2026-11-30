@@ -1527,7 +1527,10 @@ static void RunBspDragTests() {
   check(dropOnto(source, target, splitEdge).HasSameLayoutStateAs(merged), "at zero edge size every zone swaps");
   g_settings.bspSplitEdgePercent = 25;
   Commands::PromoteFocusedWindow(source);
-  check(fixture.Load().HasSameLayoutStateAs(expectedSwap), "the keyboard shortcut still swaps BSP leaves");
+  const Workspace promoted = fixture.Load();
+  check(promoted.Bsp().Nodes()[promoted.Bsp().Parent(promoted.Bsp().FindLeaf(source))].direction !=
+            mergedSplit.direction,
+        "in BSP, Promote rotates the shared split instead of swapping leaves");
 
   FloatingWindowFixture::ClearLeases();
   g_workspaces.Save(fixture.key, initial);
@@ -1610,14 +1613,32 @@ static void RunBspDragTests() {
   g_workspaces.Save(fixture.key, uneven);
   Placement::ArrangeWorkspace(fixture.key);
 
-  Commands::ApplyLayoutAction(source);
-  const Workspace rotatedByKey = fixture.Load();
-  check(rotatedByKey.TiledWindows() == uneven.TiledWindows() &&
-            rotatedByKey.Bsp().Nodes().front().direction == rotatedAxis &&
-            rotatedByKey.Bsp().Nodes().front().ratio == originalRatio,
-        "the layout action rotates the focused split without changing its order or ratio");
-  Commands::ApplyLayoutAction(source);
-  check(fixture.Load().HasSameLayoutStateAs(uneven), "the layout action toggles the split back");
+  // Side by side (landscape), clockwise keeps the order; stacked (portrait), counter-clockwise does.
+  const auto rotate = [&](bool clockwise) {
+    if (clockwise) Commands::DemoteFocusedWindow(source);
+    else Commands::PromoteFocusedWindow(source);
+    return fixture.Load();
+  };
+  const bool keepsOrder = landscape;
+  const Workspace quarterTurn = rotate(keepsOrder);
+  check(quarterTurn.TiledWindows() == uneven.TiledWindows() &&
+            quarterTurn.Bsp().Nodes().front().direction == rotatedAxis &&
+            quarterTurn.Bsp().Nodes().front().ratio == originalRatio,
+        "a quarter turn one way keeps the order and ratio");
+  check(rotate(!keepsOrder).HasSameLayoutStateAs(uneven), "the other key turns the split back");
+  const Workspace otherWay = rotate(!keepsOrder);
+  check(otherWay.TiledWindows() == std::vector<HWND>({target, source}) &&
+            otherWay.Bsp().Nodes().front().direction == rotatedAxis &&
+            std::abs(otherWay.Bsp().Nodes().front().ratio - (1.0 - originalRatio)) < 1e-9,
+        "a quarter turn the other way swaps the sides, and each keeps its share");
+  for (int i = 0; i < 3; ++i) rotate(!keepsOrder);
+  const Workspace fullTurn = fixture.Load();
+  check(fullTurn.TiledWindows() == uneven.TiledWindows() && !fullTurn.Bsp().Nodes().front().direction &&
+            std::abs(fullTurn.Bsp().Nodes().front().ratio - originalRatio) < 1e-9,
+        "four quarter turns return the split to where it started");
+  FloatingWindowFixture::ClearLeases();
+  g_workspaces.Save(fixture.key, uneven);
+  Placement::ArrangeWorkspace(fixture.key);
 
   reportedMinimum = {landscape ? 1 : sourceWidth * 3 / 4, landscape ? sourceHeight * 3 / 4 : 1};
   Workspace tooTallToRotate = uneven;
@@ -1630,10 +1651,11 @@ static void RunBspDragTests() {
   check(!Commands::PlanTiledDropPreview(tooTallToRotate, source, {target, splitEdge}, fixture.metrics) &&
             dropOnto(source, target, splitEdge).HasSameLayoutStateAs(uneven),
         "a perpendicular drop that cannot fit rejects the rotation");
-  Commands::ApplyLayoutAction(source);
-  check(fixture.Load().HasSameLayoutStateAs(uneven) &&
-            Diagnostics::g_runtime.counters.rejectedOrderCommands == rejectedRotations + 2,
-        "the layout action also rejects a rotation that cannot fit");
+  const Workspace halfTurn = rotate(true);
+  check(halfTurn.TiledWindows() == std::vector<HWND>({target, source}) && !halfTurn.Bsp().Nodes().front().direction &&
+            std::abs(halfTurn.Bsp().Nodes().front().ratio - (1.0 - originalRatio)) < 1e-9 &&
+            Diagnostics::g_runtime.counters.rejectedOrderCommands == rejectedRotations + 1,
+        "a quarter turn that cannot fit becomes a half turn, and each window keeps its share");
   SetWindowLongPtrW(source, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(originalProcedure));
   FloatingWindowFixture::ClearLeases();
   g_workspaces.Save(fixture.key, uneven);
@@ -3492,7 +3514,7 @@ static void RunDiagnosticReportShapeTest() {
   }
   // Includes the adaptive split settings measured from saved dividers.
   // Intentional report format changes must update this value.
-  if (digest != 0x5ac705c43f48a9c1ull) {
+  if (digest != 0x362d7a8b09dbb332ull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }

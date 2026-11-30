@@ -177,6 +177,14 @@ class BspTree {
     return true;
   }
 
+  // Puts split `node`'s second side first, with all its splits. False unless
+  // `node` is a split.
+  bool SwapSides(size_t node) {
+    if (node >= nodes_.size() || !IsSplit(nodes_[node])) return false;
+    std::rotate(nodes_.begin() + node + 1, nodes_.begin() + SecondChild(node), nodes_.begin() + SubtreeEnd(node));
+    return true;
+  }
+
   void Clear() { nodes_.clear(); }
 
   // A split's saved first-side share. Only ratio and direction can be changed
