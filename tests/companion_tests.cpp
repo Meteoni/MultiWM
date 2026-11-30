@@ -21,6 +21,17 @@ struct PositionCall {
   int x, y, width, height;
   UINT flags;
 };
+// A rule that matches windows of `hwnd`'s class.
+static CompanionAbi::SnapshotRule ClassRule(WindowRuleTreatment treatment, HWND hwnd) {
+  wchar_t className[256]{};
+  GetClassNameW(hwnd, className, ARRAYSIZE(className));
+  CompanionAbi::SnapshotRule rule;
+  rule.treatment = treatment;
+  rule.matchGroups.emplace_back();
+  rule.matchGroups.back().windowClass.values = {className};
+  return rule;
+}
+
 static std::vector<PositionCall> positionCalls;
 static std::vector<WINDOWPLACEMENT> placementCalls;
 static std::vector<PositionCall> deferredCalls;
@@ -156,7 +167,7 @@ int main() {
     body.trackedCount = policy == 1 ? 1 : 0;
     body.trackedWindows[0] = {.hwnd = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd))};
     std::vector<CompanionAbi::SnapshotRule> rules;
-    if (policy == 2) rules.emplace_back();  // An unrestricted Exclude rule.
+    if (policy == 2) rules.push_back(ClassRule(WindowRuleTreatment::Exclude, hwnd));
     bool complete = false;
     body.rulesBytes = CompanionAbi::SerializeRules(rules, body.rules, CompanionAbi::kRulesCapacity, &complete);
     // Each fixture change is a new publish, as MultiWM's would be; the reader
@@ -478,9 +489,8 @@ int main() {
     using Companion::Width;
     using Companion::Height;
     const RECT& work = monitorInfo.rcWork;
-    auto rules = std::make_shared<std::vector<CompanionAbi::SnapshotRule>>(1);
-    (*rules)[0].treatment = WindowRuleTreatment::AlwaysFloating;
-    (*rules)[0].classNames = {windowClass.lpszClassName};
+    auto rules = std::make_shared<std::vector<CompanionAbi::SnapshotRule>>(
+        1, ClassRule(WindowRuleTreatment::AlwaysFloating, hwnd));
     Companion::HintInputs inputs;
     inputs.flags = completeFlags;
     inputs.workspace = workspace;
@@ -498,9 +508,7 @@ int main() {
               Height(*predicted) == 300 && SharedGeometry::RectCenter(*predicted).x == workCenter.x,
           "a rule-floated window is centred at its own size");
 
-    CompanionAbi::SnapshotRule sizeRule;
-    sizeRule.treatment = WindowRuleTreatment::FloatingPlacementOverride;
-    sizeRule.classNames = {windowClass.lpszClassName};
+    CompanionAbi::SnapshotRule sizeRule = ClassRule(WindowRuleTreatment::FloatingPlacementOverride, hwnd);
     sizeRule.preserveFloatingSize = false;
     sizeRule.floatingSizeDip = {489, 384};
     rules->push_back(sizeRule);
@@ -524,6 +532,18 @@ int main() {
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     check(predicted && kind == Companion::TargetKind::KeepSize && Width(*predicted) == 400,
           "a window that can't resize keeps its size despite a size rule");
+
+    // A Float on focus can run as MultiWM admits a window that came to the
+    // front first, so a window it matches gets no hint.
+    CompanionAbi::SnapshotRule focusFloat = ClassRule(WindowRuleTreatment::DefaultToFloating, hwnd);
+    focusFloat.events = kRuleOnFocus;
+    *rules = {focusFloat};
+    Companion::NoHint noHint{};
+    std::optional<SharedGeometry::FloatingPlacement> floating;
+    const char* reason = nullptr;
+    check(!Companion::PredictFrame(hwnd, frame, inputs, &kind, &floating, &reason, &noHint) &&
+              noHint == Companion::NoHint::Undecided,
+          "a focus rule that may float the window leaves it undecided");
   }
 
   // Holding: after the companion places a window at its show, the app's own
@@ -863,7 +883,7 @@ int main() {
     limits.minimum = {100, 100};
     limits.maximum = {2000, 2000};
     body.trackedCount = 1;
-    for (int scenario = 0; scenario < 12; ++scenario) {
+    for (int scenario = 0; scenario < 13; ++scenario) {
       auto& owner = body.trackedWindows[0];
       owner = {static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd)), GetCurrentProcessId(),
                body.desktopId, workspace.monitorRect, CompanionAbi::WindowTreatment::Tiled, borders, workspace.dpi};
@@ -876,7 +896,7 @@ int main() {
       Companion::PlacementIntent intent = Companion::PlacementIntent::Restore;
       bool hintExpected = scenario < 4;
       const RECT* target = &saved;
-      if (scenario != 0 && scenario != 4) {
+      if (scenario != 0 && scenario != 4 && scenario != 12) {
         owner.desktopId = GUID{0xC002};
         intent = Companion::PlacementIntent::Arrival;
         target = &workspace.tiledFrame;
@@ -885,9 +905,8 @@ int main() {
       if (scenario == 2) { owner.desktopId = body.desktopId; OffsetRect(&owner.monitorRect, 4000, 0); }
       if (scenario == 3) {
         // Opening rules do not reclassify a retained tiled member on arrival.
-        std::vector<CompanionAbi::SnapshotRule> rules(2);
-        rules[0].treatment = WindowRuleTreatment::DefaultToFloating;
-        rules[1].treatment = WindowRuleTreatment::InitialPlacement;
+        std::vector<CompanionAbi::SnapshotRule> rules{ClassRule(WindowRuleTreatment::DefaultToFloating, hwnd),
+                                                      ClassRule(WindowRuleTreatment::InitialPlacement, hwnd)};
         bool complete = false;
         body.rulesBytes = CompanionAbi::SerializeRules(rules, body.rules, CompanionAbi::kRulesCapacity, &complete);
         check(complete, "encode arrival rule fixture");
@@ -900,6 +919,13 @@ int main() {
       if (scenario == 9) owner.marginsDpi = 0;
       if (scenario == 10) workspace.floatingLayout = 1;
       if (scenario == 11) { workspace.hasTiledFrame = 0; workspace.newWindowFloats = 1; }
+      if (scenario == 12) {
+        // Always Float follows its match: a restore it now matches is floated.
+        std::vector<CompanionAbi::SnapshotRule> rules{ClassRule(WindowRuleTreatment::AlwaysFloating, hwnd)};
+        bool complete = false;
+        body.rulesBytes = CompanionAbi::SerializeRules(rules, body.rules, CompanionAbi::kRulesCapacity, &complete);
+        check(complete, "encode restore rule fixture");
+      }
       ++body.generation;
       Companion::HintInputs inputs;
       check(Companion::ReadHintInputs(hwnd, workspace.monitorRect, &inputs) && inputs.tracked && inputs.intent == intent,

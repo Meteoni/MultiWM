@@ -283,10 +283,21 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
   auto matches = [&](WindowRuleTreatment treatment) {
     return SharedRules::FindFirstMatchingRule(rules, treatment, facts);
   };
+  // Regular expressions are only evaluated by MultiWM: a rule that needs one
+  // to decide leaves the window undecided.
+  auto undecidedFor = [&](WindowRuleTreatment treatment) {
+    return std::any_of(rules.begin(), rules.end(), [&](const SnapshotRule& rule) {
+      return rule.treatment == treatment && SharedRules::MatchRule(rule, facts) == SharedRules::RuleMatch::Unknown;
+    });
+  };
+  if (undecidedFor(WindowRuleTreatment::Exclude)) return undecided("a regular-expression rule may exclude it");
   if (matches(WindowRuleTreatment::Exclude)) return reject("excluded by a rule");
   const WorkspaceHint& workspace = *inputs.workspace;
   if (inputs.tracked) {
     if (inputs.intent == PlacementIntent::KeepFloating) return reject("retaining this window's floating treatment");
+    // Always Float follows its match: a title that matches now floats the window.
+    if (undecidedFor(WindowRuleTreatment::AlwaysFloating)) return undecided("a regular-expression rule may float it");
+    if (matches(WindowRuleTreatment::AlwaysFloating)) return reject("an Always Float rule now floats it");
     if (inputs.intent != PlacementIntent::Restore && inputs.intent != PlacementIntent::Arrival) {
       return undecided("known window has no usable ownership or treatment");
     }
@@ -310,9 +321,21 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
     *reason = "using MultiWM's restore tile";
     return inputs.restoreFrame;
   }
+  if (SharedRules::AnyRuleUndecided(rules, facts)) return undecided("a regular-expression rule may apply");
+  // MultiWM runs these as it admits a window whose title changed, or that came
+  // to the front, before then: whether they will is unknown here.
+  const bool laterAction = std::any_of(rules.begin(), rules.end(), [&](const SnapshotRule& rule) {
+    return !IsRuleProperty(rule.treatment) && (rule.events & (kRuleOnTitleChange | kRuleOnFocus)) &&
+           SharedRules::RuleMatchesWindow(rule, facts);
+  });
+  if (laterAction) return undecided("a title-change or focus rule may act on it");
   if (matches(WindowRuleTreatment::InitialPlacement)) return reject("routed by an Open-on-monitor rule");
+  if (matches(WindowRuleTreatment::Minimize) || matches(WindowRuleTreatment::Close) ||
+      matches(WindowRuleTreatment::Maximize) || matches(WindowRuleTreatment::MakeMaster)) {
+    return reject("a rule minimizes, closes, maximizes or moves it to the master slot");
+  }
   const bool floatingRule =
-      matches(WindowRuleTreatment::AlwaysFloating) || matches(WindowRuleTreatment::DefaultToFloating);
+      matches(WindowRuleTreatment::AlwaysFloating) || SharedRules::FloatsAtDiscovery(rules, facts);
   const bool resizable = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_SIZEBOX) != 0;
   if (!resizable && !floatingRule) return reject("fixed-size window");
 

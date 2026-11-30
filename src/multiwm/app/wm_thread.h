@@ -156,6 +156,7 @@ static bool DispatchActorTimer(UINT_PTR timerId) {
       {g_wm.timers.maintenance, RunMaintenanceNow},
       {g_wm.timers.conformance, Placement::ProcessConformanceTimer},
       {g_wm.timers.constraintRetry, Placement::ProcessConstraintRetryTimer},
+      {g_wm.timers.titleChanges, Reconcile::ProcessTitleChangeTimer},
   };
   for (const auto& timer : actorTimers) {
     if (timer.id && timer.id == timerId) {
@@ -203,6 +204,15 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
     case WM_APP_FOREGROUND_CHANGED: {
       HWND hwnd = reinterpret_cast<HWND>(msg.wParam);
       RememberManagedForeground(hwnd);
+      if (g_settings.windowRulesWatchFocus && hwnd) {
+        if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) {
+          g_wm.ruleRuns.pendingFocus = nullptr;
+          Reconcile::RunWindowRules(hwnd, kRuleOnFocus);
+        } else {
+          // Often still being admitted: its focus actions run once it is.
+          g_wm.ruleRuns.pendingFocus = hwnd;
+        }
+      }
       // Some frameworks make a top-level HWND foreground without delivering a
       // usable SHOW event. Foreground is only a discovery prompt; the settled
       // snapshot remains authoritative for eligibility and admission.
@@ -242,6 +252,10 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
           msg.wParam == static_cast<WPARAM>(ManagementMode::Automatic)) {
         SetWindowManagementMode(static_cast<ManagementMode>(msg.wParam));
       }
+      return WmMessageDisposition::Handled;
+
+    case WM_APP_CONVERT_OLD_WINDOW_RULES:  // Old rule format: remove in 1.19.
+      LegacyWindowRules::WriteConversion();
       return WmMessageDisposition::Handled;
 
     case WM_APP_RECONCILE_NOW:

@@ -184,8 +184,7 @@ struct WindowRecord {
   // be placed, so a window still minimized, cloaked or on an inactive desktop
   // gets it later.
   std::optional<Placement::FloatingPlacementHint> pendingFloatingPlacement;
-  // Set by an Always-floating rule. The policy is retained on the record so a
-  // title change cannot make an explicitly protected window tileable by accident.
+  // Set while an Always Float rule matches.
   bool alwaysFloating = false;
   WindowConstraints constraints{};
   // The visible ghost's fixed frame size in physical pixels while it stands in
@@ -383,6 +382,8 @@ class Workspace {
   std::vector<HWND> WindowsAwaitingFloatingPlacement() const;
   // Applies an Always-floating rule: marks the record and floats it if needed.
   bool EnforceAlwaysFloating(HWND hwnd);
+  // Allows tiling later while leaving the window floating where it is.
+  bool ClearAlwaysFloating(HWND hwnd);
 
   // --- Comparing and rolling back --------------------------------------------
 
@@ -722,6 +723,21 @@ class WorkspaceRepository {
   bool IsSuspendedMaximized(HWND hwnd) const;
   // The owning workspaces in which `hwnd` waits for a floating placement.
   std::vector<DesktopMonitorKey> OwnersAwaitingFloatingPlacement(HWND hwnd) const;
+  // The owning workspaces whose record of `hwnd` `test` accepts, read in place:
+  // a caller updates only these instead of copying every owner to find out.
+  template <typename Test>
+  std::vector<DesktopMonitorKey> OwnersWhereRecord(HWND hwnd, Test&& test) const {
+    std::vector<DesktopMonitorKey> owners;
+    const auto ownersIt = ownersByWindow_.find(hwnd);
+    if (!hwnd || ownersIt == ownersByWindow_.end()) return owners;
+    for (const DesktopMonitorKey& key : ownersIt->second) {
+      const auto stateIt = states_.find(key);
+      if (stateIt == states_.end()) continue;
+      const WindowRecord* record = stateIt->second.Find(hwnd);
+      if (record && test(*record)) owners.push_back(key);
+    }
+    return owners;
+  }
   // Workspaces with a record for `hwnd`. Normally zero or one; more than one
   // means ownership needs repair (Reconcile::EnsureUniqueWindowOwnership).
   std::vector<DesktopMonitorKey> OwnersOf(HWND hwnd) const;

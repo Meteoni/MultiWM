@@ -138,18 +138,25 @@ static bool RotateFocusedSplit(bool clockwise, HWND foreground) {
     return false;
   }
 
+  // Choose between the quarter and the half turn with the windows' current
+  // minimum sizes. The commit refreshes them too, and would otherwise refuse a
+  // quarter turn planned with outdated ones instead of falling back.
+  Workspace refreshed = workspace;
+  if (Placement::RefreshWorkspaceNativeConstraints(refreshed, true, L"rotate split")) {
+    g_workspaces.Save(current->key, refreshed);
+  }
   using Kind = Placement::UserLayoutMutationKind;
-  Placement::UserLayoutMutation mutation{current->key, current->monitor, workspace, focused, Kind::BspRotate,
+  Placement::UserLayoutMutation mutation{current->key, current->monitor, refreshed, focused, Kind::BspRotate,
                                          L"Rotate split"};
   const Layout::Axis axis =
       tree.Nodes()[divider].direction.value_or(Layout::DefaultBspSplitAxis(tree, divider, metrics.workArea));
-  Workspace candidate = workspace;
+  Workspace candidate = refreshed;
   Layout::TurnBspSplit(candidate, divider, metrics.workArea);
   // Clockwise, the left side goes on top and the top side goes right.
   if (clockwise == (axis == Layout::Axis::Y)) candidate.SwapBspSplitSides(divider);
   const bool halfTurn = !Placement::PlanUserLayoutMutation(mutation, candidate, metrics);
   if (halfTurn) {
-    candidate = workspace;
+    candidate = refreshed;
     candidate.SwapBspSplitSides(divider);
     mutation.kind = Kind::Order;
   }
@@ -224,15 +231,9 @@ void FloatFocusedWindow() {
     return ReportNoTargetWindow(current);
   }
 
-  Placement::FloatingPlacementHint hint;
-  hint.intent = Placement::FloatingPlacementIntent::CenterWithFloatingSize;
-
-  Placement::CancelConformanceLease(tiled);
-  Placement::DiscardPendingSettlingRecovery(tiled);
-  if (!workspace.Float(tiled)) return;
-  Placement::PlaceFloatingWindowByHint(key, workspace, tiled, hint);
-  g_workspaces.Save(key, workspace);
-  Placement::ArrangeWorkspace(key);
+  if (!Reconcile::FloatTiledWindow(key, workspace, tiled, Placement::FloatingPlacementIntent::CenterWithFloatingSize)) {
+    return;
+  }
   Wh_Log(L"Focused window floated %p", tiled);
   Diagnostics::RecordEvent(L"Float Focused hwnd=%p", tiled);
 }
@@ -426,6 +427,7 @@ void TileWindows(HMONITOR monitor = nullptr) {
     if (key != targetKey) Placement::ArrangeWorkspace(key);
   }
 
+  Reconcile::RunDiscoveredWindowRules();
   TrayUi::RefreshForMonitor(monitor);
   Wh_Log(L"Manual tile/global reconcile completed");
   Diagnostics::RecordEvent(L"Tile Workspace command completed monitor=%p", monitor);

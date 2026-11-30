@@ -16,8 +16,13 @@ below are separate steps.
 - **Event-driven publication.** Between messages, repository revisions, mode,
   desktop, display and effective routing changes trigger a rebuild. Identical
   contents skip the write. There is no background minimized-window seeding.
-- **ABI 7.0.** The section is `Local\MultiWM.Companion.Snapshot.v7`; the
-  liveness event is `Local\MultiWM.Companion.Alive.v7`. BSP workspaces also
+- **ABI 8.0.** The section is `Local\MultiWM.Companion.Snapshot.v8`; the
+  liveness event is `Local\MultiWM.Companion.Alive.v8`. Rules carry match
+  groups with their comparisons; the companion doesn't evaluate regular
+  expressions, so a window one could decide gets no hint. Rules also carry
+  their events: a window a title-change or focus action matches gets no hint,
+  as MultiWM may run it during admission, and a restore an Always Float rule
+  now matches gets none either. BSP workspaces also
   publish the tiles an arrival tries, in arrangement's order, each with the
   splits above it, so the companion fits the window's minimum with the planner's
   own arithmetic (shared/split_geometry.h). Up to 16 per workspace; past that the

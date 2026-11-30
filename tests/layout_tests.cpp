@@ -1280,18 +1280,34 @@ static void RunCompanionRuleEncodingTests() {
     if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
     ++checks;
   };
-  std::vector<WindowRule> rules(4);
+  auto group = [](std::vector<std::wstring> processes, std::vector<std::wstring> classes = {},
+                  std::vector<std::wstring> titles = {}) {
+    RuleMatchGroup result;
+    result.process.values = std::move(processes);
+    result.windowClass.values = std::move(classes);
+    result.title.match = RuleTextMatch::Contains;
+    result.title.values = std::move(titles);
+    return result;
+  };
+  std::vector<WindowRule> rules(6);
   rules[0].treatment = WindowRuleTreatment::Exclude;
-  rules[0].processNames = {L"Steam.exe"};
+  rules[0].matchGroups = {group({L"Steam.exe"})};
   rules[1].treatment = WindowRuleTreatment::TraceToOwner;
-  rules[1].classNames = {L"OwnerHelper"};
+  rules[1].matchGroups = {group({}, {L"OwnerHelper"})};
   rules[2].treatment = WindowRuleTreatment::FloatingPlacementOverride;
   rules[2].preserveFloatingSize = false;
   rules[2].floatingSizeDip = {720, 480};
-  rules[2].classNames = {L"Chrome_WidgetWin_1"};
-  rules[2].titleFragments = {L"Préférences, avancées", L"设置"};
+  rules[2].matchGroups = {group({}, {L"Chrome_WidgetWin_1"}, {L"Préférences, avancées", L"设置"}),
+                          group({L"pip.exe"})};
+  rules[2].matchGroups[0].caseSensitive = true;
+  rules[2].matchGroups[1].process.match = RuleTextMatch::NotRegex;
   rules[3].treatment = WindowRuleTreatment::DefaultToFloating;
-  rules[3].processNames = {L"a.exe", L"b.exe"};
+  rules[3].matchGroups = {group({L"a.exe", L"b.exe"})};
+  rules[4].treatment = WindowRuleTreatment::Close;
+  rules[4].events = kRuleOnTitleChange;  // Can run as the window is admitted: kept, with its events.
+  rules[4].matchGroups = {group({L"c.exe"})};
+  rules[5].treatment = WindowRuleTreatment::KeepOnTop;
+  rules[5].matchGroups = {group({L"d.exe"})};
 
   std::vector<uint8_t> buffer(CompanionAbi::kRulesCapacity);
   bool complete = false;
@@ -1299,17 +1315,18 @@ static void RunCompanionRuleEncodingTests() {
       CompanionAbi::SerializeRules(rules, buffer.data(), CompanionAbi::kRulesCapacity, &complete);
   std::vector<CompanionAbi::SnapshotRule> decoded;
   check(complete && CompanionAbi::DeserializeRules(buffer.data(), size, &decoded), "rules round-trip");
-  check(decoded.size() == 3, "trace-to-owner rules are left out");
+  check(decoded.size() == 4, "trace-to-owner and keep-on-top rules are left out");
   auto same = [](const WindowRule& original, const CompanionAbi::SnapshotRule& copy) {
-    return original.treatment == copy.treatment && original.processNames == copy.processNames &&
-           original.classNames == copy.classNames && original.titleFragments == copy.titleFragments &&
+    return original.treatment == copy.treatment && original.events == copy.events &&
+           original.matchGroups == copy.matchGroups &&
            original.preserveFloatingSize == copy.preserveFloatingSize &&
            original.useWorkspaceSize == copy.useWorkspaceSize &&
            original.floatingSizeDip.width == copy.floatingSizeDip.width &&
            original.floatingSizeDip.height == copy.floatingSizeDip.height;
   };
-  check(same(rules[0], decoded[0]) && same(rules[2], decoded[1]) && same(rules[3], decoded[2]),
-        "decoded rules keep every field");
+  check(same(rules[0], decoded[0]) && same(rules[2], decoded[1]) && same(rules[3], decoded[2]) &&
+            same(rules[4], decoded[3]),
+        "decoded rules keep every field, including events, match operators and case sensitivity");
 
   // A full buffer keeps whole rules only and reports itself incomplete.
   const uint32_t firstRuleSize =
@@ -1323,6 +1340,437 @@ static void RunCompanionRuleEncodingTests() {
   check(!CompanionAbi::DeserializeRules(buffer.data(), truncated - 1, &decoded) && decoded.empty(),
         "cut data is rejected");
   std::printf("Passed %d companion rule encoding checks.\n", checks);
+}
+
+// Window rule settings as Windhawk stores them, for LoadWindowRules.
+struct FakeRuleSettings {
+  std::map<std::wstring, std::wstring> text;
+  std::map<std::wstring, int> numbers;
+
+  Configuration::SettingsReader Reader() {
+    return {[this](const std::wstring& name) { return text.contains(name) ? text[name] : std::wstring(); },
+            [this](const std::wstring& name) { return numbers.contains(name) ? numbers[name] : 0; }};
+  }
+  // Rule `i`, whose actions run once, when MultiWM starts managing a window.
+  std::wstring Rule(int i, bool enabled) {
+    const std::wstring prefix = L"rules.WindowRules[" + std::to_wstring(i) + L"].";
+    numbers[prefix + L"Enabled"] = enabled;
+    numbers[prefix + L"Actions.RunOnce"] = 1;
+    numbers[prefix + L"Actions.On.Discovered"] = 1;
+    return prefix;
+  }
+  void Property(const std::wstring& rule, const wchar_t* name) { numbers[rule + L"Properties." + name] = 1; }
+  void FloatingSize(const std::wstring& rule, const wchar_t* size) { text[rule + L"Properties.FloatingSize"] = size; }
+  void Match(const std::wstring& rule, int j, const wchar_t* process, const wchar_t* title, const wchar_t* titleMatch) {
+    const std::wstring group = rule + L"Match[" + std::to_wstring(j) + L"].";
+    text[group + L"Process"] = process;
+    text[group + L"ProcessMatch"] = L"equals";
+    text[group + L"ClassMatch"] = L"equals";
+    text[group + L"Title"] = title;
+    text[group + L"TitleMatch"] = titleMatch;
+  }
+  std::wstring Command(const std::wstring& rule, int k, const wchar_t* action) {
+    const std::wstring path = rule + L"Actions.Commands[" + std::to_wstring(k) + L"].";
+    text[path + L"Action"] = action;
+    return path;
+  }
+};
+
+// Window rules: field comparisons and reading their settings.
+static void RunWindowRuleSettingsTests() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  using SharedRules::MatchCondition;
+  using SharedRules::RuleMatch;
+  auto condition = [](RuleTextMatch match, std::vector<std::wstring> values) {
+    RuleTextCondition result;
+    result.match = match;
+    result.values = std::move(values);
+    return result;
+  };
+  const auto apps = condition(RuleTextMatch::Equals, {L"a.exe", L"B.exe"});
+  check(MatchCondition(apps, L"b.EXE", false) == RuleMatch::Yes, "equals ignores case and tries each alternative");
+  check(MatchCondition(apps, L"b.EXE", true) == RuleMatch::No, "case-sensitive equals");
+  const auto edge = condition(RuleTextMatch::Equals, {L"msedge"});
+  check(MatchCondition(edge, L"msedge.exe", false, true) == RuleMatch::Yes &&
+            MatchCondition(edge, L"msedge.exe", false) == RuleMatch::No &&
+            MatchCondition(condition(RuleTextMatch::NotEquals, {L"msedge"}), L"msedge.exe", false, true) ==
+                RuleMatch::No,
+        "an app name matches without .exe, and only an app name");
+  check(MatchCondition(condition(RuleTextMatch::Contains, {L"picture"}), L"Picture in Picture", false) ==
+            RuleMatch::Yes,
+        "contains");
+  check(MatchCondition(condition(RuleTextMatch::NotEquals, {L"a.exe", L"b.exe"}), L"c.exe", false) == RuleMatch::Yes &&
+            MatchCondition(condition(RuleTextMatch::NotEquals, {L"a.exe", L"b.exe"}), L"B.EXE", false) == RuleMatch::No,
+        "is not means none of the alternatives");
+  check(MatchCondition(condition(RuleTextMatch::NotContains, {L"Settings"}), L"App - settings", false) == RuleMatch::No,
+        "doesn't contain");
+  auto pattern = condition(RuleTextMatch::Regex, {L"picture.in.picture"});
+  check(MatchCondition(pattern, L"Picture-in-Picture", false) == RuleMatch::Unknown,
+        "an uncompiled regular expression can't be decided (the companion's copy)");
+  pattern.regex = Configuration::CompileRuleRegex(pattern.values[0], false);
+  check(pattern.regex && MatchCondition(pattern, L"Picture-in-Picture", false) == RuleMatch::Yes,
+        "a regular expression matches anywhere, ignoring case");
+  pattern.match = RuleTextMatch::NotRegex;
+  check(MatchCondition(pattern, L"Picture-in-Picture", false) == RuleMatch::No, "doesn't match regular expression");
+  check(!Configuration::CompileRuleRegex(L"(unclosed", false), "an invalid regular expression doesn't compile");
+  struct UnfinishedSearch final : RuleRegex {
+    std::optional<bool> Search(const std::wstring&) const override { return std::nullopt; }
+  };
+  pattern.regex = std::make_shared<UnfinishedSearch>();
+  check(MatchCondition(pattern, L"anything", false) == RuleMatch::Unknown,
+        "a search that couldn't finish doesn't satisfy \"doesn't match\"");
+
+  // A real window: class Static, this process, a picture-in-picture title.
+  HWND window = CreateWindowExW(0, L"Static", L"Picture in Picture", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+  check(window != nullptr, "create a window to match");
+  WindowRule pip;
+  pip.matchGroups.emplace_back();
+  pip.matchGroups[0].windowClass.values = {L"static"};
+  pip.matchGroups[0].title = condition(RuleTextMatch::Regex, {L"picture.in.picture"});
+  pip.matchGroups[0].title.regex = Configuration::CompileRuleRegex(L"picture.in.picture", false);
+  const std::wstring appName = Platform::Windows::GetWindowProcessName(window);
+  check(_wcsicmp(appName.c_str(), L"layout_tests.exe") == 0 &&
+            Platform::Windows::g_processNames.names.contains(window) &&
+            Platform::Windows::GetWindowProcessName(window) == appName,
+        "a window's app name is read once and remembered");
+  Platform::Windows::ForgetWindowProcessName(window);
+  check(!Platform::Windows::g_processNames.names.contains(window), "and forgotten when the window goes");
+  SharedRules::LazyWindowFacts facts(window, Platform::Windows::GetWindowProcessName);
+  check(SharedRules::RuleMatchesWindow(pip, facts), "every field of a group must match");
+  pip.matchGroups[0].process = condition(RuleTextMatch::NotEquals, {L"layout_tests.exe"});
+  check(!SharedRules::RuleMatchesWindow(pip, facts), "one field that doesn't match fails the group");
+  pip.matchGroups.emplace_back();
+  pip.matchGroups[1].windowClass.values = {L"Static"};
+  check(SharedRules::RuleMatchesWindow(pip, facts), "any group matching is enough");
+  pip.matchGroups[1].caseSensitive = true;
+  pip.matchGroups[1].windowClass.values = {L"static"};
+  check(!SharedRules::RuleMatchesWindow(pip, facts), "a case-sensitive group compares case");
+  WindowRule notKeep;
+  notKeep.matchGroups.emplace_back();
+  notKeep.matchGroups[0].process = condition(RuleTextMatch::NotEquals, {L"keep.exe"});
+  SharedRules::LazyWindowFacts unreadable(window, [](HWND) { return std::wstring(); });
+  check(SharedRules::RuleMatchesWindow(notKeep, facts) && !SharedRules::RuleMatchesWindow(notKeep, unreadable),
+        "\"app is not\" matches another app, but not a window whose app couldn't be read");
+  // Long titles: read up to the cap, and undecided past it rather than wrong.
+  WindowRule containsNeedle;
+  containsNeedle.matchGroups.emplace_back();
+  containsNeedle.matchGroups[0].title = condition(RuleTextMatch::Contains, {L"needle"});
+  WindowRule lacksNeedle = containsNeedle;
+  lacksNeedle.matchGroups[0].title.match = RuleTextMatch::NotContains;
+  SetWindowTextW(window, (std::wstring(520, L'x') + L" needle").c_str());
+  SharedRules::LazyWindowFacts longTitle(window, Platform::Windows::GetWindowProcessName);
+  check(SharedRules::RuleMatchesWindow(containsNeedle, longTitle) && !SharedRules::RuleMatchesWindow(lacksNeedle, longTitle),
+        "a 527-character title is read whole");
+  SetWindowTextW(window, (std::wstring(3000, L'x') + L" needle").c_str());
+  SharedRules::LazyWindowFacts cutTitle(window, Platform::Windows::GetWindowProcessName);
+  check(cutTitle.TitleCut() && SharedRules::MatchRule(containsNeedle, cutTitle) == SharedRules::RuleMatch::Unknown &&
+            SharedRules::MatchRule(lacksNeedle, cutTitle) == SharedRules::RuleMatch::Unknown &&
+            !SharedRules::RuleMatchesWindow(lacksNeedle, cutTitle),
+        "past the cap a title decides neither way, so \"doesn't contain\" can't match by mistake");
+  SetWindowTextW(window, L"Picture in Picture");
+  WindowRule floatStatic;
+  floatStatic.treatment = WindowRuleTreatment::DefaultToFloating;
+  floatStatic.matchGroups.emplace_back();
+  floatStatic.matchGroups[0].windowClass.values = {L"Static"};
+  WindowRule tilePictures = floatStatic;
+  tilePictures.treatment = WindowRuleTreatment::Tile;
+  tilePictures.matchGroups[0].title = condition(RuleTextMatch::Contains, {L"picture"});
+  check(SharedRules::FloatsAtDiscovery(std::vector<WindowRule>{floatStatic}, facts) &&
+            !SharedRules::FloatsAtDiscovery(std::vector<WindowRule>{tilePictures, floatStatic}, facts) &&
+            SharedRules::FloatsAtDiscovery(std::vector<WindowRule>{floatStatic, tilePictures}, facts),
+        "of Float and Tile, the first matching rule decides, as for every command");
+  DestroyWindow(window);
+
+  // Settings: a rule's properties, then its actions, each become an entry.
+  FakeRuleSettings settings;
+  const std::wstring pipRule = settings.Rule(0, true);
+  settings.numbers[pipRule + L"Actions.On.TitleChange"] = 1;
+  settings.Match(pipRule, 0, L"chrome.exe, msedge.exe", L"Picture.in.Picture", L"regex");
+  settings.Property(pipRule, L"AlwaysFloat");
+  settings.Property(pipRule, L"KeepOnTop");
+  settings.FloatingSize(pipRule, L"480, 270");
+  settings.Command(pipRule, 0, L"tile");
+  const std::wstring disabled = settings.Rule(1, false);
+  settings.Match(disabled, 0, L"x.exe", L"", L"contains");
+  settings.Property(disabled, L"Exclude");
+  const std::wstring broken = settings.Rule(2, true);
+  settings.Match(broken, 0, L"", L"(unclosed", L"regex");
+  settings.Property(broken, L"Exclude");
+  const std::wstring moved = settings.Rule(3, true);
+  settings.Match(moved, 0, L"code.exe", L"", L"contains");
+  settings.text[moved + L"Name"] = L"Code";
+  settings.FloatingSize(moved, L"huge");
+  settings.Command(moved, 0, L"none");
+  settings.text[settings.Command(moved, 1, L"move") + L"Monitor"] = L"primary";
+  const std::wstring titled = settings.Rule(4, true);
+  settings.Match(titled, 0, L"", L"Settings", L"contains");
+  settings.FloatingSize(titled, L"720, 480");
+  settings.Command(titled, 0, L"float");
+  const std::wstring misplaced = settings.Rule(5, true);  // Commands outside Actions: loads nothing.
+  settings.Match(misplaced, 0, L"calc.exe", L"", L"contains");
+  settings.text[misplaced + L"Commands[0].Action"] = L"always_floating";
+
+  g_settings.problems.clear();
+  Configuration::LoadWindowRules(settings.Reader());
+  const std::vector<WindowRule>& loaded = g_settings.windowRules;
+  check(loaded.size() == 7, "PiP's three properties and action, one move, a size and a float; disabled and broken skipped");
+  check(loaded[0].treatment == WindowRuleTreatment::AlwaysFloating && loaded[0].ruleNumber == 1 &&
+            loaded[0].matchGroups.size() == 1 &&
+            loaded[0].matchGroups[0].process.values == std::vector<std::wstring>({L"chrome.exe", L"msedge.exe"}) &&
+            loaded[0].matchGroups[0].title.match == RuleTextMatch::Regex && loaded[0].matchGroups[0].title.regex,
+        "a rule keeps its alternatives, operators and compiled pattern");
+  check(loaded[1].treatment == WindowRuleTreatment::FloatingPlacementOverride && !loaded[1].preserveFloatingSize &&
+            loaded[1].floatingSizeDip.width == 480 && loaded[1].floatingSizeDip.height == 270 &&
+            loaded[2].treatment == WindowRuleTreatment::KeepOnTop && loaded[3].treatment == WindowRuleTreatment::Tile &&
+            loaded[3].events == (kRuleOnDiscovered | kRuleOnTitleChange) && loaded[3].runOnce,
+        "properties come first, then actions with the rule's events");
+  check(loaded[4].treatment == WindowRuleTreatment::InitialPlacement && loaded[4].monitor == RuleMonitor::Primary &&
+            loaded[4].ruleNumber == 4,
+        "None actions are skipped and Move reads its destination");
+  check(loaded[5].treatment == WindowRuleTreatment::FloatingPlacementOverride &&
+            loaded[5].matchGroups[0].title.match == RuleTextMatch::Contains &&
+            loaded[5].matchGroups[0].title.values == std::vector<std::wstring>({L"Settings"}) &&
+            loaded[5].floatingSizeDip.width == 720 && loaded[6].treatment == WindowRuleTreatment::DefaultToFloating &&
+            loaded[6].events == kRuleOnDiscovered && loaded[6].ruleNumber == 5,
+        "a title fragment, a size and a Float that runs when a window is discovered");
+  check(std::ranges::any_of(g_settings.problems,
+                            [](const std::wstring& problem) {
+                              return problem == L"Window rule 3 ignored: invalid regular expression";
+                            }),
+        "an invalid regular expression ignores its whole rule");
+  check(std::ranges::any_of(g_settings.problems,
+                            [](const std::wstring& problem) {
+                              return problem == L"Window rule \"Code\" Floating Size ignored: invalid size";
+                            }),
+        "a named rule is named in messages, and an invalid property is skipped alone");
+  check(std::ranges::any_of(g_settings.problems,
+                            [](const std::wstring& problem) {
+                              return problem == L"Window rule 6 does nothing: set a property or an action";
+                            }),
+        "a rule that matches windows but sets nothing says so");
+  check(g_settings.windowRulesWatchTitles && !g_settings.windowRulesWatchFocus,
+        "a property's title match watches titles");
+
+  // Run once remembers a rule by its content, as GlazeWM does.
+  const uint64_t pipKey = loaded[0].runKey;
+  check(pipKey != 0 && loaded[3].runKey == pipKey && loaded[4].runKey != pipKey,
+        "a rule's commands share one Run once key, and other rules have their own");
+  settings.text[pipRule + L"Name"] = L"Picture in picture";
+  Configuration::LoadWindowRules(settings.Reader());
+  check(g_settings.windowRules[0].runKey == pipKey, "renaming a rule keeps its key");
+  settings.text[pipRule + L"Actions.Commands[0].Action"] = L"float";
+  Configuration::LoadWindowRules(settings.Reader());
+  check(g_settings.windowRules[0].runKey != pipKey, "editing a rule's actions changes its key");
+  const uint64_t editedKey = g_settings.windowRules[0].runKey;
+  settings.numbers[pipRule + L"Actions.On.TitleChange"] = 0;
+  settings.numbers[pipRule + L"Actions.On.Focus"] = 1;
+  Configuration::LoadWindowRules(settings.Reader());
+  check(IsRuleProperty(g_settings.windowRules[0].treatment) && g_settings.windowRules[0].runKey != editedKey,
+        "editing when its actions run changes its key, though properties come first");
+  // Class "2" with title "contains", and title "regex 1": the same text in a
+  // row, so the key must keep fields apart.
+  WindowRule apart;
+  apart.treatment = WindowRuleTreatment::Tile;
+  apart.ruleNumber = 1;
+  RuleMatchGroup group;
+  group.windowClass.values = {L"2"};
+  group.title.match = RuleTextMatch::Contains;
+  apart.matchGroups = {group};
+  WindowRule shifted = apart;
+  shifted.ruleNumber = 2;
+  shifted.matchGroups[0].windowClass.values.clear();
+  shifted.matchGroups[0].title = {};
+  shifted.matchGroups[0].title.match = RuleTextMatch::Regex;
+  shifted.matchGroups[0].title.values = {L"1"};
+  std::vector<WindowRule> pair = {apart, shifted};
+  Configuration::AssignRuleRunKeys(pair);
+  check(pair[0].runKey != pair[1].runKey, "rules whose fields differ get different keys");
+
+  // Every property and action the settings offer is one MultiWM reads.
+  FakeRuleSettings each;
+  const std::wstring every = each.Rule(0, true);
+  each.Match(every, 0, L"a.exe", L"", L"contains");
+  int action = 0;
+  for (const WindowRuleCommandInfo& info : kWindowRuleCommands) {
+    if (info.treatment == WindowRuleTreatment::FloatingPlacementOverride) {
+      each.FloatingSize(every, L"App");
+    } else if (info.property) {
+      each.Property(every, info.settingName);
+    } else {
+      const std::wstring path = each.Command(every, action++, info.settingName);
+      if (info.treatment == WindowRuleTreatment::InitialPlacement) each.text[path + L"Monitor"] = L"primary";
+    }
+  }
+  g_settings.problems.clear();
+  Configuration::LoadWindowRules(each.Reader());
+  check(g_settings.problems == std::vector<std::wstring>{L"Window rule 1: Exclude stops all but Drag Moves Its Owner"},
+        "a rule with Exclude and other settings reports one problem");
+  bool allRead = g_settings.windowRules.size() == std::size(kWindowRuleCommands);
+  for (const WindowRuleCommandInfo& info : kWindowRuleCommands) {
+    allRead = allRead && std::ranges::count_if(g_settings.windowRules, [&](const WindowRule& rule) {
+                           return rule.treatment == info.treatment;
+                         }) == 1;
+  }
+  check(allRead, "each property's field and each action's name reads back as that command");
+
+  FakeRuleSettings helper;
+  const std::wstring dragHelper = helper.Rule(0, true);
+  helper.Match(dragHelper, 0, L"a.exe", L"", L"contains");
+  helper.Property(dragHelper, L"Exclude");
+  helper.Property(dragHelper, L"DragMovesOwner");
+  g_settings.problems.clear();
+  Configuration::LoadWindowRules(helper.Reader());
+  check(g_settings.windowRules.size() == 2 && g_settings.problems.empty(),
+        "Exclude with Drag Moves Its Owner is fine: dragging works on windows MultiWM doesn't manage");
+  FakeRuleSettings pinned;
+  const std::wstring excludedOnTop = pinned.Rule(0, true);
+  pinned.Match(excludedOnTop, 0, L"a.exe", L"", L"contains");
+  pinned.Property(excludedOnTop, L"Exclude");
+  pinned.Property(excludedOnTop, L"KeepOnTop");
+  g_settings.problems.clear();
+  Configuration::LoadWindowRules(pinned.Reader());
+  check(g_settings.problems == std::vector<std::wstring>{L"Window rule 1: Exclude stops all but Drag Moves Its Owner"},
+        "Exclude with Keep on Top says it won't apply");
+
+  // YAML typed in may leave out fields at their defaults; none of it may read
+  // as the end of a list.
+  FakeRuleSettings compact;
+  compact.numbers[L"rules.WindowRules[0].Enabled"] = 0;
+  compact.text[L"rules.WindowRules[0].Match[0].Class"] = L"Hidden";
+  compact.numbers[L"rules.WindowRules[0].Properties.Exclude"] = 1;
+  compact.numbers[L"rules.WindowRules[1].Enabled"] = 1;
+  compact.text[L"rules.WindowRules[1].Match[0].Process"] = L"a.exe";
+  compact.text[L"rules.WindowRules[1].Match[1].Title"] = L"Settings";
+  compact.text[L"rules.WindowRules[1].Match[2].Class"] = L"Dialog";
+  compact.numbers[L"rules.WindowRules[1].Properties.AlwaysFloat"] = 1;
+  Configuration::LoadWindowRules(compact.Reader());
+  check(g_settings.windowRules.size() == 1 && g_settings.windowRules[0].matchGroups.size() == 3 &&
+            g_settings.windowRules[0].matchGroups[0].process.match == RuleTextMatch::Equals &&
+            g_settings.windowRules[0].matchGroups[1].title.match == RuleTextMatch::Contains &&
+            g_settings.windowRules[0].matchGroups[2].windowClass.values == std::vector<std::wstring>({L"Dialog"}),
+        "groups without comparison fields load with the defaults, and a disabled rule doesn't end the list");
+
+  // Typed YAML can hold any text: an unknown option is named, never guessed.
+  FakeRuleSettings typed;
+  const std::wstring misspelt = typed.Rule(0, true);
+  typed.Match(misspelt, 0, L"a.exe", L"", L"contains");
+  typed.text[misspelt + L"Match[0].ProcessMatch"] = L"not_equal";
+  typed.Command(misspelt, 0, L"float");
+  const std::wstring gap = typed.Rule(1, true);
+  typed.Match(gap, 0, L"b.exe", L"", L"contains");
+  typed.Command(gap, 0, L"flaot");
+  typed.Command(gap, 2, L"float");  // Commands[1] left out.
+  g_settings.problems.clear();
+  Configuration::LoadWindowRules(typed.Reader());
+  check(g_settings.windowRules.size() == 1 && g_settings.windowRules[0].ruleNumber == 2 &&
+            g_settings.windowRules[0].treatment == WindowRuleTreatment::DefaultToFloating,
+        "an unknown comparison ignores its rule, and a command after a missing one loads");
+  check(g_settings.problems == std::vector<std::wstring>{L"Window rule 1 ignored: unknown comparison",
+                                                         L"Window rule 2: unknown action \"flaot\""},
+        "unknown comparisons and actions are named");
+
+  g_settings.problems.clear();
+  Configuration::LoadWindowRules(FakeRuleSettings{}.Reader());
+  check(g_settings.windowRules.empty() && g_settings.problems.empty() && !g_settings.windowRulesWatchTitles,
+        "no rules, no problems");
+  std::printf("Passed %d window rule checks.\n", checks);
+}
+
+// Old rule format: remove in 1.19, with its call.
+static void RunOldWindowRuleFormatTests() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  FakeRuleSettings settings;
+  const std::wstring kept = settings.Rule(0, true);
+  settings.Match(kept, 0, L"code.exe", L"", L"contains");
+  settings.Property(kept, L"Exclude");
+  const std::wstring broken = settings.Rule(1, true);
+  settings.Match(broken, 0, L"", L"(unclosed", L"regex");
+  settings.Property(broken, L"Exclude");
+  settings.text[L"windowRules.Rules[0].Process"] = L"Calc.exe";
+  settings.text[L"windowRules.Rules[0].Treatment"] = L"always_floating";
+  settings.text[L"windowRules.Rules[1].TitleContains"] = L"Settings";
+  settings.text[L"windowRules.Rules[1].Treatment"] = L"override_size_when_centering";
+  settings.text[L"windowRules.Rules[1].Size"] = L"720, 480";
+  settings.text[L"windowRules.Rules[2].Class"] = L"X";
+  settings.text[L"windowRules.Rules[2].Treatment"] = L"default_to_floating";
+
+  g_settings.problems.clear();
+  Configuration::LoadWindowRules(settings.Reader());
+  const std::vector<WindowRule>& loaded = g_settings.windowRules;
+  check(loaded.size() == 4 && loaded[1].ruleNumber == 2 && loaded[3].ruleNumber == 4,
+        "old rows come after the new rules, numbered after them");
+  check(loaded[1].treatment == WindowRuleTreatment::AlwaysFloating &&
+            loaded[1].matchGroups[0].process.values == std::vector<std::wstring>({L"Calc.exe"}) &&
+            loaded[1].matchGroups[0].process.match == RuleTextMatch::Equals,
+        "an old app match becomes an exact app comparison");
+  check(loaded[2].treatment == WindowRuleTreatment::FloatingPlacementOverride &&
+            loaded[2].matchGroups[0].title.match == RuleTextMatch::Contains &&
+            loaded[2].floatingSizeDip.width == 720 && loaded[3].treatment == WindowRuleTreatment::DefaultToFloating &&
+            loaded[3].events == kRuleOnDiscovered,
+        "old titles stay fragments, and old floats run when a window is discovered");
+  check(g_settings.legacyWindowRuleCount == 3 && g_settings.problems.size() == 2 &&
+            g_settings.problems.back().starts_with(L"3 window rules use the old format"),
+        "old-format rules are counted, and the reminder comes after real problems");
+
+  // Convert Old Window Rules writes the old rows as MultiWM read them.
+  const auto converted = LegacyWindowRules::ConvertedRules();
+  check(converted.size() == 3 && converted.front().ruleNumber == 2, "the converted rules are the old rows");
+  const std::wstring yaml = LegacyWindowRules::FormatRules(converted);
+  const std::wstring firstRule =
+      L"    - Name: ''\r\n"
+      L"      Enabled: true\r\n"
+      L"      Match:\r\n"
+      L"        - Process: 'Calc.exe'\r\n"
+      L"          ProcessMatch: equals\r\n"
+      L"          Class: ''\r\n"
+      L"          ClassMatch: equals\r\n"
+      L"          Title: ''\r\n"
+      L"          TitleMatch: contains\r\n"
+      L"          CaseSensitive: false\r\n"
+      L"      Properties:\r\n"
+      L"        Exclude: false\r\n"
+      L"        AlwaysFloat: true\r\n"
+      L"        DragMovesOwner: false\r\n"
+      L"        KeepOnTop: false\r\n"
+      L"        FloatingSize: ''\r\n"
+      L"      Actions:\r\n"
+      L"        'On':\r\n"
+      L"          Discovered: true\r\n"
+      L"          TitleChange: false\r\n"
+      L"          Focus: false\r\n"
+      L"        RunOnce: true\r\n"
+      L"        Commands:\r\n"
+      L"          - Action: none\r\n"
+      L"            Monitor: any\r\n"
+      L"            MonitorId: ''\r\n"
+      L"            DesktopNumber: 0\r\n"
+      L"            DesktopName: ''\r\n"
+      L"            FollowWindow: false\r\n";
+  check(yaml.starts_with(firstRule), "an old rule becomes a new rule in the settings' YAML layout");
+  check(yaml.contains(L"Title: 'Settings'") && yaml.contains(L"FloatingSize: '720, 480'") &&
+            yaml.contains(L"Class: 'X'") && yaml.contains(L"- Action: float\r\n"),
+        "titles, sizes and treatments carry over, as properties or actions");
+  check(LegacyWindowRules::JoinRuleValues({L"Préférences, avancées", L"it's"}) == L"Préférences\\, avancées, it's" &&
+            LegacyWindowRules::QuoteYaml(L"it's") == L"'it''s'",
+        "commas in a value are escaped and quotes doubled");
+  const std::vector<std::wstring> backslashed{L"C:\\", L"x, y", L"z\\"};
+  check(Configuration::ParseWindowRuleList(LegacyWindowRules::JoinRuleValues(backslashed).c_str()) == backslashed,
+        "values written back read the same, even one ending in a backslash");
+  check(LegacyWindowRules::QuoteYaml(L"a\nb \"c\" \\") == L"\"a\\nb \\\"c\\\" \\\\\"",
+        "a value with a newline is double-quoted with escapes");
+  g_settings.windowRules.clear();
+  g_settings.legacyWindowRuleCount = 0;
+  g_settings.problems.clear();
+  std::printf("Passed %d old window rule format checks.\n", checks);
 }
 
 static void RunRestorePublicationTests() {
@@ -2367,6 +2815,8 @@ int main() {
   RunPlanningTraceDigest();
   RunAdmissionPredictionTests();
   RunCompanionRuleEncodingTests();
+  RunWindowRuleSettingsTests();
+  RunOldWindowRuleFormatTests();  // Old rule format: remove in 1.19.
   RunRestorePublicationTests();
   RunTrackedWindowPublicationTests();
   RunCompanionSnapshotRecoveryTests();

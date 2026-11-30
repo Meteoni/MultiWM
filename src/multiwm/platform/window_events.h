@@ -56,6 +56,7 @@ static bool IsSubscribedWinEvent(DWORD event) {
     case EVENT_OBJECT_HIDE:
     case EVENT_OBJECT_CLOAKED:
     case EVENT_OBJECT_UNCLOAKED:
+    case EVENT_OBJECT_NAMECHANGE:
       return true;
     default:
       return false;
@@ -123,6 +124,9 @@ static void OnWindowDestroyed(HWND hwnd, bool tracked) {
   g_wm.CancelPendingWindowMoves(hwnd);
   g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
   std::erase_if(g_wm.ghosts, [hwnd](const auto& ghost) { return ghost.second == hwnd; });
+  g_wm.ruleRuns.Forget(hwnd);
+  std::erase(g_wm.lifecycle.titleChanges, hwnd);
+  Platform::Windows::ForgetWindowProcessName(hwnd);
   const bool routingKnown = g_wm.routing.evaluated.erase(hwnd) != 0;
   const bool routingPending = g_wm.routing.pending.erase(hwnd) != 0;
   if (tracked || routingKnown || routingPending) QueueWindowEvent(EVENT_OBJECT_DESTROY, hwnd);
@@ -254,6 +258,11 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
 
   hwnd = ResolveMoveSizeTarget(event, hwnd);
   const bool tracked = Platform::Windows::IsWindowTrackedInAnyState(hwnd);
+  if (event == EVENT_OBJECT_NAMECHANGE) {
+    // Window rules may match titles; the WM thread decides whether this matters.
+    if (GetAncestor(hwnd, GA_ROOT) == hwnd && (tracked || IsWindowVisible(hwnd))) QueueWindowEvent(event, hwnd);
+    return;
+  }
   if (event == EVENT_OBJECT_DESTROY) {
     OnWindowDestroyed(hwnd, tracked);
   } else if (event == EVENT_OBJECT_LOCATIONCHANGE) {
@@ -285,24 +294,34 @@ static constexpr WinEventHookSpec kWinEventHookSpecs[] = {
     {&WinEventHooks::state, EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_STATECHANGE, L"state-change"},
 };
 
+// Title changes are frequent, so that hook is installed only while a window
+// rule watches titles (SettingsState::windowRulesWatchTitles). A settings
+// reload restarts the WM thread, which installs the hooks afresh.
+static constexpr WinEventHookSpec kTitleChangeHookSpec{
+    &WinEventHooks::titleChange, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, L"title-change"};
+
 bool AllWinEventHooksInstalled() {
   return std::all_of(std::begin(kWinEventHookSpecs), std::end(kWinEventHookSpecs),
-                     [](const WinEventHookSpec& spec) { return g_hooks.*spec.slot != nullptr; });
+                     [](const WinEventHookSpec& spec) { return g_hooks.*spec.slot != nullptr; }) &&
+         (!g_settings.windowRulesWatchTitles || g_hooks.titleChange);
+}
+
+static void InstallWinEventHook(const WinEventHookSpec& spec) {
+  HWINEVENTHOOK& hook = g_hooks.*spec.slot;
+  if (hook) return;
+  hook = SetWinEventHook(spec.firstEvent, spec.lastEvent, nullptr, WinEventProc, 0, 0,
+                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+  if (!hook) {
+    ++Diagnostics::g_runtime.counters.winEventHookInstallFailures;
+    Wh_Log(L"Failed to install %s WinEvent hook: %lu", spec.name, GetLastError());
+  }
 }
 
 // Installs every hook that is missing; already installed ones are kept.
 bool InstallWinEventHooks() {
   RuntimeLifecycle::AssertWmThread(L"Platform::WindowEvents::InstallWinEventHooks");
-  for (const WinEventHookSpec& spec : kWinEventHookSpecs) {
-    HWINEVENTHOOK& hook = g_hooks.*spec.slot;
-    if (hook) continue;
-    hook = SetWinEventHook(spec.firstEvent, spec.lastEvent, nullptr, WinEventProc, 0, 0,
-                           WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    if (!hook) {
-      ++Diagnostics::g_runtime.counters.winEventHookInstallFailures;
-      Wh_Log(L"Failed to install %s WinEvent hook: %lu", spec.name, GetLastError());
-    }
-  }
+  for (const WinEventHookSpec& spec : kWinEventHookSpecs) InstallWinEventHook(spec);
+  if (g_settings.windowRulesWatchTitles) InstallWinEventHook(kTitleChangeHookSpec);
   return AllWinEventHooksInstalled();
 }
 
@@ -312,6 +331,10 @@ void RemoveWinEventHooks() {
     if (!hook) continue;
     UnhookWinEvent(hook);
     hook = nullptr;
+  }
+  if (g_hooks.titleChange) {
+    UnhookWinEvent(g_hooks.titleChange);
+    g_hooks.titleChange = nullptr;
   }
 }
 

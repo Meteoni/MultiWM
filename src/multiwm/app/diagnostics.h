@@ -645,6 +645,7 @@ static constexpr DiagnosticCounterRowSpec kChurnCounterRows[] = {
     {L"  show", &Counters::lifecycleShow},
     {L"  cloaked", &Counters::lifecycleCloaked},
     {L"  uncloaked", &Counters::lifecycleUncloaked},
+    {L"  title change", &Counters::lifecycleTitleChange},
     {L"Lifecycle schedule requests", &Counters::lifecycleScheduleRequests},
     {L"Lifecycle timer resets", &Counters::lifecycleTimerResets},
     {L"Settled lifecycle reconciles", &Counters::lifecycleReconciles},
@@ -719,6 +720,7 @@ static constexpr DiagnosticCounterRowSpec kRuntimeCounterRows[] = {
     {L"Layout cycle commands", &Counters::layoutCycleCommands},
     {L"Float focused commands", &Counters::floatFocusedCommands},
     {L"Swap master commands", &Counters::swapMasterCommands},
+    {L"Window rule commands run", &Counters::windowRuleCommands},
     {L"Promote window commands", &Counters::promoteWindowCommands},
     {L"Demote window commands", &Counters::demoteWindowCommands},
     {L"Grow window commands", &Counters::growWindowCommands},
@@ -1211,7 +1213,8 @@ static void DumpConfigurationSnapshot(ReportBuilder& report) {
   report.Line(L"Conformance repair interval: %u ms", g_settings.conformanceRepairIntervalMs);
   report.Line(L"Lifecycle settle delay: %u ms", g_settings.reconcileDelayMs);
   report.Line(L"Slow application discovery delay: %u ms", g_settings.slowApplicationDelayMs);
-  report.Line(L"Window rules: %zu", g_settings.windowRules.size());
+  report.Line(L"Window rule commands: %zu (watching titles=%d focus=%d)", g_settings.windowRules.size(),
+              g_settings.windowRulesWatchTitles ? 1 : 0, g_settings.windowRulesWatchFocus ? 1 : 0);
   report.Line(L"Initial window placement: ready=%d pending=%zu",
               g_wm.routing.ready ? 1 : 0, g_wm.routing.pending.size());
   report.TextLine(L"Diagnostic output setting: ", g_settings.diagnosticsOutputPath);
@@ -1412,7 +1415,7 @@ static bool DumpTelemetryConsistency(ReportBuilder& report, const Counters& c) {
       {L"lifecycle categories == lifecycle events",
        c.lifecycleDestroy + c.lifecycleMinimizeStart + c.lifecycleMinimizeEnd + c.lifecycleStateChange +
            c.lifecycleLocationChange + c.lifecycleHide + c.lifecycleShow + c.lifecycleCloaked +
-           c.lifecycleUncloaked,
+           c.lifecycleUncloaked + c.lifecycleTitleChange,
        c.lifecycleEventsProcessed, false},
       {L"placement result sum == placement checks",
        c.placementSuccess + c.placementSuppressedByPhysicalState + c.placementAdjusted +

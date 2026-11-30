@@ -49,6 +49,11 @@ static void ProcessWindowOverflow();
 static void EnumerateCurrentMonitors(std::vector<HMONITOR>& monitors);
 }  // namespace Reconcile
 
+namespace Commands {
+// Defined in commands/commands.h.
+static HWND SetMasterPartner(const Workspace& workspace, HWND focused, HMONITOR monitor);
+}  // namespace Commands
+
 namespace RuntimeLifecycle {
 // Defined in app/wm_thread.h.
 static WmMessageDisposition HandleWmThreadMessage(const MSG& msg);

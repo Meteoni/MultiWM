@@ -1521,6 +1521,15 @@ bool Workspace::EnforceAlwaysFloating(HWND hwnd) {
   return changed;
 }
 
+bool Workspace::ClearAlwaysFloating(HWND hwnd) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::ClearAlwaysFloating");
+  WindowRecord* record = FindMutable(hwnd);
+  if (!record || !record->alwaysFloating) return false;
+  record->alwaysFloating = false;
+  DebugValidateMutation(L"Workspace::ClearAlwaysFloating");
+  return true;
+}
+
 void Workspace::RepairForArrangement(
     const std::vector<HWND>& invalidWindows,
     const std::vector<WindowRecord>& missingActiveRecords) {

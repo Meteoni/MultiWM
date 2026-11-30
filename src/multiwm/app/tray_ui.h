@@ -12,6 +12,7 @@ constexpr UINT kIconId = 1;
 constexpr UINT kContextTileWorkspace = 41001;
 constexpr UINT kContextToggleMode = 41002;
 constexpr UINT kContextLayoutBase = 41100;
+constexpr UINT kContextConvertOldRules = 41003;  // Old rule format: remove in 1.19.
 // The tray text's height for an icon kTrayTextDesignSize pixels square; it
 // scales with the icon.
 constexpr int kTrayTextDesignSize = 32;
@@ -518,6 +519,11 @@ static void ShowContextMenu() {
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
 
+  // Old rule format: remove in 1.19.
+  if (g_settings.legacyWindowRuleCount) {
+    AppendMenuW(menu, MF_STRING, kContextConvertOldRules, L"Convert Old Window Rules");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  }
   AppendMenuW(menu, MF_STRING, kContextTileWorkspace, L"Tile Workspace");
   const ManagementMode targetMode = RuntimeLifecycle::IsAutomaticMode()
                                         ? ManagementMode::Manual
@@ -574,6 +580,11 @@ static void ShowContextMenu() {
     PostThreadMessageW(
         threadId, WM_APP_TILE_WORKSPACE,
         reinterpret_cast<WPARAM>(monitor), 0);
+    return;
+  }
+
+  if (command == kContextConvertOldRules) {  // Old rule format: remove in 1.19.
+    PostThreadMessageW(threadId, WM_APP_CONVERT_OLD_WINDOW_RULES, 0, 0);
     return;
   }
 

@@ -251,7 +251,7 @@ anything. When you see a check repeated after a native call, that is why.
 | Change the drag preview or toasts | `app/drag_preview.h` (what to show during a drag), `app/tray_ui.h` (toast text and theme), `app/overlay.h` (drawing, fades, the overlay thread) |
 | Change the BSP layout | `model/bsp_tree.h` (the stored split tree: insertion, removal), `layout/bsp_layout.h` (its rectangles), `Workspace::SyncBspTree` (keeping it in step with membership; the tree owns BSP's tiled order, and `Workspace::SyncLayoutState` reorders the tiled windows to match) |
 | Change what happens when a window appears | `reconcile/reconcile.h` (admission helpers near the top) |
-| Change a window rule's effect | `app/configuration.h` (parsing) and `platform/native_windows.h` (`FindMatchingWindowRule`) |
+| Change a window rule's effect | `shared/window_rules.h` (commands, events and matching, shared with the companion), `app/configuration.h` (`LoadWindowRules`), `platform/native_windows.h` (`FindMatchingWindowRule`, for properties) and `reconcile/window_rule_commands.h` (actions on their events) |
 | Add a hotkey or tray command | `core/shared_types.h` (IDs), `app/wm_thread.h`, `commands/commands.h` |
 | Investigate a bug report | `app/diagnostics.h`: the report lists counters, workspaces and recent events |
 

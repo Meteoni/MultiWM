@@ -3,6 +3,13 @@
 #include <future>
 #include <thread>
 
+// A window rule match group for the Static windows these tests create.
+static RuleMatchGroup StaticClassGroup() {
+  RuleMatchGroup group;
+  group.windowClass.values = {L"Static"};
+  return group;
+}
+
 // Conformance tests drive lease timing directly (friend of PendingProofs).
 namespace Placement {
 struct PendingProofsTestAccess {
@@ -1022,7 +1029,7 @@ static void RunFloatingSizeCommandTests() {
 
   WindowRule sizeRule;
   sizeRule.treatment = WindowRuleTreatment::FloatingPlacementOverride;
-  sizeRule.classNames = {L"Static"};
+  sizeRule.matchGroups = {StaticClassGroup()};
   sizeRule.preserveFloatingSize = false;
   sizeRule.floatingSizeDip = {489, 384};
   g_settings.windowRules = {sizeRule};
@@ -1095,7 +1102,7 @@ static void RunFirstFloatingSizeTests() {
   // An override-size rule names the first floating size instead (Automatic mode).
   WindowRule sizeRule;
   sizeRule.treatment = WindowRuleTreatment::FloatingPlacementOverride;
-  sizeRule.classNames = {L"Static"};
+  sizeRule.matchGroups = {StaticClassGroup()};
   sizeRule.preserveFloatingSize = false;
   sizeRule.floatingSizeDip = {489, 384};
   g_settings.windowRules = {sizeRule};
@@ -1656,7 +1663,27 @@ static void RunBspDragTests() {
             std::abs(halfTurn.Bsp().Nodes().front().ratio - (1.0 - originalRatio)) < 1e-9 &&
             Diagnostics::g_runtime.counters.rejectedOrderCommands == rejectedRotations + 1,
         "a quarter turn that cannot fit becomes a half turn, and each window keeps its share");
+  // The saved minimum is out of date: the window has since raised it. The
+  // rotation reads the current one first, so it still falls back.
+  FloatingWindowFixture::ClearLeases();
+  g_workspaces.Save(fixture.key, uneven);
+  const auto rejectedBefore = Diagnostics::g_runtime.counters.rejectedOrderCommands;
+  const Workspace staleHalfTurn = rotate(true);
+  check(staleHalfTurn.TiledWindows() == std::vector<HWND>({target, source}) &&
+            !staleHalfTurn.Bsp().Nodes().front().direction &&
+            Diagnostics::g_runtime.counters.rejectedOrderCommands == rejectedBefore,
+        "a raised minimum the saved layout doesn't know yet still leads to the half turn");
   SetWindowLongPtrW(source, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(originalProcedure));
+  FloatingWindowFixture::ClearLeases();
+  g_workspaces.Save(fixture.key, uneven);
+  Placement::ArrangeWorkspace(fixture.key);
+
+  // A Make master action does what Set Master does: in BSP, take the largest tile.
+  Reconcile::MakeWindowMaster(target);
+  check(fixture.Load().HasSameLayoutStateAs(uneven), "the largest window already holds the master place");
+  Reconcile::MakeWindowMaster(source);
+  check(fixture.Load().TiledWindows() == std::vector<HWND>({target, source}),
+        "Make master trades the window's tile for the largest one");
   FloatingWindowFixture::ClearLeases();
   g_workspaces.Save(fixture.key, uneven);
   Placement::ArrangeWorkspace(fixture.key);
@@ -2674,7 +2701,7 @@ static void RunRuleFloatedSizeTests() {
         "without a size rule it keeps its own size");
   WindowRule sizeRule;
   sizeRule.treatment = WindowRuleTreatment::FloatingPlacementOverride;
-  sizeRule.classNames = {L"Static"};
+  sizeRule.matchGroups = {StaticClassGroup()};
   sizeRule.preserveFloatingSize = false;
   sizeRule.floatingSizeDip = {489, 384};
   g_settings.windowRules = {sizeRule};
@@ -2951,7 +2978,7 @@ static void RunFloatingPlacementTests() {
 
   WindowRule floatRule;
   floatRule.treatment = WindowRuleTreatment::DefaultToFloating;
-  floatRule.classNames = {L"Static"};
+  floatRule.matchGroups = {StaticClassGroup()};
   g_settings.windowRules = {floatRule};
   fresh(TileLayout::Columns);
   ShowWindow(hwnd, SW_MINIMIZE);
@@ -2961,6 +2988,297 @@ static void RunFloatingPlacementTests() {
   check(!IsIconic(hwnd) && !IsCenteredIn(frame(), f.center), "restored where it was");
   settledPass({hwnd}, {});
   check(IsCenteredIn(frame(), f.center) && settled(), "once restored, a rule-floated window is centered");
+
+  // Actions on their events, each once per window: Tile when MultiWM starts
+  // managing the window (it is tiled already, so it only counts), Float when
+  // its title changes.
+  WindowRule titleFloat;
+  titleFloat.treatment = WindowRuleTreatment::DefaultToFloating;
+  titleFloat.events = kRuleOnTitleChange;
+  titleFloat.ruleNumber = 1;
+  titleFloat.runKey = 1;
+  titleFloat.matchGroups = {StaticClassGroup()};
+  WindowRule discoveredTile = titleFloat;
+  discoveredTile.treatment = WindowRuleTreatment::Tile;
+  discoveredTile.events = kRuleOnDiscovered;
+  discoveredTile.ruleNumber = 2;
+  discoveredTile.runKey = 2;
+  g_settings.windowRules = {titleFloat, discoveredTile};
+  auto actionsRun = [] { return Diagnostics::g_runtime.counters.windowRuleCommands; };
+  fresh(TileLayout::Columns);
+  settledPass({hwnd}, {});
+  check(record() && record()->state == ManageState::Tiled, "a Float that runs on title changes doesn't float it at discovery");
+  g_wm.ruleRuns.Forget(hwnd);
+  uint64_t before = actionsRun();
+  Reconcile::RunDiscoveredWindowRules();
+  check(actionsRun() == before + 1, "Discovered actions run when MultiWM starts managing the window");
+  Reconcile::RunDiscoveredWindowRules();
+  Reconcile::RunWindowRules(hwnd, kRuleOnDiscovered);
+  check(actionsRun() == before + 1, "a window is discovered once, and a Run once rule doesn't run again");
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(record() && record()->state == ManageState::Floating && settled(), "a title change floats the tiled window");
+  before = actionsRun();
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(actionsRun() == before, "nor does a title-change rule");
+  WindowRule titleTile = titleFloat;
+  titleTile.treatment = WindowRuleTreatment::Tile;
+  titleTile.ruleNumber = 3;
+  titleTile.runKey = 3;
+  g_settings.windowRules = {titleFloat, discoveredTile, titleTile};
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(record() && record()->state == ManageState::Tiled, "Tile on a title change tiles the floating window");
+  g_settings.windowRules = {titleFloat, discoveredTile};
+  g_wm.ruleRuns.Forget(hwnd);
+  before = actionsRun();
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(actionsRun() == before + 2 && record() && record()->state == ManageState::Floating,
+        "a title change before the settled pass runs the Discovered actions first");
+  fresh(TileLayout::Columns);
+  Reconcile::RunDiscoveredWindowRules();
+  before = actionsRun();
+  settledPass({hwnd}, {});
+  check(record() && actionsRun() == before + 1,
+        "a window MultiWM manages again is discovered again, before the pass arranges it");
+  Reconcile::RunDiscoveredWindowRules();
+  check(actionsRun() == before + 1, "and the end of the pass doesn't run its actions twice");
+  g_wm.ruleRuns.discovered.clear();  // What a settings reload does.
+  before = actionsRun();
+  Reconcile::RunDiscoveredWindowRules();
+  check(actionsRun() == before, "after a settings reload an unchanged Run once rule doesn't run again");
+  discoveredTile.runKey = 5;  // The rule was edited.
+  g_settings.windowRules = {titleFloat, discoveredTile};
+  g_wm.ruleRuns.discovered.clear();
+  Reconcile::RunDiscoveredWindowRules();
+  check(actionsRun() == before + 1, "an edited rule runs on open windows after a settings reload, as in GlazeWM");
+
+  // Keep on Top is a property: on while the window matches, undone when it
+  // stops, but an app's own "on top" is never undone.
+  WindowRule onTop;
+  onTop.treatment = WindowRuleTreatment::KeepOnTop;
+  onTop.matchGroups = {StaticClassGroup()};
+  auto topmost = [&] { return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+  g_settings.windowRules = {onTop};
+  g_settings.windowRulesKeepOnTop = true;
+  Reconcile::ApplyKeepOnTop(hwnd);
+  check(topmost(), "Keep on Top puts a matching window on top");
+  SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // The app clears it.
+  Reconcile::ApplyKeepOnTop(hwnd);
+  check(topmost(), "and puts it back if the app cleared it");
+  g_settings.windowRules.clear();
+  Reconcile::ApplyKeepOnTop(hwnd);
+  check(!topmost(), "and undoes it once no rule matches");
+  SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  g_settings.windowRules = {onTop};
+  Reconcile::ApplyKeepOnTop(hwnd);
+  g_settings.windowRules.clear();
+  Reconcile::ApplyKeepOnTop(hwnd);
+  check(topmost(), "an app's own on top is left alone");
+  SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  g_settings.windowRulesKeepOnTop = false;
+
+  // Of Float and Tile on a later event, only the first matching one runs, as
+  // when a window is admitted.
+  auto eventRule = [](WindowRuleTreatment treatment, uint8_t events, int number) {
+    WindowRule rule;
+    rule.treatment = treatment;
+    rule.events = events;
+    rule.runOnce = false;
+    rule.ruleNumber = number;
+    rule.runKey = 100 + number;
+    rule.matchGroups = {StaticClassGroup()};
+    return rule;
+  };
+  const WindowRule floatOnTitle = eventRule(WindowRuleTreatment::DefaultToFloating, kRuleOnTitleChange, 1);
+  const WindowRule tileOnTitleChange = eventRule(WindowRuleTreatment::Tile, kRuleOnTitleChange, 2);
+  g_settings.windowRules = {floatOnTitle, tileOnTitleChange};
+  uint64_t ranBefore = actionsRun();
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(record() && record()->state == ManageState::Floating && actionsRun() == ranBefore + 1,
+        "an earlier Float wins over a later Tile on a title change");
+  g_settings.windowRules = {tileOnTitleChange, floatOnTitle};
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(record() && record()->state == ManageState::Tiled && actionsRun() == ranBefore + 2,
+        "and an earlier Tile over a later Float");
+
+  // After a settings reload, a Float rule that runs when MultiWM starts
+  // managing a window floats one it already managed: admission didn't.
+  g_settings.windowRules = {eventRule(WindowRuleTreatment::DefaultToFloating, kRuleOnDiscovered, 3)};
+  g_wm.ruleRuns.RediscoverAfterReload();
+  Reconcile::RunDiscoveredWindowRules();
+  check(record() && record()->state == ManageState::Floating,
+        "a new Float rule floats an open window after a settings reload");
+
+  // While the window's desktop isn't active, a Run once action waits instead
+  // of being spent on nothing, and runs once the desktop is active.
+  WindowRule tileOnce = eventRule(WindowRuleTreatment::Tile, kRuleOnTitleChange, 5);
+  tileOnce.runOnce = true;
+  g_settings.windowRules = {tileOnce};
+  const GUID activeDesktop = g_wm.desktop.reconciled;
+  g_wm.desktop.reconciled.Data1 ^= 0x1;  // Another desktop is active.
+  Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);
+  auto ranTileOnce = [&] {
+    const auto done = g_wm.ruleRuns.ran.find(hwnd);
+    return done != g_wm.ruleRuns.ran.end() && std::ranges::find(done->second, tileOnce.runKey) != done->second.end();
+  };
+  check(record() && record()->state == ManageState::Floating && g_wm.ruleRuns.pendingEvents.contains(hwnd) &&
+            !ranTileOnce(),
+        "on an inactive desktop, an action waits and isn't marked as run");
+  g_wm.desktop.reconciled = activeDesktop;
+  Reconcile::RunDiscoveredWindowRules();
+  check(record() && record()->state == ManageState::Tiled && !g_wm.ruleRuns.pendingEvents.contains(hwnd) &&
+            ranTileOnce(),
+        "and runs once the desktop is active");
+
+  // A settings reload drops events still waiting: a rule added since doesn't
+  // act on a title change from before it.
+  g_settings.windowRules = {};
+  g_wm.desktop.reconciled.Data1 ^= 0x1;
+  Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);
+  g_settings.windowRules = {eventRule(WindowRuleTreatment::DefaultToFloating, kRuleOnTitleChange, 6)};
+  Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);  // Waits too.
+  g_wm.ruleRuns.RediscoverAfterReload();
+  g_wm.desktop.reconciled = activeDesktop;
+  Reconcile::RunDiscoveredWindowRules();
+  check(record() && record()->state == ManageState::Tiled && !g_wm.ruleRuns.pendingEvents.contains(hwnd),
+        "a settings reload drops waiting events");
+  WindowRule sizeOnly = eventRule(WindowRuleTreatment::FloatingPlacementOverride, kRuleOnDiscovered, 8);
+  g_settings.windowRules = {sizeOnly};
+  g_wm.desktop.reconciled.Data1 ^= 0x1;
+  Reconcile::RunWindowRules(hwnd, kRuleOnDiscovered);
+  g_wm.desktop.reconciled = activeDesktop;
+  check(!g_wm.ruleRuns.pendingEvents.contains(hwnd), "with no action to run, nothing waits for the desktop");
+
+  // During a sweep the active desktop is asked for once (during a switch,
+  // each ask goes to Explorer), and forgotten after.
+  g_wm.ruleRuns.sweeping = true;
+  const bool activeAtFirst = Reconcile::IsRuleWorkspaceActive(f.key);
+  g_wm.desktop.reconciled.Data1 ^= 0x1;
+  const bool activeLater = Reconcile::IsRuleWorkspaceActive(f.key);
+  g_wm.desktop.reconciled = activeDesktop;
+  g_wm.ruleRuns.sweeping = false;
+  g_wm.ruleRuns.sweepDesktop.reset();
+  check(activeAtFirst && activeLater, "a sweep asks for the active desktop once");
+  Reconcile::RunDiscoveredWindowRules();
+  check(!g_wm.ruleRuns.sweeping && !g_wm.ruleRuns.sweepDesktop, "and forgets it when done");
+
+  // A title change while unmanaged (one that made the window manageable, say)
+  // runs its actions once MultiWM manages the window.
+  g_settings.windowRules = {eventRule(WindowRuleTreatment::DefaultToFloating, kRuleOnTitleChange, 7)};
+  fresh(TileLayout::Columns);
+  g_wm.ruleRuns.titleManageable[hwnd] = true;  // What HandleWindowTitleChange records.
+  settledPass({hwnd}, {});
+  check(record() && record()->state == ManageState::Floating && !g_wm.ruleRuns.titleManageable.contains(hwnd),
+        "a title change before admission runs its actions once the window is managed");
+  fresh(TileLayout::Columns);
+  g_wm.ruleRuns.titleManageable[hwnd] = false;  // Its last title change left it unmanageable.
+  settledPass({hwnd}, {});
+  check(record() && record()->state == ManageState::Tiled, "but not one that left it unmanageable");
+
+  // A window that came to the front before MultiWM took it in runs its focus
+  // actions once it is managed.
+  g_settings.windowRules = {eventRule(WindowRuleTreatment::Tile, kRuleOnFocus, 4)};
+  g_settings.windowRulesWatchFocus = true;
+  fresh(TileLayout::Columns);
+  g_wm.ruleRuns.pendingFocus = hwnd;  // What the foreground event records for an unmanaged window.
+  ranBefore = actionsRun();
+  settledPass({hwnd}, {});
+  check(record() && actionsRun() == ranBefore + 1 && !g_wm.ruleRuns.pendingFocus,
+        "a window focused before it was managed runs its focus actions when it is");
+  g_settings.windowRulesWatchFocus = false;
+  g_settings.windowRules.clear();
+
+  // A title change is handled at once; those that follow within the delay wait
+  // together, once per window. A Tile action on every title change counts them.
+  WindowRule everyTitle;
+  everyTitle.treatment = WindowRuleTreatment::Tile;
+  everyTitle.events = kRuleOnTitleChange;
+  everyTitle.runOnce = false;
+  everyTitle.ruleNumber = 1;
+  everyTitle.runKey = 1;
+  everyTitle.matchGroups = {StaticClassGroup()};
+  g_settings.windowRules = {everyTitle};
+  const uint64_t handledBefore = Diagnostics::g_runtime.counters.windowRuleCommands;
+  auto handled = [&] { return Diagnostics::g_runtime.counters.windowRuleCommands - handledBefore; };
+  Reconcile::QueueWindowTitleChange(hwnd);
+  check(handled() == 1 && g_wm.lifecycle.titleChanges.empty() && g_wm.timers.titleChanges,
+        "a title change is handled at once");
+  Reconcile::QueueWindowTitleChange(hwnd);
+  Reconcile::QueueWindowTitleChange(hwnd);
+  check(g_wm.lifecycle.titleChanges.size() == 1 && handled() == 1, "changes during the delay wait together");
+  Reconcile::ProcessTitleChangeTimer();
+  check(g_wm.lifecycle.titleChanges.empty() && g_wm.timers.titleChanges && handled() == 2,
+        "and are handled once, keeping the pace while changes continue");
+  Reconcile::ProcessTitleChangeTimer();
+  check(!g_wm.timers.titleChanges, "a quiet delay ends the batching");
+
+  // A title change reconciles a managed window only when Exclude or Always
+  // Float now decide differently; otherwise it copies no workspace.
+  const uint64_t reconcilesBefore = Diagnostics::g_runtime.counters.reconcileCalls;
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(Diagnostics::g_runtime.counters.reconcileCalls == reconcilesBefore,
+        "a title change that changes no property doesn't reconcile the window");
+  WindowRule floatAlways;
+  floatAlways.treatment = WindowRuleTreatment::AlwaysFloating;
+  floatAlways.matchGroups = {StaticClassGroup()};
+  g_settings.windowRules = {floatAlways};
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(Diagnostics::g_runtime.counters.reconcileCalls == reconcilesBefore + 1 && record() && record()->alwaysFloating,
+        "one that makes Always Float match does");
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(Diagnostics::g_runtime.counters.reconcileCalls == reconcilesBefore + 1, "and once applied, no longer does");
+  g_settings.windowRules.clear();
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(Diagnostics::g_runtime.counters.reconcileCalls == reconcilesBefore + 2 && record() &&
+            !record()->alwaysFloating,
+        "nor does one that ends the match, after clearing it");
+
+  // An unmanaged window is looked at again on its first title change, then only
+  // when it could be managed but couldn't before. (Fake handles: a real
+  // manageable window here could be tiled by a running MultiWM.)
+  const HWND unmanaged = reinterpret_cast<HWND>(0x7E51);
+  const HWND excluded = reinterpret_cast<HWND>(0x7E52);
+  check(Reconcile::BecameManageableAfterTitleChange(unmanaged, true) &&
+            !Reconcile::BecameManageableAfterTitleChange(unmanaged, true),
+        "an unmanaged window is looked at on its first title change, not on every one");
+  check(!Reconcile::BecameManageableAfterTitleChange(excluded, false) &&
+            !Reconcile::BecameManageableAfterTitleChange(excluded, false) &&
+            Reconcile::BecameManageableAfterTitleChange(excluded, true),
+        "and again once it can be managed after it couldn't (its title stopped matching Exclude)");
+  g_wm.ruleRuns.Forget(unmanaged);
+  g_wm.ruleRuns.Forget(excluded);
+  g_wm.ruleRuns.Forget(hwnd);
+  g_settings.windowRules.clear();
+
+  fresh(TileLayout::Columns);
+  settledPass({hwnd}, {});
+  WindowRule alwaysFloat;
+  alwaysFloat.treatment = WindowRuleTreatment::AlwaysFloating;
+  alwaysFloat.matchGroups = {StaticClassGroup()};
+  g_settings.windowRules = {alwaysFloat};
+  Reconcile::ReconcileManagedWindowStateNow(hwnd);
+  check(record() && record()->alwaysFloating && record()->state == ManageState::Floating,
+        "Always Float floats a matching window");
+  const RECT alwaysFloatingFrame = frame();
+  g_settings.windowRules.clear();
+  Reconcile::ReconcileManagedWindowStateNow(hwnd);
+  check(record() && !record()->alwaysFloating && record()->state == ManageState::Floating &&
+            Layout::RectsNear(frame(), alwaysFloatingFrame, 0),
+        "when Always Float stops matching, the window stays floating where it is");
+  check(f.Load().ActivateTiled(hwnd), "the window can be tiled again");
+  g_settings.windowRules = {alwaysFloat};
+  Reconcile::ReconcileManagedWindowStateNow(hwnd);
+  WindowRule tileOnTitle;
+  tileOnTitle.treatment = WindowRuleTreatment::Tile;
+  tileOnTitle.events = kRuleOnTitleChange;
+  tileOnTitle.ruleNumber = 1;
+  tileOnTitle.runKey = 4;
+  tileOnTitle.matchGroups = {StaticClassGroup()};
+  g_settings.windowRules = {tileOnTitle};
+  g_wm.ruleRuns.Forget(hwnd);
+  Reconcile::HandleWindowTitleChange(hwnd);
+  check(record() && !record()->alwaysFloating && record()->state == ManageState::Tiled,
+        "a Tile action on the title change that ends Always Float tiles the window");
+  g_wm.ruleRuns.Forget(hwnd);
   g_settings.windowRules.clear();
 
   // In the Floating layout at a frame of its own, then tiled, then back.
@@ -3514,7 +3832,7 @@ static void RunDiagnosticReportShapeTest() {
   }
   // Includes the adaptive split settings measured from saved dividers.
   // Intentional report format changes must update this value.
-  if (digest != 0x362d7a8b09dbb332ull) {
+  if (digest != 0x7f81a46446afda0full) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }

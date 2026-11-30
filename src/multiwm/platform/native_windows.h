@@ -441,16 +441,47 @@ static bool ContainsInsensitive(const std::wstring& text, const std::wstring& ne
   return SharedRules::ContainsInsensitive(text, needle);
 }
 
+// Each window's app file name, by HWND and process ID (an HWND value can come
+// back for another process). A window's app never changes, so rules that ask
+// again skip the OpenProcess. Forgotten when the window is destroyed, and
+// cleared whole past kMaxCachedProcessNames in case a destroy was missed.
+// Locked: the name is asked for from more than one thread.
+struct ProcessNameCache {
+  SRWLOCK lock = SRWLOCK_INIT;
+  std::unordered_map<HWND, std::pair<DWORD, std::wstring>> names;
+};
+static ProcessNameCache g_processNames;
+static constexpr size_t kMaxCachedProcessNames = 4096;
+
 static std::wstring GetWindowProcessName(HWND hwnd) {
   DWORD pid = 0;
   GetWindowThreadProcessId(hwnd, &pid);
   if (!pid) return {};
 
+  AcquireSRWLockShared(&g_processNames.lock);
+  const auto cached = g_processNames.names.find(hwnd);
+  std::optional<std::wstring> known;
+  if (cached != g_processNames.names.end() && cached->second.first == pid) known = cached->second.second;
+  ReleaseSRWLockShared(&g_processNames.lock);
+  if (known) return *known;
+
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (!process) return {};
   std::wstring result = SharedRules::ProcessImageFileName(process);
   CloseHandle(process);
+  if (result.empty()) return result;  // Not kept: a later read may succeed.
+
+  AcquireSRWLockExclusive(&g_processNames.lock);
+  if (g_processNames.names.size() >= kMaxCachedProcessNames) g_processNames.names.clear();
+  g_processNames.names[hwnd] = {pid, result};
+  ReleaseSRWLockExclusive(&g_processNames.lock);
   return result;
+}
+
+static void ForgetWindowProcessName(HWND hwnd) {
+  AcquireSRWLockExclusive(&g_processNames.lock);
+  g_processNames.names.erase(hwnd);
+  ReleaseSRWLockExclusive(&g_processNames.lock);
 }
 
 // The first configured rule with `treatment` that matches `hwnd`, or nullptr.
@@ -497,7 +528,7 @@ static bool ShouldWindowAlwaysFloat(HWND hwnd) {
 static bool ShouldWindowStartFloating(SharedRules::LazyWindowFacts& facts, bool* alwaysFloating) {
   const bool always = FindMatchingWindowRule(facts, WindowRuleTreatment::AlwaysFloating) != nullptr;
   if (alwaysFloating) *alwaysFloating = always;
-  return always || FindMatchingWindowRule(facts, WindowRuleTreatment::DefaultToFloating) != nullptr;
+  return always || SharedRules::FloatsAtDiscovery(g_settings.windowRules, facts);
 }
 
 static bool ShouldWindowStartFloating(HWND hwnd, bool* alwaysFloating = nullptr) {

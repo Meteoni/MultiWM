@@ -28,6 +28,7 @@
 #include <cstring>
 #include <new>
 #include <optional>
+#include <regex>
 #include <array>
 #include <span>
 #include <string>
@@ -216,6 +217,7 @@ constexpr UINT WM_APP_MANAGEMENT_MODE_SET = WM_APP + 8;
 constexpr UINT WM_APP_TILE_WORKSPACE = WM_APP + 9;
 constexpr UINT WM_APP_FOREGROUND_CHANGED = WM_APP + 10;
 constexpr UINT WM_APP_MOVE_SIZE_START = WM_APP + 11;
+constexpr UINT WM_APP_CONVERT_OLD_WINDOW_RULES = WM_APP + 12;  // Old rule format: remove in 1.19.
 
 enum class WmMessageDisposition {
   Handled,
@@ -362,11 +364,18 @@ struct FloatingPlacementHint {
 
 enum class RuleMonitor { Any, Primary, NonPrimary, Specific };
 
+// One command of a configured window rule. A rule with several commands becomes
+// one WindowRule per command, in order, each with the rule's match groups.
 struct WindowRule {
   WindowRuleTreatment treatment = WindowRuleTreatment::Exclude;
-  std::vector<std::wstring> processNames;
-  std::vector<std::wstring> classNames;
-  std::vector<std::wstring> titleFragments;
+  std::vector<RuleMatchGroup> matchGroups;
+  uint8_t events = kRuleOnDiscovered;  // WindowRuleEvent bits; actions only.
+  bool runOnce = true;
+  int ruleNumber = 0;  // The rule it came from, counting from 1, for messages.
+  // The rule's content (matching, events, actions), as GlazeWM keys Run once:
+  // the same for every command of a rule, and unchanged across settings
+  // reloads unless the rule itself is edited.
+  uint64_t runKey = 0;
   bool preserveFloatingSize = true;
   bool useWorkspaceSize = false;
   FloatingDefaultSize floatingSizeDip{};
@@ -439,6 +448,13 @@ struct SettingsState {
   std::vector<TileLayout> layoutCycle = MakeBuiltInLayoutCycle();
   std::vector<WorkspaceInitializationRule> workspaceInitializationRules;
   std::vector<WindowRule> windowRules;
+  // Rules read from the old windowRules.Rules format (converted, after the
+  // rest, one each). Old rule format: remove in 1.19.
+  size_t legacyWindowRuleCount = 0;
+  // Some rule matches a title or runs on title changes, so MultiWM watches them.
+  bool windowRulesWatchTitles = false;
+  bool windowRulesWatchFocus = false;  // Some rule runs when a window is focused.
+  bool windowRulesKeepOnTop = false;   // Some rule has the Keep on Top property.
   size_t automaticWindowLimit = 0;
   bool overflowCreateDesktop = false;
   bool overflowTryOtherMonitors = false;

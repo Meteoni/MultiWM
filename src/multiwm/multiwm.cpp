@@ -74,13 +74,13 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 - general:
   - DefaultWindowManagementMode: automatic
     $name: Default Window Management Mode
-    $description: Automatic adds windows as they appear. Manual adds them when you choose Tile Workspace. Applies when MultiWM starts; a mode chosen with the hotkey or tray menu stays until MultiWM restarts or this setting changes.
+    $description: Automatic adds windows as they appear. Manual adds them when you choose Tile Workspace.
     $options:
       - manual: Manual
       - automatic: Automatic
   - AutomaticNewWindowPosition: last_slot
     $name: Automatic Window Insertion Position
-    $description: Where new or moved windows are tiled in Automatic mode. BSP tries both split directions in the selected tile, then in each other tile until one fits, before the window goes to Overflow. Focused tile tries the tiles nearest the focused one first; Biggest tile, or no focused tile, tries the biggest first.
+    $description: Where new or moved windows are tiled in Automatic mode.
     $options:
       - last_slot: Last slot / Biggest tile (BSP)
       - after_focused: After focused / Focused tile (BSP)
@@ -162,7 +162,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
       $description: Maximum tiled windows per monitor on each desktop. 0 means unlimited.
     - Action: float
       $name: Overflow Action
-      $description: Applies in Automatic mode when tiled windows exceed the limit or cannot fit in any tile. Created virtual desktops stay after their windows close or MultiWM is turned off.
+      $description: What happens to a window over the limit or one that can't fit. New desktops stay after their windows close.
       $options:
         - float: Float window
         - new_desktop: New desktop after current
@@ -197,7 +197,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     $description: Space between tiled windows (0-100).
   - WorkspaceInsets: "6, 6, 6, 6"
     $name: Insets (DPI-scaled pixels)
-    $description: Space at the left, top, right, and bottom edges. Enter four values from 0 to 500. With a hidden taskbar and all four insets near 0, 3 physical pixels are kept on every edge, so a lone window isn't taken for fullscreen.
+    $description: Space at the left, top, right and bottom edges (0-500 each).
   - MasterPercent: 50
     $name: Master Size (%)
     #! $min: 1
@@ -211,14 +211,14 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     $name: Adaptive Split Depth
     #! $min: 0
     #! $max: 64
-    $description: Number of split levels in Dwindle and BSP that can temporarily adjust to fit windows (0-64), starting from the first split. Splits return when the extra space is no longer needed, unless you resize a window first. Resizing keeps the layout as shown. 0 keeps all splits fixed.
+    $description: How many split levels in Dwindle and BSP may move to fit windows (0-64). 0 keeps all splits fixed.
   - AdaptiveDwindlePercentage: 15
     $name: Adaptive Split Percentage
     #! $min: 0
     #! $max: 40
     #! $format: slider
     #! $hideIf: {AdaptiveDwindleSlots: 0}
-    $description: How far an adaptive split may move from its saved position, in percentage points (0-40). New dividers start at 50%. For an 80% divider, 15 allows 65%-90% after applying the 10%-90% ratio limits. 0 disables adjustment.
+    $description: How far an adaptive split may move from its saved position, in percentage points (0-40). 0 disables adjustment.
   $name: Workspace
 
 - appearance:
@@ -235,11 +235,11 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
   - FlyoutOffsetX: 0
     $name: Toast Horizontal Offset (DPI-scaled pixels)
     #! $showIf: {ShowToasts: true}
-    $description: Move messages left or right. Positive values move right. Messages stay inside the monitor's work area.
+    $description: Move messages left or right. Positive values move right.
   - FlyoutOffsetY: 0
     $name: Toast Vertical Offset (DPI-scaled pixels)
     #! $showIf: {ShowToasts: true}
-    $description: Move messages up or down. Positive values move down. Messages stay inside the monitor's work area, clear of the taskbar.
+    $description: Move messages up or down. Positive values move down.
   - DragPreview:
     - FillOpacity: 25
       $name: Fill Opacity (%)
@@ -262,17 +262,17 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
       $name: Outline Corner Radius (DPI-scaled pixels)
       #! $min: 0
       #! $max: 32
-      $description: Outer corner radius (0-32). The inner radius is reduced by the outline width. Set to 0 for square corners.
+      $description: Corner radius (0-32). Set to 0 for square corners.
     - AppIconSize: 32
       $name: App Icon Size (DPI-scaled pixels)
       #! $min: 0
       #! $max: 64
-      $description: Size of the app icons centered in the preview tiles (0-64). Set to 0 to hide the icons.
+      $description: Size of the app icons in the preview (0-64). Set to 0 to hide them.
     - FadeDurationMs: 96
       $name: Fade Duration (ms)
       #! $min: 0
       #! $max: 500
-      $description: Time for the preview to appear, disappear, or fade in at a new destination (0-500). Set to 0 for instant changes.
+      $description: How long the preview takes to fade (0-500). Set to 0 for instant changes.
     $name: Drag Preview
     $description: Preview a tiled window drag when Tiled Window Drag Action is set to swap.
   - CustomIcons:
@@ -312,13 +312,13 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     $description: Switch to the next layout. Blank disables this shortcut.
   - SwapMasterKey: "M"
     $name: Set Master Window
-    $description: Make the focused window the main window. In BSP, it trades places with the largest window. Blank disables this shortcut.
+    $description: Make the focused window the main window. In BSP, swap it with the largest window. Blank disables this shortcut.
   - PromoteWindowKey: ","
     $name: Promote Focused Window
-    $description: Move the focused window one place earlier. In BSP, rotate its split counter-clockwise, or a half turn if that doesn't fit. Blank disables this shortcut.
+    $description: Move the focused window one place earlier. In BSP, rotate its split counter-clockwise. Blank disables this shortcut.
   - DemoteWindowKey: "."
     $name: Demote Focused Window
-    $description: Move the focused window one place later. In BSP, rotate its split clockwise, or a half turn if that doesn't fit. Blank disables this shortcut.
+    $description: Move the focused window one place later. In BSP, rotate its split clockwise. Blank disables this shortcut.
   - ManagementModeToggleKey: "R"
     $name: Toggle Window Management Mode
     $description: Switch between Automatic and Manual mode. Blank disables this shortcut.
@@ -350,7 +350,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
   - DiagnosticsOutputPath: ""
     $name: Output Directory
     #! $format: folderPath
-    $description: Folder for diagnostic reports. Leave blank to use %USERPROFILE%\Documents\MultiWMDiagnostics. Reports include window titles and app paths; review them before sharing.
+    $description: Folder for diagnostic reports. Blank uses Documents\MultiWMDiagnostics. Reports include window titles and app paths.
   $name: Diagnostics
 
 - windowBehavior:
@@ -366,12 +366,138 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     #! $min: 0
     #! $max: 50
     #! $format: slider
-    $description: Percentage of each BSP tile from an edge that triggers a split. A drop on an edge splits in that direction if both windows fit and the dragged pane overlaps that edge of the original tile. The center swaps windows. At 0 all drops swap window positions and keep the weights with the tiles. For windows sharing a divider, perpendicular edges rotate the split. The rest of the tile swaps the windows. Each window keeps its saved share.
+    $description: How close to a tile's edge, as a percentage of the tile, a drop splits it instead of swapping. Set to 0 to always swap.
   - FloatingDefaultSize: "960, 640"
     $name: Floating Default Size (DPI-scaled pixels)
-    $description: Size of a window the first time it floats (Float Focused, a drag, the Floating layout) and of a new window that can't be tiled. Override-size rules replace it in Automatic mode. Enter width, height (100-4000).
+    $description: Size of a window the first time it floats. Enter width, height (100-4000).
   $name: Window Behavior
 
+- rules:
+  - WindowRules:
+      - - Name: ""
+          $name: Name
+          $description: Optional. Shown in messages about this rule.
+        - Enabled: true
+          $name: Enabled
+        - Match:
+            - - Process: ""
+                $name: App File Name
+                $description: Enter an executable name like notepad. Leave blank to match any app. Outside regex, separate values with commas and use \, for a literal comma.
+              - ProcessMatch: equals
+                $name: App Comparison
+                $options:
+                  - equals: Is
+                  - contains: Contains
+                  - regex: Matches regular expression
+                  - not_equals: Is not
+                  - not_contains: Doesn't contain
+                  - not_regex: Doesn't match regular expression
+              - Class: ""
+                $name: Window Class
+                $description: Leave blank to match any class. Outside regex, separate values with commas and use \, for a literal comma.
+              - ClassMatch: equals
+                $name: Class Comparison
+                $options:
+                  - equals: Is
+                  - contains: Contains
+                  - regex: Matches regular expression
+                  - not_equals: Is not
+                  - not_contains: Doesn't contain
+                  - not_regex: Doesn't match regular expression
+              - Title: ""
+                $name: Window Title
+                $description: Leave blank to match any title. Outside regex, separate values with commas and use \, for a literal comma.
+              - TitleMatch: contains
+                $name: Title Comparison
+                $options:
+                  - equals: Is
+                  - contains: Contains
+                  - regex: Matches regular expression
+                  - not_equals: Is not
+                  - not_contains: Doesn't contain
+                  - not_regex: Doesn't match regular expression
+              - CaseSensitive: false
+                $name: Case Sensitive
+          $name: Match Groups
+          $description: Windows this rule applies to. Use AutoHotkey’s Window Spy to find a window’s app file name, class, and title.
+        - Properties:
+            - Exclude: false
+              $name: Exclude
+              $description: Don't manage the window.
+            - AlwaysFloat: false
+              $name: Always Float
+              $description: Never tile the window, even with Tile Workspace.
+            - DragMovesOwner: false
+              $name: Drag Moves Its Owner
+              $description: Dragging this helper window moves the window that owns it.
+            - KeepOnTop: false
+              $name: Keep on Top
+              $description: Show the window above others. Undone when it stops matching, unless the app set it.
+            - FloatingSize: ""
+              $name: Floating Size
+              $description: 'The size MultiWM uses when it centers the window as floating: width, height in DPI-scaled pixels, "App" for its own size, or "Workspace". Blank leaves it unset.'
+          $name: Properties
+          $description: Apply whenever the window matches.
+        - Actions:
+            - On:
+                - Discovered: true
+                  $name: When MultiWM Starts Managing the Window
+                - TitleChange: true
+                  $name: When the Window's Title Changes
+                - Focus: false
+                  $name: When the Window Is Focused
+              $name: Run On
+              $description: Move runs only on the first, for new windows. The first also covers windows already open when MultiWM starts or its settings change.
+            - RunOnce: true
+              $name: Run Once per Window
+              $description: Run the rule's actions once per window. Editing the rule lets them run again.
+            - Commands:
+                - - Action: none
+                    $name: Action
+                    $options:
+                      - none: None
+                      - float: Float once
+                      - tile: Tile
+                      - move: Move to monitor / desktop
+                      - make_master: Make master
+                      - maximize: Maximize
+                      - minimize: Minimize
+                      - close: Close
+                  - Monitor: any
+                    $name: Monitor
+                    #! $showIf: {Action: move}
+                    $description: Any keeps the current monitor.
+                    $options:
+                      - any: Any
+                      - primary: Primary
+                      - non_primary: Non-primary
+                      - specific: Specific monitor
+                  - MonitorId: ""
+                    $name: Monitor ID
+                    #! $showIf: {Action: move, Monitor: specific}
+                    $description: Paste a monitor ID from diagnostics.
+                  - DesktopNumber: 0
+                    $name: Desktop Number
+                    #! $showIf: {Action: move}
+                    #! $min: 0
+                    $description: Position in Task View, starting at 1. 0 matches any number.
+                  - DesktopName: ""
+                    $name: Desktop Name Contains
+                    #! $showIf: {Action: move}
+                    $description: Match part of a name, ignoring case. Leave both desktop fields empty to stay.
+                  - FollowWindow: false
+                    $name: Follow Window
+                    #! $showIf: {Action: move}
+                    $description: Switch to the window's desktop after moving it.
+              $name: Commands
+              $description: Run in order.
+          $name: Actions
+          $description: Run on the events below.
+    $name: Rules
+  $name: Window Rules
+  $description: For each property, and for Float or Tile, the first matching rule wins.
+
+# Old rule format: remove in 1.19.
 - windowRules:
   - Rules:
       - - Process: ""
@@ -427,12 +553,12 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
           #! $showIf: {Treatment: override_size_when_centering}
           $description: 'Only effective when "Override size" is selected. Default-to-floating and Always-floating discovery always preserve the application''s size. Use Width, Height in DPI-scaled pixels, or "Workspace" to fill the current monitor''s usable workspace. Examples: 720, 480'
     $name: Rules
-    $description: 
+    $description:
         "Both floating treatments center without changing the application's size. \n
         Trace to owner retargets move/size to its root owner. \n
         Every non-blank match field in a rule must match; comma-separated values within one field are alternatives, e.g. Thunderbird.exe, Librewolf.exe."
-  $name: Window Rules
-  $description: One shoe does not fit everyone, apparently...
+  $name: Window Rules (old format)
+  $description: Read until MultiWM 1.19. The tray menu's Convert Old Window Rules saves them in the new format to the diagnostics Output Directory.
 
 - advanced:
   - ConformanceLeaseMs: 3000
@@ -504,6 +630,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 #include "placement/admission_prediction.h"
 
 // Turning observed OS state into model changes, and user commands.
+#include "reconcile/window_rule_commands.h"
 #include "reconcile/reconcile.h"
 #include "reconcile/window_routing.h"
 #include "commands/commands.h"
@@ -518,6 +645,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 #include "app/runtime_lifecycle.h"
 #include "app/tray_ui.h"
 #include "app/diagnostics.h"
+#include "app/legacy_window_rules.h"  // Old rule format: remove in 1.19.
 #include "app/companion_snapshot.h"
 #include "app/drag_preview.h"
 #include "app/wm_thread.h"
@@ -555,6 +683,12 @@ void WhTool_ModUninit() {
     Wh_Log(L"WM worker did not join before tool-process shutdown");
   } else {
     CompanionSnapshot::Close();
+    // Undo the "on top" Keep on Top gave windows; a settings reload keeps it.
+    for (HWND hwnd : g_wm.ruleRuns.onTop) {
+      SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+    g_wm.ruleRuns.onTop.clear();
   }
   Wh_Log(L"MultiWM mod uninitialized");
 }

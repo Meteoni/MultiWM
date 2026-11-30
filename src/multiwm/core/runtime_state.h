@@ -21,6 +21,7 @@ struct Counters {
   uint64_t lifecycleShow = 0;
   uint64_t lifecycleCloaked = 0;
   uint64_t lifecycleUncloaked = 0;
+  uint64_t lifecycleTitleChange = 0;
   uint64_t lifecycleScheduleRequests = 0;
   uint64_t lifecycleTimerResets = 0;
   uint64_t lifecycleReconciles = 0;
@@ -97,6 +98,7 @@ struct Counters {
   uint64_t layoutCycleCommands = 0;
   uint64_t floatFocusedCommands = 0;
   uint64_t swapMasterCommands = 0;
+  uint64_t windowRuleCommands = 0;
   uint64_t promoteWindowCommands = 0;
   uint64_t demoteWindowCommands = 0;
   uint64_t growWindowCommands = 0;
@@ -349,6 +351,7 @@ struct WmRuntime {
     UINT_PTR maintenance = 0;     // Retries virtual-desktop COM / notification setup.
     UINT_PTR conformance = 0;     // Next conformance-lease repair or deadline.
     UINT_PTR constraintRetry = 0; // Re-asks windows for size limits they didn't report.
+    UINT_PTR titleChanges = 0;    // Handles a batch of title changes (ReconcileDelayMs).
   } timers;
 
   // Work collected from window events, processed by the settled lifecycle pass.
@@ -357,6 +360,7 @@ struct WmRuntime {
     std::vector<PendingWorkspaceArrange> pendingArranges;
     std::vector<PendingDiscoveryRetry> discoveryRetries;
     std::vector<PendingConstraintRetry> constraintRetries;
+    std::vector<HWND> titleChanges;  // Windows whose title changed since the batch began.
     // Settled passes each restored window waiting for its desktop has scheduled
     // (Reconcile::kMaxDesktopOwnershipWaits at most); dropped once it restores.
     std::unordered_map<HWND, unsigned> desktopOwnershipWaits;
@@ -398,6 +402,65 @@ struct WmRuntime {
   // in for (Platform::Windows::GhostWindowOf). Their events are the window's.
   std::unordered_map<HWND, HWND> ghosts;
 
+  // Window rules' actions and Keep on Top (Reconcile::RunWindowRules,
+  // ApplyKeepOnTop). As in GlazeWM, a settings reload runs every managed
+  // window's Discovered actions again (`discovered` is per session), while
+  // `ran` keeps each Run once rule by its content, so only a new or edited rule
+  // runs then. `onTop` outlives a reload too. A destroyed window is forgotten.
+  struct RuleRuns {
+    std::unordered_set<HWND> discovered;                  // Discovered actions have run.
+    std::unordered_map<HWND, std::vector<uint64_t>> ran;  // Run once rules done, by runKey.
+    // Windows MultiWM made always-on-top for a Keep on Top property; only
+    // these does it make ordinary again.
+    std::unordered_set<HWND> onTop;
+    bool onTopChecked = false;  // Every managed window checked this session.
+    // Unmanaged windows whose title changed, and whether MultiWM could manage
+    // each then: a later change looks again only if that becomes true. When
+    // true at admission, its title-change actions run then.
+    std::unordered_map<HWND, bool> titleManageable;
+    // Windows managed before the last settings reload: their Discovered
+    // actions run again, but admission didn't apply Float or Tile for them.
+    std::unordered_set<HWND> managedBeforeReload;
+    // An unmanaged window that came to the front: its focus actions run once
+    // MultiWM manages it, as the focus event found it unmanaged.
+    HWND pendingFocus = nullptr;
+    // Events (WindowRuleEvent bits) whose actions waited because the window's
+    // desktop wasn't active; they run once it is.
+    std::unordered_map<HWND, uint8_t> pendingEvents;
+    // During Reconcile::RunDiscoveredWindowRules: the active desktop, asked
+    // for once when first needed (a zero GUID if it couldn't be).
+    bool sweeping = false;
+    std::optional<GUID> sweepDesktop;
+    void Forget(HWND hwnd) {
+      discovered.erase(hwnd);
+      ran.erase(hwnd);
+      onTop.erase(hwnd);
+      titleManageable.erase(hwnd);
+      managedBeforeReload.erase(hwnd);
+      pendingEvents.erase(hwnd);
+      if (pendingFocus == hwnd) pendingFocus = nullptr;
+    }
+    // MultiWM stopped managing `hwnd`: if it comes back, it is discovered
+    // afresh, as GlazeWM treats a managed-again window as new. Keep on Top's
+    // record stays, so ApplyKeepOnTop can still undo what MultiWM set.
+    void StoppedManaging(HWND hwnd) {
+      discovered.erase(hwnd);
+      ran.erase(hwnd);
+      managedBeforeReload.erase(hwnd);
+      pendingEvents.erase(hwnd);
+    }
+    // A settings reload: every managed window runs its Discovered actions again.
+    // Events still waiting (for a desktop, or for admission) are dropped, so
+    // the reloaded rules act only on events that come after them.
+    void RediscoverAfterReload() {
+      managedBeforeReload.insert(discovered.begin(), discovered.end());
+      discovered.clear();
+      pendingEvents.clear();
+      titleManageable.clear();
+      pendingFocus = nullptr;
+    }
+  } ruleRuns;
+
   // Local space-related floats batched by the current user command, if any.
   std::vector<SpaceFloat>* commandReleases = nullptr;
 
@@ -427,7 +490,8 @@ struct WmRuntime {
   // which outlive a settings reload.
   void ResetSession() {
     for (UINT_PTR* timer : {&timers.lifecycle, &timers.discoveryRetry, &timers.overflow,
-                            &timers.maintenance, &timers.conformance, &timers.constraintRetry}) {
+                            &timers.maintenance, &timers.conformance, &timers.constraintRetry,
+                            &timers.titleChanges}) {
       RuntimeLifecycle::CancelActorTimer(*timer);
     }
     lifecycle = {};
@@ -436,6 +500,8 @@ struct WmRuntime {
     overflow = {};
     routing = {};
     ghosts.clear();
+    ruleRuns.RediscoverAfterReload();
+    ruleRuns.onTopChecked = false;
   }
 };
 static SettingsState g_settings;
@@ -544,6 +610,7 @@ struct WinEventHooks {
   HWINEVENTHOOK state = nullptr;
   HWINEVENTHOOK foreground = nullptr;
   HWINEVENTHOOK locationChange = nullptr;
+  HWINEVENTHOOK titleChange = nullptr;  // Only while a window rule watches titles.
 };
 
 static WinEventHooks g_hooks;

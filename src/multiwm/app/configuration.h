@@ -342,40 +342,370 @@ static void LoadWorkspaceRules() {
   LoadWorkspaceInitializationRules();
 }
 
-// Fills the "Open on monitor / desktop" part of a window rule. False (after
-// logging) when the row is invalid; also false, silently, when it names no
+// --- Window rules --------------------------------------------------------------
+//
+// Rules come from rules.WindowRules. Each rule becomes one WindowRule per
+// usable command (see WindowRule).
+
+// Reads settings by their full name, so the rule loader can be tested with a
+// map instead of Windhawk's storage. Missing settings read as "" and 0.
+struct SettingsReader {
+  std::function<std::wstring(const std::wstring&)> text;
+  std::function<int(const std::wstring&)> number;
+};
+
+static SettingsReader WindhawkSettingsReader() {
+  return {[](const std::wstring& name) {
+            return std::wstring(WindhawkUtils::StringSetting::make(L"%s", name.c_str()).get());
+          },
+          [](const std::wstring& name) { return Wh_GetIntSetting(L"%s", name.c_str()); }};
+}
+
+static std::wstring FormatSettingName(PCWSTR format, ...) {
+  wchar_t name[160]{};
+  va_list args;
+  va_start(args, format);
+  _vsnwprintf_s(name, ARRAYSIZE(name), _TRUNCATE, format, args);
+  va_end(args);
+  return name;
+}
+
+// A regular expression compiled with the standard library.
+class StdRuleRegex final : public RuleRegex {
+ public:
+  explicit StdRuleRegex(std::wregex pattern) : pattern_(std::move(pattern)) {}
+  std::optional<bool> Search(const std::wstring& text) const override {
+    try {
+      return std::regex_search(text, pattern_);
+    } catch (const std::regex_error&) {
+      return std::nullopt;  // Too complex for this text.
+    }
+  }
+
+ private:
+  std::wregex pattern_;
+};
+
+// `pattern` compiled, ignoring case unless `caseSensitive`; null when invalid.
+static std::shared_ptr<const RuleRegex> CompileRuleRegex(const std::wstring& pattern, bool caseSensitive) {
+  auto flags = std::regex_constants::ECMAScript | std::regex_constants::optimize;
+  if (!caseSensitive) flags |= std::regex_constants::icase;
+  try {
+    return std::make_shared<StdRuleRegex>(std::wregex(pattern, flags));
+  } catch (const std::regex_error&) {
+    return nullptr;
+  }
+}
+
+// The comparison `text` names, `fallback` when it is blank, nothing when it is
+// unknown (typed YAML can hold any text).
+static std::optional<RuleTextMatch> ParseRuleTextMatch(const std::wstring& text, RuleTextMatch fallback) {
+  static constexpr std::pair<const wchar_t*, RuleTextMatch> kNames[] = {
+      {L"equals", RuleTextMatch::Equals},         {L"contains", RuleTextMatch::Contains},
+      {L"regex", RuleTextMatch::Regex},           {L"not_equals", RuleTextMatch::NotEquals},
+      {L"not_contains", RuleTextMatch::NotContains}, {L"not_regex", RuleTextMatch::NotRegex},
+  };
+  const std::wstring trimmed = TrimSettingText(text);
+  if (trimmed.empty()) return fallback;
+  for (const auto& [name, match] : kNames) {
+    if (_wcsicmp(trimmed.c_str(), name) == 0) return match;
+  }
+  return std::nullopt;
+}
+
+// One match field: comma-separated alternatives, or a single regular
+// expression. False when the expression doesn't compile.
+static bool ParseRuleCondition(const std::wstring& text, RuleTextMatch match, bool caseSensitive,
+                               RuleTextCondition* out) {
+  *out = {};
+  out->match = match;
+  if (match != RuleTextMatch::Regex && match != RuleTextMatch::NotRegex) {
+    out->values = ParseWindowRuleList(text.c_str());
+    return true;
+  }
+  std::wstring pattern = TrimSettingText(text);
+  if (pattern.empty()) return true;
+  out->regex = CompileRuleRegex(pattern, caseSensitive);
+  out->values.push_back(std::move(pattern));
+  return out->regex != nullptr;
+}
+
+// The fields of a "Move to monitor / desktop" command.
+struct RulePlacementFields {
+  std::wstring monitor;
+  std::wstring monitorId;
+  std::wstring desktopName;
+  int desktopNumber = 0;
+  bool followWindow = false;
+};
+
+// Fills a Move to monitor / desktop command. False (after noting why, as
+// `label`) when it is invalid; also false, silently, when it names no
 // destination at all.
-static bool ParseInitialPlacementRule(int i, PCWSTR monitor, PCWSTR monitorId,
-                                      PCWSTR desktopName, int desktopNumber, WindowRule* rule) {
-  const auto selector = ParseRuleMonitor(monitor, /*allowAny=*/true);
+static bool ParseRulePlacement(const RulePlacementFields& fields, const wchar_t* label, WindowRule* rule) {
+  const auto selector = ParseRuleMonitor(fields.monitor.c_str(), /*allowAny=*/true);
   if (!selector) {
-    Wh_Log(L"Ignoring invalid monitor selector at window rule %d", i + 1);
-    NoteSettingProblem(L"Window rule %d ignored: invalid monitor", i + 1);
+    Wh_Log(L"Ignoring invalid monitor selector in %s", label);
+    NoteSettingProblem(L"%s ignored: invalid monitor", label);
     return false;
   }
   rule->monitor = *selector;
   if (rule->monitor == RuleMonitor::Specific &&
-      ParseMonitorIdSetting(monitorId, &rule->monitorId) != MonitorIdParse::Valid) {
-    Wh_Log(L"Ignoring invalid monitor target at window rule %d", i + 1);
-    NoteSettingProblem(L"Window rule %d ignored: invalid monitor ID", i + 1);
+      ParseMonitorIdSetting(fields.monitorId.c_str(), &rule->monitorId) != MonitorIdParse::Valid) {
+    Wh_Log(L"Ignoring invalid monitor target in %s", label);
+    NoteSettingProblem(L"%s ignored: invalid monitor ID", label);
     return false;
   }
-  rule->desktopNumber = desktopNumber;
-  rule->desktopNameContains = TrimSettingText(desktopName);
-  if (desktopNumber < 0) {
-    Wh_Log(L"Ignoring invalid desktop number at window rule %d", i + 1);
-    NoteSettingProblem(L"Window rule %d ignored: invalid desktop number", i + 1);
+  if (fields.desktopNumber < 0) {
+    Wh_Log(L"Ignoring invalid desktop number in %s", label);
+    NoteSettingProblem(L"%s ignored: invalid desktop number", label);
     return false;
   }
-  rule->followWindow = Wh_GetIntSetting(L"windowRules.Rules[%d].FollowWindow", i) != 0;
-  return !(rule->monitor == RuleMonitor::Any && !desktopNumber && rule->desktopNameContains.empty());
+  rule->desktopNumber = fields.desktopNumber;
+  rule->desktopNameContains = TrimSettingText(fields.desktopName);
+  rule->followWindow = fields.followWindow;
+  return !(rule->monitor == RuleMonitor::Any && !rule->desktopNumber && rule->desktopNameContains.empty());
 }
 
-// Fills the treatment of window rule `i` from its Treatment value (`kind`) and
-// the fields that treatment uses. Unknown or blank values mean Exclude. False
-// (after logging, unless the row names no destination) when the row is invalid.
-static bool ParseWindowRuleTreatment(int i, PCWSTR kind, PCWSTR size, PCWSTR monitor, PCWSTR monitorId,
-                                     PCWSTR desktopName, int desktopNumber, WindowRule* rule) {
+// Fills a Floating Size property: blank or "App" keeps the app's size,
+// "Workspace" fills the work area, else width, height. False (after noting
+// why, naming `label`) when the size is invalid.
+static bool ParseRuleFloatingSize(const std::wstring& size, const wchar_t* label, WindowRule* rule) {
+  rule->treatment = WindowRuleTreatment::FloatingPlacementOverride;
+  const std::wstring text = TrimSettingText(size);
+  rule->preserveFloatingSize = text.empty() || _wcsicmp(text.c_str(), L"App") == 0;
+  if (rule->preserveFloatingSize) return true;
+  if (_wcsicmp(text.c_str(), L"Workspace") == 0) {
+    rule->useWorkspaceSize = true;
+    return true;
+  }
+  if (ParseFloatingDefaultSizeSetting(text.c_str(), &rule->floatingSizeDip)) return true;
+  Wh_Log(L"Ignoring invalid floating size in %s: %s", label, text.c_str());
+  NoteSettingProblem(L"%s ignored: invalid size", label);
+  return false;
+}
+
+// How messages name rules.WindowRules[i]: by its Name when it has one.
+static std::wstring WindowRuleLabel(int i, const std::wstring& name) {
+  const std::wstring trimmed = TrimSettingText(name);
+  if (trimmed.empty()) return FormatSettingName(L"Window rule %d", i + 1);
+  return L"Window rule \"" + ShortenedSettingValue(trimmed.c_str()) + L"\"";
+}
+
+// The properties rules.WindowRules[i] sets, one WindowRule each, in
+// kWindowRuleCommands order. `label` names the rule in messages.
+static std::vector<WindowRule> ReadRuleProperties(const SettingsReader& read, int i, const std::wstring& label) {
+  std::vector<WindowRule> properties;
+  for (const WindowRuleCommandInfo& info : kWindowRuleCommands) {
+    if (!info.property) continue;
+    const std::wstring key = FormatSettingName(L"rules.WindowRules[%d].Properties.", i) + info.settingName;
+    WindowRule property;
+    property.treatment = info.treatment;
+    if (info.treatment == WindowRuleTreatment::FloatingPlacementOverride) {
+      const std::wstring size = TrimSettingText(read.text(key));
+      if (size.empty() || !ParseRuleFloatingSize(size, (label + L" Floating Size").c_str(), &property)) continue;
+    } else if (!read.number(key)) {
+      continue;
+    }
+    properties.push_back(std::move(property));
+  }
+  return properties;
+}
+
+// Fills `command` from action `k` of rules.WindowRules[i]. False when it does
+// nothing: None, an unknown action, or one that is invalid (noted) or can never
+// run (logged). `label` names the rule in messages.
+static bool ReadRuleAction(const SettingsReader& read, int i, int k, const std::wstring& label, WindowRule* command) {
+  const std::wstring prefix = FormatSettingName(L"rules.WindowRules[%d].Actions.Commands[%d].", i, k);
+  const std::wstring action = TrimSettingText(read.text(prefix + L"Action"));
+  const WindowRuleCommandInfo* info = FindRuleAction(action);
+  if (!info) {
+    if (!action.empty() && _wcsicmp(action.c_str(), L"none") != 0) {
+      Wh_Log(L"%s: unknown action %s", label.c_str(), action.c_str());
+      NoteSettingProblem(L"%s: unknown action \"%s\"", label.c_str(), ShortenedSettingValue(action.c_str()).c_str());
+    }
+    return false;
+  }
+  command->treatment = info->treatment;
+  if (info->treatment == WindowRuleTreatment::InitialPlacement) {
+    const RulePlacementFields fields{read.text(prefix + L"Monitor"), read.text(prefix + L"MonitorId"),
+                                     read.text(prefix + L"DesktopName"), read.number(prefix + L"DesktopNumber"),
+                                     read.number(prefix + L"FollowWindow") != 0};
+    if (!ParseRulePlacement(fields, label.c_str(), command)) return false;
+  }
+  if (info->discoveryOnly && !(command->events & kRuleOnDiscovered)) {
+    Wh_Log(L"%s: an action runs only when MultiWM starts managing a window; enable that event", label.c_str());
+    NoteSettingProblem(L"%s: Move needs \"When MultiWM Starts Managing the Window\"", label.c_str());
+    return false;
+  }
+  if (!command->events) {
+    Wh_Log(L"%s: an action has no event to run on", label.c_str());
+    NoteSettingProblem(L"%s: choose when it runs under Run On", label.c_str());
+    return false;
+  }
+  return true;
+}
+
+// How many empty slots in a row end a list of rules or match groups. Windhawk's
+// editor stores every field of an item, but YAML typed in may leave out the
+// ones at their defaults, so an item can't be told apart from the list's end
+// by one field, and an item of defaults only reads as empty.
+inline constexpr int kEmptySlotsEndingList = 4;
+
+// True when the match group at `prefix` ("rules.WindowRules[0].Match[1].") has
+// any field set.
+static bool RuleMatchGroupPresent(const SettingsReader& read, const std::wstring& prefix) {
+  for (const wchar_t* key : {L"Process", L"ProcessMatch", L"Class", L"ClassMatch", L"Title", L"TitleMatch"}) {
+    if (!read.text(prefix + key).empty()) return true;
+  }
+  return read.number(prefix + L"CaseSensitive") != 0;
+}
+
+// True when the command at `prefix` ("rules.WindowRules[0].Actions.Commands[1].")
+// has any field set.
+static bool RuleCommandPresent(const SettingsReader& read, const std::wstring& prefix) {
+  for (const wchar_t* key : {L"Action", L"Monitor", L"MonitorId", L"DesktopName"}) {
+    if (!read.text(prefix + key).empty()) return true;
+  }
+  return read.number(prefix + L"DesktopNumber") != 0 || read.number(prefix + L"FollowWindow") != 0;
+}
+
+// The match groups of rules.WindowRules[i]. `*invalid` is set, after noting
+// why, when a regular expression doesn't compile or a comparison is unknown:
+// the rule is then ignored, as
+// dropping one field would make it match more windows than written. A missing
+// comparison is its default: Is for the app and class, Contains for the title.
+static std::vector<RuleMatchGroup> ReadRuleMatchGroups(const SettingsReader& read, int i, const std::wstring& label,
+                                                       bool* invalid) {
+  std::vector<RuleMatchGroup> groups;
+  for (int j = 0, emptySlots = 0; emptySlots < kEmptySlotsEndingList; ++j) {
+    const std::wstring prefix = FormatSettingName(L"rules.WindowRules[%d].Match[%d].", i, j);
+    if (!RuleMatchGroupPresent(read, prefix)) {
+      ++emptySlots;
+      continue;
+    }
+    emptySlots = 0;
+    const auto processMatch = ParseRuleTextMatch(read.text(prefix + L"ProcessMatch"), RuleTextMatch::Equals);
+    const auto classMatch = ParseRuleTextMatch(read.text(prefix + L"ClassMatch"), RuleTextMatch::Equals);
+    const auto titleMatch = ParseRuleTextMatch(read.text(prefix + L"TitleMatch"), RuleTextMatch::Contains);
+    if (!processMatch || !classMatch || !titleMatch) {
+      // Read as another comparison, the field could match the opposite windows.
+      Wh_Log(L"%s, match group %d: unknown comparison", label.c_str(), j + 1);
+      NoteSettingProblem(L"%s ignored: unknown comparison", label.c_str());
+      *invalid = true;
+      return {};
+    }
+    RuleMatchGroup group;
+    group.caseSensitive = read.number(prefix + L"CaseSensitive") != 0;
+    const bool compiled =
+        ParseRuleCondition(read.text(prefix + L"Process"), *processMatch, group.caseSensitive, &group.process) &&
+        ParseRuleCondition(read.text(prefix + L"Class"), *classMatch, group.caseSensitive, &group.windowClass) &&
+        ParseRuleCondition(read.text(prefix + L"Title"), *titleMatch, group.caseSensitive, &group.title);
+    if (!compiled) {
+      Wh_Log(L"%s, match group %d: invalid regular expression", label.c_str(), j + 1);
+      NoteSettingProblem(L"%s ignored: invalid regular expression", label.c_str());
+      *invalid = true;
+      return {};
+    }
+    if (!group.Blank()) groups.push_back(std::move(group));
+  }
+  return groups;
+}
+
+// True when rules.WindowRules[i] has any field set (see kEmptySlotsEndingList).
+static bool WindowRulePresent(const SettingsReader& read, int i) {
+  const std::wstring prefix = FormatSettingName(L"rules.WindowRules[%d].", i);
+  for (const wchar_t* key : {L"Enabled", L"Actions.RunOnce", L"Actions.On.Discovered", L"Actions.On.TitleChange",
+                             L"Actions.On.Focus"}) {
+    if (read.number(prefix + key)) return true;
+  }
+  for (const WindowRuleCommandInfo& info : kWindowRuleCommands) {
+    if (info.property && (read.number(prefix + L"Properties." + info.settingName) ||
+                          !read.text(prefix + L"Properties." + info.settingName).empty())) {
+      return true;
+    }
+  }
+  if (!read.text(prefix + L"Name").empty()) return true;
+  for (int j = 0; j < kEmptySlotsEndingList; ++j) {
+    if (RuleMatchGroupPresent(read, FormatSettingName(L"rules.WindowRules[%d].Match[%d].", i, j)) ||
+        RuleCommandPresent(read, FormatSettingName(L"rules.WindowRules[%d].Actions.Commands[%d].", i, j))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Appends the properties, then the actions, of rules.WindowRules[i] to `out`.
+// False when there is no rule `i` (WindowRulePresent).
+static bool ReadWindowRule(const SettingsReader& read, int i, std::vector<WindowRule>* out) {
+  if (!WindowRulePresent(read, i)) return false;
+  const std::wstring prefix = FormatSettingName(L"rules.WindowRules[%d].", i);
+  uint8_t events = 0;
+  if (read.number(prefix + L"Actions.On.Discovered")) events |= kRuleOnDiscovered;
+  if (read.number(prefix + L"Actions.On.TitleChange")) events |= kRuleOnTitleChange;
+  if (read.number(prefix + L"Actions.On.Focus")) events |= kRuleOnFocus;
+  const bool runOnce = read.number(prefix + L"Actions.RunOnce") != 0;
+  const std::wstring name = read.text(prefix + L"Name");
+  if (!read.number(prefix + L"Enabled")) return true;
+
+  const std::wstring label = WindowRuleLabel(i, name);
+  bool invalid = false;
+  std::vector<RuleMatchGroup> groups = ReadRuleMatchGroups(read, i, label, &invalid);
+  if (invalid) return true;
+  std::vector<WindowRule> commands = ReadRuleProperties(read, i, label);
+  bool namesAction = false;
+  for (int k = 0, emptySlots = 0; emptySlots < kEmptySlotsEndingList; ++k) {
+    if (!RuleCommandPresent(read, FormatSettingName(L"rules.WindowRules[%d].Actions.Commands[%d].", i, k))) {
+      ++emptySlots;
+      continue;
+    }
+    emptySlots = 0;
+    const std::wstring action =
+        TrimSettingText(read.text(FormatSettingName(L"rules.WindowRules[%d].Actions.Commands[%d].Action", i, k)));
+    namesAction |= !action.empty() && _wcsicmp(action.c_str(), L"none") != 0;
+    WindowRule command;
+    command.events = events;
+    command.runOnce = runOnce;
+    if (ReadRuleAction(read, i, k, label, &command)) commands.push_back(std::move(command));
+  }
+  if (commands.empty()) {
+    // A rule set to match windows but given nothing to do is a mistake worth
+    // naming (settings from another layout read as just that). A rejected
+    // action has already said why.
+    if (!groups.empty() && !namesAction) NoteSettingProblem(L"%s does nothing: set a property or an action", label.c_str());
+    return true;
+  }
+  if (groups.empty()) {
+    Wh_Log(L"Ignoring %s with no usable match values", label.c_str());
+    NoteSettingProblem(L"%s ignored: no app, class or title", label.c_str());
+    return true;
+  }
+  // Everything else needs a window MultiWM manages; Drag Moves Its Owner works
+  // on windows it doesn't.
+  auto has = [&](auto&& test) { return std::any_of(commands.begin(), commands.end(), test); };
+  if (has([](const WindowRule& command) { return command.treatment == WindowRuleTreatment::Exclude; }) &&
+      has([](const WindowRule& command) {
+        return command.treatment != WindowRuleTreatment::Exclude &&
+               command.treatment != WindowRuleTreatment::TraceToOwner;
+      })) {
+    NoteSettingProblem(L"%s: Exclude stops all but Drag Moves Its Owner", label.c_str());
+  }
+  for (WindowRule& command : commands) {
+    command.ruleNumber = i + 1;
+    command.matchGroups = groups;
+    out->push_back(std::move(command));
+  }
+  return true;
+}
+
+// --- Old rule format: remove in 1.19, through LoadLegacyWindowRules ----------
+
+// Converts a Treatment of the old format and the fields it uses into the same
+// command a new rule would have. Unknown or blank values mean Exclude. False
+// (after noting why, unless the row names no destination) when invalid.
+static bool ConvertLegacyRuleTreatment(const SettingsReader& read, int i, PCWSTR kind, WindowRule* rule) {
+  const std::wstring prefix = FormatSettingName(L"windowRules.Rules[%d].", i);
+  const std::wstring label = FormatSettingName(L"Old window rule %d", i + 1);
   if (_wcsicmp(kind, L"default_to_floating") == 0) {
     rule->treatment = WindowRuleTreatment::DefaultToFloating;
   } else if (_wcsicmp(kind, L"always_floating") == 0) {
@@ -384,65 +714,149 @@ static bool ParseWindowRuleTreatment(int i, PCWSTR kind, PCWSTR size, PCWSTR mon
     rule->treatment = WindowRuleTreatment::TraceToOwner;
   } else if (_wcsicmp(kind, L"open_on_monitor") == 0) {
     rule->treatment = WindowRuleTreatment::InitialPlacement;
-    return ParseInitialPlacementRule(i, monitor, monitorId, desktopName, desktopNumber, rule);
+    const RulePlacementFields fields{read.text(prefix + L"Monitor"), read.text(prefix + L"MonitorId"),
+                                     read.text(prefix + L"DesktopNameContains"),
+                                     read.number(prefix + L"DesktopNumber"),
+                                     read.number(prefix + L"FollowWindow") != 0};
+    return ParseRulePlacement(fields, label.c_str(), rule);
   } else if (_wcsicmp(kind, L"preserve_size_when_centering") == 0) {
-    rule->treatment = WindowRuleTreatment::FloatingPlacementOverride;
-    rule->preserveFloatingSize = true;
+    return ParseRuleFloatingSize(L"", label.c_str(), rule);
   } else if (_wcsicmp(kind, L"override_size_when_centering") == 0) {
-    rule->treatment = WindowRuleTreatment::FloatingPlacementOverride;
-    if (_wcsicmp(size, L"Workspace") == 0) {
-      rule->useWorkspaceSize = true;
-    } else if (!ParseFloatingDefaultSizeSetting(size, &rule->floatingSizeDip)) {
-      Wh_Log(L"Ignoring invalid centered size override at rule %d: %s", i + 1, size);
-      NoteSettingProblem(L"Window rule %d ignored: invalid size", i + 1);
+    const std::wstring size = read.text(prefix + L"Size");
+    if (TrimSettingText(size).empty()) {
+      NoteSettingProblem(L"%s ignored: invalid size", label.c_str());
       return false;
     }
-    rule->preserveFloatingSize = false;
+    return ParseRuleFloatingSize(size, label.c_str(), rule);
   } else {
     rule->treatment = WindowRuleTreatment::Exclude;
   }
   return true;
 }
 
-// Window rules in settings order. Like the initialization rules, the whole row
-// is read before detecting the end: only a completely empty row ends the list,
-// and a row whose match fields were cleared is skipped. WM thread only.
-static void LoadWindowRules() {
-  using WindhawkUtils::StringSetting;
-  g_settings.windowRules.clear();
-  for (int i = 0;; ++i) {
-    auto process = StringSetting::make(L"windowRules.Rules[%d].Process", i);
-    auto className = StringSetting::make(L"windowRules.Rules[%d].Class", i);
-    auto titleContains = StringSetting::make(L"windowRules.Rules[%d].TitleContains", i);
-    auto treatment = StringSetting::make(L"windowRules.Rules[%d].Treatment", i);
-    auto size = StringSetting::make(L"windowRules.Rules[%d].Size", i);
-    auto monitor = StringSetting::make(L"windowRules.Rules[%d].Monitor", i);
-    auto monitorId = StringSetting::make(L"windowRules.Rules[%d].MonitorId", i);
-    auto desktopName = StringSetting::make(L"windowRules.Rules[%d].DesktopNameContains", i);
-    const int desktopNumber = Wh_GetIntSetting(L"windowRules.Rules[%d].DesktopNumber", i);
-    if (!*process.get() && !*className.get() && !*titleContains.get()) {
-      if (!*treatment.get() && !*size.get() && !*monitor.get() && !*monitorId.get() &&
-          !*desktopName.get() && desktopNumber == 0) {
-        break;
-      }
-      Wh_Log(L"Window rule %d has no match fields; skipping it", i + 1);
-      continue;
+// Reads row `i` of the old windowRules.Rules format into `out`, converted: an
+// exact app and class, a title fragment, and one command that runs when a
+// window is discovered. False when the list has ended: only a completely empty
+// row ends it, and a row whose match fields were cleared is skipped.
+static bool ReadLegacyWindowRule(const SettingsReader& read, int i, int ruleNumber, std::vector<WindowRule>* out) {
+  const std::wstring prefix = FormatSettingName(L"windowRules.Rules[%d].", i);
+  const std::wstring process = read.text(prefix + L"Process");
+  const std::wstring className = read.text(prefix + L"Class");
+  const std::wstring titleContains = read.text(prefix + L"TitleContains");
+  const std::wstring treatment = read.text(prefix + L"Treatment");
+  if (process.empty() && className.empty() && titleContains.empty()) {
+    if (treatment.empty() && read.text(prefix + L"Size").empty() && read.text(prefix + L"Monitor").empty() &&
+        read.text(prefix + L"MonitorId").empty() && read.text(prefix + L"DesktopNameContains").empty() &&
+        read.number(prefix + L"DesktopNumber") == 0) {
+      return false;
     }
+    Wh_Log(L"Old window rule %d has no match fields; skipping it", i + 1);
+    return true;
+  }
 
-    WindowRule rule;
-    if (!ParseWindowRuleTreatment(i, treatment.get(), size.get(), monitor.get(), monitorId.get(),
-                                  desktopName.get(), desktopNumber, &rule)) {
-      continue;
+  WindowRule rule;
+  rule.ruleNumber = ruleNumber;
+  if (!ConvertLegacyRuleTreatment(read, i, treatment.c_str(), &rule)) return true;
+  RuleMatchGroup group;
+  group.process.values = ParseWindowRuleList(process.c_str());
+  group.windowClass.values = ParseWindowRuleList(className.c_str());
+  group.title.match = RuleTextMatch::Contains;
+  group.title.values = ParseWindowRuleList(titleContains.c_str());
+  if (group.Blank()) {
+    Wh_Log(L"Ignoring old window rule %d with no usable match values", i + 1);
+    NoteSettingProblem(L"Old window rule %d ignored: no app, class or title", i + 1);
+    return true;
+  }
+  rule.matchGroups.push_back(std::move(group));
+  out->push_back(std::move(rule));
+  return true;
+}
+
+// Appends the old-format rules, numbered after every new one, and notes a
+// reminder while any remain: after any problem with the rules, which matters
+// more.
+static void LoadLegacyWindowRules(const SettingsReader& read) {
+  int ruleNumber = g_settings.windowRules.empty() ? 0 : g_settings.windowRules.back().ruleNumber;
+  size_t legacyRules = 0;
+  for (int i = 0;; ++i) {
+    const size_t before = g_settings.windowRules.size();
+    if (!ReadLegacyWindowRule(read, i, ruleNumber + 1, &g_settings.windowRules)) break;
+    if (g_settings.windowRules.size() != before) {
+      ++legacyRules;
+      ++ruleNumber;
     }
-    rule.processNames = ParseWindowRuleList(process.get());
-    rule.classNames = ParseWindowRuleList(className.get());
-    rule.titleFragments = ParseWindowRuleList(titleContains.get());
-    if (rule.processNames.empty() && rule.classNames.empty() && rule.titleFragments.empty()) {
-      Wh_Log(L"Ignoring window rule %d with no usable match values", i + 1);
-      NoteSettingProblem(L"Window rule %d ignored: no app, class or title", i + 1);
-      continue;
+  }
+  g_settings.legacyWindowRuleCount = legacyRules;
+  if (!legacyRules) return;
+  Wh_Log(L"%zu window rules use the old format", legacyRules);
+  g_settings.problems.push_back(FormatSettingName(
+      L"%zu window rule%s use%s the old format. Migrate %s before 1.19. Use the tray menu to convert %s to the "
+      L"output folder.",
+      legacyRules, legacyRules == 1 ? L"" : L"s", legacyRules == 1 ? L"s" : L"", legacyRules == 1 ? L"it" : L"them",
+      legacyRules == 1 ? L"it" : L"them"));
+}
+
+// --- End of the old rule format ----------------------------------------------
+
+// Sets each WindowRule's runKey from the content of the rule it came from: its
+// match groups, events, Run once and actions, but not its name. FNV-1a, so
+// equal rules get equal keys in every session. Each text is mixed after its
+// length and each list after its count, so moving text between fields changes
+// the key.
+static void AssignRuleRunKeys(std::vector<WindowRule>& rules) {
+  std::unordered_map<int, uint64_t> keys;
+  auto mix = [](uint64_t& hash, const std::wstring& text) {
+    for (wchar_t ch : std::to_wstring(text.size()) + L':' + text) {
+      hash ^= static_cast<uint16_t>(ch);
+      hash *= 1099511628211ull;
     }
-    g_settings.windowRules.push_back(std::move(rule));
+  };
+  for (const WindowRule& rule : rules) {
+    auto [entry, first] = keys.try_emplace(rule.ruleNumber, 14695981039346656037ull);
+    uint64_t& hash = entry->second;
+    if (first) {
+      mix(hash, std::to_wstring(rule.matchGroups.size()));
+      for (const RuleMatchGroup& group : rule.matchGroups) {
+        for (const RuleTextCondition* condition : {&group.process, &group.windowClass, &group.title}) {
+          mix(hash, std::to_wstring(static_cast<int>(condition->match)) + L"/" +
+                        std::to_wstring(condition->values.size()));
+          for (const std::wstring& value : condition->values) mix(hash, value);
+        }
+        mix(hash, group.caseSensitive ? L"cs" : L"ci");
+      }
+    }
+    // Properties come first and carry no events: take them from each action.
+    if (IsRuleProperty(rule.treatment)) continue;
+    mix(hash, std::to_wstring(rule.events) + (rule.runOnce ? L"once" : L"every"));
+    mix(hash, std::to_wstring(static_cast<int>(rule.treatment)));
+    mix(hash, std::to_wstring(static_cast<int>(rule.monitor)) + L"|" + rule.monitorId + L"|" +
+                  std::to_wstring(rule.desktopNumber) + L"|" + rule.desktopNameContains + L"|" +
+                  (rule.followWindow ? L"follow" : L"stay"));
+  }
+  for (WindowRule& rule : rules) rule.runKey = keys[rule.ruleNumber];
+}
+
+// Window rules in settings order. WM thread only.
+static void LoadWindowRules(const SettingsReader& read = WindhawkSettingsReader()) {
+  g_settings.windowRules.clear();
+  for (int i = 0, emptySlots = 0; emptySlots < kEmptySlotsEndingList; ++i) {
+    emptySlots = ReadWindowRule(read, i, &g_settings.windowRules) ? 0 : emptySlots + 1;
+  }
+  LoadLegacyWindowRules(read);  // Old rule format: remove in 1.19.
+  AssignRuleRunKeys(g_settings.windowRules);
+
+  g_settings.windowRulesWatchTitles = false;
+  g_settings.windowRulesWatchFocus = false;
+  g_settings.windowRulesKeepOnTop = false;
+  for (const WindowRule& rule : g_settings.windowRules) {
+    if (rule.treatment == WindowRuleTreatment::KeepOnTop) g_settings.windowRulesKeepOnTop = true;
+    const bool property = IsRuleProperty(rule.treatment);
+    const bool matchesTitle = std::any_of(rule.matchGroups.begin(), rule.matchGroups.end(),
+                                          [](const RuleMatchGroup& group) { return !group.title.Blank(); });
+    if ((property && matchesTitle) || (!property && (rule.events & kRuleOnTitleChange))) {
+      g_settings.windowRulesWatchTitles = true;
+    }
+    if (!property && (rule.events & kRuleOnFocus)) g_settings.windowRulesWatchFocus = true;
   }
 }
 

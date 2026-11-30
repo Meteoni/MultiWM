@@ -598,6 +598,8 @@ static void ForgetWindowFromOwners(
         if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
       });
   Gestures::ClearMoveSizeSamples(hwnd);
+  // At once, not at the next discovery sweep: the same pass may admit it again.
+  if (!g_workspaces.IsTracked(hwnd)) g_wm.ruleRuns.StoppedManaging(hwnd);
 }
 
 static std::vector<DesktopMonitorKey> ReconcileWindowOwnership(
@@ -774,19 +776,27 @@ static void ReconcileKnownWindow(
   ownerKeys = ReconcileWindowOwnership(hwnd, scope, std::move(ownerKeys), changedKeys);
   if (ownerKeys.empty()) return;
 
-  // Rules normally classify a window at admission. Also enforce Always floating
-  // for an already-managed window after a settings reload; once applied, retain
-  // it for that HWND's lifetime even if a title-based match later changes.
+  // Always Float follows the match. Clear the flag when the match ends so
+  // the window can be tiled later. Only owners whose record would change are
+  // updated: this runs for every known window on a desktop switch, and
+  // updating means copying the workspace.
   if (Platform::Windows::ShouldWindowAlwaysFloat(hwnd)) {
     bool policyChanged = false;
     g_workspaces.UpdateEach(
-        ownerKeys,
+        g_workspaces.OwnersWhereRecord(
+            hwnd, [](const WindowRecord& record) {
+              return !record.alwaysFloating || record.state != ManageState::Floating;
+            }),
         [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.EnforceAlwaysFloating(hwnd); },
         [&](const DesktopMonitorKey& ownerKey) {
           policyChanged = true;
           if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
         });
     if (policyChanged) Placement::CancelConformanceLease(hwnd);
+  } else {
+    g_workspaces.UpdateEach(
+        g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.alwaysFloating; }),
+        [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.ClearAlwaysFloating(hwnd); });
   }
 
   if (HasReconcileScope(scope, ReconcileScope::Participation)) {
@@ -975,6 +985,9 @@ static bool DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor) {
     if (!DesktopMonitorKey::FromHMonitor(currentDesktop, monitors[i], &key)) continue;
     const auto discovery =
         DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i]);
+    // Before arranging, as in DiscoverAndArrangeMonitors: Make master places a
+    // window once.
+    if (discovery.status == WorkspaceDiscoveryStatus::Saved) RunDiscoveredWindowRules();
 
     // An unchanged workspace may still need its existing layout reinforced.
     if (discovery.status != WorkspaceDiscoveryStatus::Saved && !g_workspaces.Contains(key)) continue;
@@ -1281,6 +1294,10 @@ static std::vector<DesktopMonitorKey> DiscoverAndArrangeMonitors(
     const auto discovery = DiscoverWorkspaceWindows(
         monitor, currentDesktop, snapshots[monitorIndex], &suspendedSnapshots[monitorIndex]);
     for (const auto& key : discovery.ownershipChanges) AddUniqueWorkspaceKey(*globallyChanged, key);
+    // New windows run their Discovered actions before the first arrangement,
+    // so Make master places a window once, in the master slot, rather than
+    // moving it there afterwards.
+    if (discovery.status == WorkspaceDiscoveryStatus::Saved) RunDiscoveredWindowRules();
     const bool pendingArrange = std::any_of(
         g_wm.lifecycle.pendingArranges.begin(), g_wm.lifecycle.pendingArranges.end(),
         [&](const PendingWorkspaceArrange& pending) {
@@ -1438,6 +1455,7 @@ static void ReconcileDeferredLifecycle() {
   }
   ProcessWindowOverflow();
   FollowInitiallyPlacedWindow();
+  RunDiscoveredWindowRules();
   // Ordinary lifecycle work updates the icon/tooltip for the monitor the tray is
   // already representing. Only a foreground event or explicit workspace command
   // retargets that single shell icon to another monitor.
@@ -1448,6 +1466,79 @@ static void ReconcileManagedWindowStateNow(
   std::vector<DesktopMonitorKey> changedKeys;
   ReconcileKnownWindows(scope, &changedKeys, hwnd);
   for (const auto& key : changedKeys) Placement::ArrangeWorkspace(key);
+}
+
+// True when Exclude or Always Float now decide differently for the managed
+// window `hwnd` than its records say. Checked without copying a workspace, so
+// a title that keeps changing costs only rule matching.
+static bool TitleChangeAffectsProperties(HWND hwnd) {
+  if (Platform::Windows::IsWindowExcludedByRules(hwnd)) return true;
+  const bool alwaysFloat = Platform::Windows::ShouldWindowAlwaysFloat(hwnd);
+  return !g_workspaces
+              .OwnersWhereRecord(hwnd,
+                                 [&](const WindowRecord& record) {
+                                   return record.alwaysFloating != alwaysFloat ||
+                                          (alwaysFloat && record.state != ManageState::Floating);
+                                 })
+              .empty();
+}
+
+// Records whether the unmanaged window `hwnd` could be managed after a title
+// change. True the first time it can, and whenever it can after it couldn't:
+// only then is discovery worth running again.
+static bool BecameManageableAfterTitleChange(HWND hwnd, bool manageable) {
+  const auto [entry, first] = g_wm.ruleRuns.titleManageable.try_emplace(hwnd, manageable);
+  const bool became = manageable && (first || !entry->second);
+  entry->second = manageable;
+  return became;
+}
+
+// A title change can make a window match a rule or stop matching one. A managed
+// window is reconciled first if that changes Exclude or Always Float, so its
+// title-change actions see the window as those properties left it; an excluded
+// one runs none. Keep on Top is checked either way. An unmanaged window is
+// discovered again the first time, and when it could be managed but couldn't
+// before (its title stopped matching an Exclude rule, say); its title-change
+// actions run once it is admitted (RunDiscoveredCommandsOnce).
+static void HandleWindowTitleChange(HWND hwnd) {
+  if (!IsWindow(hwnd)) return;
+  if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) {
+    g_wm.ruleRuns.titleManageable.erase(hwnd);
+    if (TitleChangeAffectsProperties(hwnd)) ReconcileManagedWindowStateNow(hwnd);
+    if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) RunWindowRules(hwnd, kRuleOnTitleChange);
+    ApplyKeepOnTop(hwnd);
+    return;
+  }
+  if (!RuntimeLifecycle::IsAutomaticMode() || !IsWindowVisible(hwnd) || Platform::Windows::IsWindowCloaked(hwnd)) {
+    return;
+  }
+  if (BecameManageableAfterTitleChange(hwnd, Platform::Windows::WindowCanBeManaged(hwnd))) {
+    ScheduleLifecycleReconcile(hwnd);
+  }
+}
+
+// Ends a title-change cooldown: handles the windows whose title changed during
+// it, and starts another cooldown if there were any.
+static void ProcessTitleChangeTimer() {
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.titleChanges);
+  std::vector<HWND> windows;
+  windows.swap(g_wm.lifecycle.titleChanges);
+  if (windows.empty()) return;
+  for (HWND hwnd : windows) HandleWindowTitleChange(hwnd);
+  g_wm.timers.titleChanges = SetTimer(nullptr, 0, g_settings.reconcileDelayMs, nullptr);
+}
+
+// Handles a title change at once, then batches the ones that follow for
+// ReconcileDelayMs, so rules see a single change without delay while a title
+// that keeps changing (a terminal's progress) is handled once per delay.
+static void QueueWindowTitleChange(HWND hwnd) {
+  if (g_wm.timers.titleChanges) {
+    std::vector<HWND>& windows = g_wm.lifecycle.titleChanges;
+    if (std::find(windows.begin(), windows.end(), hwnd) == windows.end()) windows.push_back(hwnd);
+    return;
+  }
+  HandleWindowTitleChange(hwnd);
+  g_wm.timers.titleChanges = SetTimer(nullptr, 0, g_settings.reconcileDelayMs, nullptr);
 }
 
 // Converts queued lifecycle events into model actions: destruction is authoritative,
@@ -1483,11 +1574,18 @@ static void ProcessWindowLifecycleEvent(DWORD event, HWND hwnd) {
     case EVENT_OBJECT_UNCLOAKED:
       ++Diagnostics::g_runtime.counters.lifecycleUncloaked;
       break;
+    case EVENT_OBJECT_NAMECHANGE:
+      ++Diagnostics::g_runtime.counters.lifecycleTitleChange;
+      break;
   }
 
   switch (event) {
     case EVENT_OBJECT_DESTROY:
       ForgetManagedWindow(hwnd);
+      break;
+
+    case EVENT_OBJECT_NAMECHANGE:
+      QueueWindowTitleChange(hwnd);
       break;
 
     case EVENT_SYSTEM_MINIMIZESTART:

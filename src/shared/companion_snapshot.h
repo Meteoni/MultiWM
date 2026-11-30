@@ -27,13 +27,13 @@ namespace CompanionAbi {
 
 // The section exists while MultiWM or any reader holds a handle, so it outlives a
 // MultiWM restart; a restarted MultiWM reopens it and rewrites the header.
-inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v7";
+inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v8";
 // Held open by MultiWM only. Readers probe it to tell a live MultiWM from a
 // section that only their own handles keep alive.
-inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v7";
+inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v8";
 
 inline constexpr uint32_t kMagic = 0x5343574D;  // "MWCS"
-inline constexpr uint16_t kAbiMajor = 7;
+inline constexpr uint16_t kAbiMajor = 8;
 inline constexpr uint16_t kAbiMinor = 0;
 
 inline constexpr uint32_t kMaxWorkspaces = 16;
@@ -290,17 +290,19 @@ inline bool ReadConsistentGeneration(const SnapshotSection* section, uint64_t* g
 // Encoding, little-endian, no padding, rules back to back:
 //   u8  treatment (WindowRuleTreatment)
 //   u8  flags: bit 0 preserveFloatingSize, bit 1 useWorkspaceSize
+//   u8  events (WindowRuleEvent bits)
 //   i32 floatingSizeDip.width, i32 floatingSizeDip.height
-//   then classNames, titleFragments, processNames, each as
+//   u8  match group count, then per group:
+//     u8 flags: bit 0 caseSensitive
+//     then windowClass, title, process, each as u8 match (RuleTextMatch) and
 //     u16 count, and per string: u16 length, then that many UTF-16 code units.
 
 // The rule fields the companion needs, with the same member names as MultiWM's
-// WindowRule so SharedRules matching works on both.
+// WindowRule so SharedRules matching works on both (see IsRuleUsefulToCompanion).
 struct SnapshotRule {
   WindowRuleTreatment treatment = WindowRuleTreatment::Exclude;
-  std::vector<std::wstring> classNames;
-  std::vector<std::wstring> titleFragments;
-  std::vector<std::wstring> processNames;
+  std::vector<RuleMatchGroup> matchGroups;
+  uint8_t events = kRuleOnDiscovered;
   bool preserveFloatingSize = true;
   bool useWorkspaceSize = false;
   struct {
@@ -309,9 +311,12 @@ struct SnapshotRule {
   } floatingSizeDip;
 };
 
-// Trace-to-owner only affects drags of already-managed windows.
-inline bool IsRuleUsefulToCompanion(WindowRuleTreatment treatment) {
-  return treatment != WindowRuleTreatment::TraceToOwner;
+// The rules that can change where or whether a new window first appears. That
+// includes actions on a title change or focus: MultiWM runs them as it admits
+// a window whose title changed, or that came to the front, before then.
+template <class Rule>
+bool IsRuleUsefulToCompanion(const Rule& rule) {
+  return RuleCommandInfo(rule.treatment).affectsFirstFrame;
 }
 
 namespace Detail {
@@ -404,6 +409,19 @@ class ByteReader {
   bool ok_ = true;
 };
 
+inline void WriteCondition(ByteWriter& writer, const RuleTextCondition& condition) {
+  writer.U8(static_cast<uint8_t>(condition.match));
+  writer.Strings(condition.values);
+}
+
+inline bool ReadCondition(ByteReader& reader, RuleTextCondition* condition) {
+  const uint8_t match = reader.U8();
+  if (match > static_cast<uint8_t>(RuleTextMatch::NotRegex)) return false;
+  condition->match = static_cast<RuleTextMatch>(match);
+  condition->values = reader.Strings();
+  return reader.Ok();
+}
+
 }  // namespace Detail
 
 // Writes the rules the companion needs into `out`, in order. Returns the number
@@ -415,14 +433,23 @@ uint32_t SerializeRules(const std::vector<Rule>& rules, uint8_t* out, uint32_t c
   uint32_t lastWholeRule = 0;
   bool allFit = true;
   for (const Rule& rule : rules) {
-    if (!IsRuleUsefulToCompanion(rule.treatment)) continue;
+    if (!IsRuleUsefulToCompanion(rule)) continue;
     writer.U8(static_cast<uint8_t>(rule.treatment));
     writer.U8(static_cast<uint8_t>((rule.preserveFloatingSize ? 1 : 0) | (rule.useWorkspaceSize ? 2 : 0)));
+    writer.U8(rule.events);
     writer.I32(static_cast<int32_t>(rule.floatingSizeDip.width));
     writer.I32(static_cast<int32_t>(rule.floatingSizeDip.height));
-    writer.Strings(rule.classNames);
-    writer.Strings(rule.titleFragments);
-    writer.Strings(rule.processNames);
+    if (rule.matchGroups.size() > 0xFF) {
+      allFit = false;
+      break;
+    }
+    writer.U8(static_cast<uint8_t>(rule.matchGroups.size()));
+    for (const RuleMatchGroup& group : rule.matchGroups) {
+      writer.U8(group.caseSensitive ? 1 : 0);
+      Detail::WriteCondition(writer, group.windowClass);
+      Detail::WriteCondition(writer, group.title);
+      Detail::WriteCondition(writer, group.process);
+    }
     if (!writer.Ok()) {
       allFit = false;
       break;
@@ -441,7 +468,7 @@ inline bool DeserializeRules(const uint8_t* data, uint32_t size, std::vector<Sna
   while (reader.Ok() && !reader.AtEnd()) {
     SnapshotRule rule;
     const uint8_t treatment = reader.U8();
-    if (treatment > static_cast<uint8_t>(WindowRuleTreatment::InitialPlacement)) {
+    if (treatment >= std::size(kWindowRuleCommands)) {
       out->clear();
       return false;
     }
@@ -449,11 +476,18 @@ inline bool DeserializeRules(const uint8_t* data, uint32_t size, std::vector<Sna
     const uint8_t flags = reader.U8();
     rule.preserveFloatingSize = (flags & 1) != 0;
     rule.useWorkspaceSize = (flags & 2) != 0;
+    rule.events = reader.U8();
     rule.floatingSizeDip.width = reader.I32();
     rule.floatingSizeDip.height = reader.I32();
-    rule.classNames = reader.Strings();
-    rule.titleFragments = reader.Strings();
-    rule.processNames = reader.Strings();
+    rule.matchGroups.resize(reader.U8());
+    for (RuleMatchGroup& group : rule.matchGroups) {
+      group.caseSensitive = (reader.U8() & 1) != 0;
+      if (!Detail::ReadCondition(reader, &group.windowClass) || !Detail::ReadCondition(reader, &group.title) ||
+          !Detail::ReadCondition(reader, &group.process)) {
+        out->clear();
+        return false;
+      }
+    }
     if (reader.Ok()) out->push_back(std::move(rule));
   }
   if (!reader.Ok()) out->clear();
