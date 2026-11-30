@@ -34,7 +34,7 @@ except the sibling `shared/` and `companion/` roots.
 | `model/` | `Model` | `Workspace` (membership, order, saved ratios) and `WorkspaceRepository` (all workspaces, who owns which window) |
 | `layout/` | `Layout` | Pure rectangle math, planning with minimum sizes, learning ratios from resize gestures. No Win32 calls. |
 | `placement/` | `Placement` | Applying a plan to real windows, floating geometry, conformance leases, and committing or rolling back user layout mutations (`placement/user_layout_mutation.h`) |
-| `reconcile/` | `Reconcile` | Turning observed OS state into model changes: discovery, ownership repair, initial-placement rules, overflow |
+| `reconcile/` | `Reconcile` | Turning observed OS state into model changes: discovery, ownership repair, rules' Move actions, overflow |
 | `commands/` | `Commands`, `Gestures` | Hotkey/tray commands and interpreting user drags and resizes |
 | `platform/` | `Platform::*` | The only code that talks to Windows: windows, monitors, WinEvent hooks, private virtual-desktop COM |
 | `app/` | `Configuration`, `TrayUi`, `Diagnostics`, `RuntimeLifecycle`, `CompanionSnapshot`, `DragPreview`, `Overlay` | Settings loading, tray icon and the toasts' text and theme, diagnostic reports, the WM thread and its message loop, publishing the companion snapshot, the drag session and what its preview shows (`DragPreview`, WM thread), and drawing every overlay (`Overlay`, see below) |
@@ -96,7 +96,7 @@ a running writer from a section kept alive only by readers.
 Nothing travels the other way. MultiWM records no floating frame when it first
 records a window (`MakeWindowRecord`), because the frame a window has then is often
 a placeholder or, with the companion, already its tile. A window's first float uses
-an override-size rule or the configured default size. Both mods size and centre a
+a rule's Floating Size or the configured default size. Both mods size and centre a
 floating window by the same rule: `SharedGeometry::PlanFloatingPlacement`, then
 `SharedGeometry::FitFloatingPlacementToLimits`, which fits the window's size limits
 around the planned centre and inside the work area. The rule is shared; its inputs
@@ -182,10 +182,11 @@ exist than fit in the snapshot, the companion gives no hint instead.
 General routed-overflow destinations and full geometry-based admission prediction
 remain deferred (see [the plan](VFX_COMPANION_PLAN.md)).
 
-ABI 7.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
+ABI 8.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
 are 16 workspaces, 2048 tracked HWNDs, 128 restore hints and 32 KiB of encoded rules.
+Encoded rules carry their match groups and events.
 The reader caches the body by generation and writer PID and decodes rules only
-when their bytes change. ABI 7 uses 64-byte tracked entries and 32-byte restore
+when their bytes change. ABI 8 uses 64-byte tracked entries and 32-byte restore
 entries, and adds each workspace's BSP arrival tiles (up to 16 tiles of up to 16
 splits, 6552 bytes per workspace); its fixed snapshot section is 273992 bytes. Ownership publication walks
 repository metadata and validates cached borders, without planning inactive

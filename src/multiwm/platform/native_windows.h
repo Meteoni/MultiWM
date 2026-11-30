@@ -334,8 +334,8 @@ static WindowRecord MakeWindowRecord(HWND hwnd, ManageState state = ManageState:
     record.topmost = (exStyle & WS_EX_TOPMOST) != 0;
     // No floating frame yet. The frame a window has when it is first recorded
     // is often a placeholder (shown at the system minimum, sized afterwards) or,
-    // with the companion, already its tile. Its first float uses an
-    // override-size rule or the configured default (PlaceFloatingWindowByHint).
+    // with the companion, already its tile. Its first float uses a rule's
+    // Floating Size or the configured default (PlaceFloatingWindowByHint).
   }
 
   return record;
@@ -550,8 +550,8 @@ static bool WindowCanBeManaged(HWND hwnd, bool allowFixedSize) {
 
   // window could temporarily lose its WS_SizeBox.
   // (example: Office save/discard dialog)
-  // A Default-to-floating rule is also an explicit Automatic-mode admission
-  // policy for naturally fixed-size top-level windows. Always-floating is also
+  // A Float action is also an explicit Automatic-mode admission
+  // policy for naturally fixed-size top-level windows. Always Float is also
   // eligible during explicit Manual admission; centering never resizes either.
   if (!allowFixedSize && !(GetWindowLongPtr(hwnd, GWL_STYLE) & WS_SIZEBOX) &&
       !IsWindowTrackedInAnyState(hwnd)) {

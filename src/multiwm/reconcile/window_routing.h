@@ -7,7 +7,7 @@ namespace Reconcile {
 // destination desktop before the move is treated as failed and rolled back.
 constexpr ULONGLONG kOverflowFollowTimeoutMs = 2000;
 
-// Says that `hwnd`'s "Open on monitor / desktop" rule couldn't place it: its
+// Says that `hwnd`'s Move action couldn't place it: its
 // `target` ("desktop", "monitor") isn't there, so the window opens where it is.
 static void ReportMissingRouteTarget(HWND hwnd, const wchar_t* target) {
   std::wstring name = Placement::ProcessDisplayName(hwnd);
@@ -16,7 +16,7 @@ static void ReportMissingRouteTarget(HWND hwnd, const wchar_t* target) {
                        Platform::Windows::GetWindowPhysicalMonitor(hwnd));
 }
 
-// Freezes a matching initial-placement rule into a pending request. Native
+// Freezes a matching Move action into a pending request. Native
 // calls may deliver events, so rule data is copied and HWND identity rechecked.
 // False can mean deferred observation or an evaluated rule with no destination;
 // the existing evaluated/pending sets retain that distinction. WM thread only.
@@ -286,7 +286,7 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
   return route;
 }
 
-// Processes one observed HWND: matches an initial-placement rule (once), then
+// Processes one observed HWND: matches a Move action (once), then
 // moves the window to the rule's monitor and/or desktop. Updates the
 // pending/evaluated routing sets and may move the native window. Admission is
 // left to ordinary discovery at the destination. WM thread only.
@@ -511,7 +511,7 @@ static bool RefreshOverflowTrialMembers(const DesktopMonitorKey& key, HMONITOR m
 // the trial is saved as the destination, so these become their real records.
 // Skips `incoming`. False, with the trial unchanged, when a window can't be
 // judged: a failed cloak or desktop query, or a window another workspace still
-// claims or an initial-placement rule will move.
+// claims or a Move action will move.
 static bool ImportUntrackedDestinationWindows(
     const DesktopMonitorKey& key, HMONITOR monitor, HWND incoming, Workspace& trial) {
   struct CandidateEnumeration {

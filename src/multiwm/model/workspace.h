@@ -174,7 +174,7 @@ struct WindowRecord {
   // arrangement may move it to a nearby slot that fits its minimum size instead
   // of floating it. Cleared once its placement holds.
   bool settling = false;
-  // True when an "Open on monitor" rule chose this window's monitor, so overflow
+  // True when a rule's Move action chose this window's monitor, so overflow
   // must not move it to another monitor.
   bool automaticOverflowMonitorFixed = false;
   // A floating placement this window is waiting for: a floating rule admitted
@@ -380,7 +380,7 @@ class Workspace {
   // Per-window floats and tiled members of the Floating layout that wait for a
   // floating placement.
   std::vector<HWND> WindowsAwaitingFloatingPlacement() const;
-  // Applies an Always-floating rule: marks the record and floats it if needed.
+  // Applies Always Float: marks the record and floats it if needed.
   bool EnforceAlwaysFloating(HWND hwnd);
   // Allows tiling later while leaving the window floating where it is.
   bool ClearAlwaysFloating(HWND hwnd);
@@ -410,7 +410,7 @@ class Workspace {
   // Forget  removes the record completely.
 
   // Puts a known window (floating or suspended) back into the layout, at the end.
-  // False for unknown or Always-floating windows.
+  // False for unknown or Always Float windows.
   bool ActivateTiled(HWND hwnd);
   // Adds an unknown window as Floating. False if `record.hwnd` is null or known.
   bool AdmitFloating(WindowRecord record);

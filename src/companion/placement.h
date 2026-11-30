@@ -221,7 +221,7 @@ enum class TargetKind {
 // (SharedGeometry::PlanFloatingPlacement, as PlaceFloatingWindowByHint uses it):
 // sized by `source` from the window's matching size rule (`sizeRule`, may be
 // null), its own frame `frame`, and the workspace's default floating frame. A
-// preserve-size rule is ignored when `ignorePreserveSize` (FailureCenter, for a
+// Floating Size of "App" is ignored when `ignorePreserveSize` (FailureCenter, for a
 // window overflow floats). Nothing when the size it needs is unknown.
 static std::optional<SharedGeometry::FloatingPlacement> PredictFloatingPlacement(
     const CompanionAbi::WorkspaceHint& workspace, const CompanionAbi::SnapshotRule* sizeRule, const RECT& frame,
@@ -329,7 +329,7 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
            SharedRules::RuleMatchesWindow(rule, facts);
   });
   if (laterAction) return undecided("a title-change or focus rule may act on it");
-  if (matches(WindowRuleTreatment::InitialPlacement)) return reject("routed by an Open-on-monitor rule");
+  if (matches(WindowRuleTreatment::InitialPlacement)) return reject("routed by a rule's Move action");
   if (matches(WindowRuleTreatment::Minimize) || matches(WindowRuleTreatment::Close) ||
       matches(WindowRuleTreatment::Maximize) || matches(WindowRuleTreatment::MakeMaster)) {
     return reject("a rule minimizes, closes, maximizes or moves it to the master slot");
@@ -340,7 +340,7 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
   if (!resizable && !floatingRule) return reject("fixed-size window");
 
   // Rule-floated windows are centered (RuleFloatedCenter), in every layout: at
-  // the size a matching override-size rule names, else at the app's own size
+  // the size a matching Floating Size names, else at the app's own size
   // without clamping. A window that can't resize keeps its size either way.
   using SharedGeometry::FloatingSizeSource;
   const SnapshotRule* sizeRule = matches(WindowRuleTreatment::FloatingPlacementOverride);

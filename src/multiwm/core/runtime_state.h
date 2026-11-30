@@ -310,7 +310,7 @@ enum class ReconciledDesktopState {
   TransitionPending,
 };
 
-// An initial-placement rule frozen for one window: where it should go and
+// A rule's Move action frozen for one window: where it should go and
 // whether to follow it there. Values are copied when the rule first matches.
 struct PendingWindowRoute {
   DWORD processId = 0;
@@ -389,7 +389,7 @@ struct WmRuntime {
     PendingDesktopFollow follow{};  // Switch to the desktop a window overflowed to.
   } overflow;
 
-  // Initial-placement rules ("Open on monitor / desktop"). Independent of
+  // Rules' Move actions (InitialPlacement in code). Independent of
   // management mode, so it also works in Manual mode.
   struct Routing {
     bool ready = false;                     // Hooks needed for routing are installed.

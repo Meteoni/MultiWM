@@ -484,7 +484,7 @@ int main() {
   }
 
   // Rule-floated windows are centred at their own size (RuleFloatedCenter),
-  // unless an override-size rule names another size.
+  // unless a rule's Floating Size names another size.
   {
     using Companion::Width;
     using Companion::Height;
@@ -518,12 +518,12 @@ int main() {
                                    SharedGeometry::ScaleDip(384, workspace.dpi)),
         work);
     check(predicted && kind == Companion::TargetKind::Float && EqualRect(&*predicted, &expected),
-          "an override-size rule sizes a rule-floated window");
+          "a Floating Size sizes a rule-floated window");
 
     rules->back().preserveFloatingSize = true;
     predicted = predict(&kind);
     check(predicted && kind == Companion::TargetKind::KeepSize && Width(*predicted) == 400,
-          "a preserve-size rule keeps a rule-floated window's own size");
+          "a Floating Size of \"App\" keeps a rule-floated window's own size");
 
     rules->back().preserveFloatingSize = false;
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);

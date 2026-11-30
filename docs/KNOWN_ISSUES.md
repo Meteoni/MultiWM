@@ -9,7 +9,7 @@ Float Focused, a drag that floats it, or an earlier time in the Floating
 layout). When a workspace switches to the Floating layout, each member waits for
 its remembered frame (`AwaitRememberedFloatingFrames`), and arrangement centers
 every such window at the same frame:
-the override-size rule's size, or the configured default floating size. Several
+a matching rule's Floating Size, or the configured default floating size. Several
 never-floated windows therefore land on exactly the same rectangle, one on top of
 another. A suspended member restored into a Floating workspace is centered the
 same way.

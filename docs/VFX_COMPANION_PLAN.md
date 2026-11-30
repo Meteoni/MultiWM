@@ -100,8 +100,8 @@ The companion can hint a centred overflow float in two cases without an extra
 fit-envelope calculation: the workspace's window limit is reached (or admission
 and recovery establish that even a minimal newcomer will float), and the new
 window's live minimum width or height exceeds the whole work area. MultiWM
-publishes the default floating frame; a matching size override still applies.
-Overflow ignores a preserve-app-size rule, matching MultiWM's FailureCenter
+publishes the default floating frame; a matching Floating Size still applies.
+Overflow ignores a Floating Size of "App", matching MultiWM's FailureCenter
 placement. Native minimum and maximum sizes still apply to the hinted frame.
 
 These floating hints apply only when overflow centres the window on its current

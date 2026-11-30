@@ -1036,13 +1036,13 @@ static void RunFloatingSizeCommandTests() {
   g_wm.managementMode = ManagementMode::Automatic;
   check(f.Place(owned, Placement::FloatingPlacementIntent::NewWindowCenter) &&
             Layout::RectsNear(frame(owned), f.Centered(489, 384), 1),
-        "with an override-size rule, reset centers it at the rule's size");
+        "with a Floating Size, reset centers it at that size");
   std::printf("Passed %u floating size command checks.\n", check.passed);
 }
 
 // A window's first floating size never comes from the frame it had when it was
 // first recorded (often a placeholder, or with the companion already its tile):
-// it is an override-size rule's size or the configured default. Floating frames
+// it is a rule's Floating Size or the configured default. Floating frames
 // then take the window's size limits around their centre, because MultiWM's
 // SWP_NOSENDCHANGING placement skips Windows' own clamp.
 static void RunFirstFloatingSizeTests() {
@@ -1099,7 +1099,7 @@ static void RunFirstFloatingSizeTests() {
         "a minimum grows the default frame around its centre");
   withLimits(1, 1, 0, 0);
 
-  // An override-size rule names the first floating size instead (Automatic mode).
+  // A rule's Floating Size names the first floating size instead (Automatic mode).
   WindowRule sizeRule;
   sizeRule.treatment = WindowRuleTreatment::FloatingPlacementOverride;
   sizeRule.matchGroups = {StaticClassGroup()};
@@ -1115,7 +1115,7 @@ static void RunFirstFloatingSizeTests() {
   g_workspaces.Save(f.key, fresh);
   check(f.Place(hwnd, Placement::FloatingPlacementIntent::CenterWithFloatingSize) &&
             Layout::RectsNear(frame(), f.Centered(489, 384), 1),
-        "with an override-size rule, a never-floated window floats at the rule's size");
+        "with a Floating Size, a never-floated window floats at that size");
 
   // A failed tile (FailureCenter): a new window floats at the rule's or the
   // default size, centred; a window with a remembered frame goes back to it.
@@ -1284,7 +1284,7 @@ static void RunDraggedWindowPlacementTests() {
         "a layout change mid-drag ends the drag of a window whose tile it moves");
 
   // A window that stops being tracked mid-drag takes its drop preview with it:
-  // its end event may never reach the preview (Trace to owner).
+  // its end event may never reach the preview (Drag Moves Its Owner).
   Gestures::g_moveSize.startRects[fixture.hwnd] = afterDrag;
   DragPreview::g_drag.emplace(DragPreview::DragSession{
       fixture.hwnd, fixture.hwnd, fixture.key.ResolveMonitor(), fixture.key, afterDrag, {}, {}, {}, {}});
@@ -2680,8 +2680,8 @@ static void RunCommandReleaseTests() {
   std::printf("Passed %u command release checks.\n", check.passed);
 }
 
-// A window a floating rule admits is centered at its own size, unless an
-// override-size rule names another size (Automatic mode only).
+// A window a floating rule admits is centered at its own size, unless its
+// rule's Floating Size names another size (Automatic mode only).
 static void RunRuleFloatedSizeTests() {
   CheckCounter check;
   FloatingWindowFixture f(check);
@@ -2706,11 +2706,11 @@ static void RunRuleFloatedSizeTests() {
   sizeRule.floatingSizeDip = {489, 384};
   g_settings.windowRules = {sizeRule};
   placed = placeRuleFloated();
-  check(Layout::RectsNear(placed, f.Centered(489, 384), 1), "an override-size rule sizes it");
+  check(Layout::RectsNear(placed, f.Centered(489, 384), 1), "a Floating Size sizes it");
   g_settings.windowRules[0].preserveFloatingSize = true;
   placed = placeRuleFloated();
   check(Layout::RectWidth(placed) == 400 && Layout::RectHeight(placed) == 300,
-        "a preserve-size rule keeps its own size");
+        "a Floating Size of \"App\" keeps its own size");
   std::printf("Passed %u rule-floated size checks.\n", check.passed);
 }
 

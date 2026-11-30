@@ -77,7 +77,7 @@ static void PostForegroundChanged(HWND hwnd) {
   }
 }
 
-// A "Trace to owner" rule lets a custom title bar or helper window stand in for
+// A Drag Moves Its Owner rule lets a custom title bar or helper window stand in for
 // its managed root owner during a move/resize. Returns the HWND the gesture
 // should be attributed to. Other events always keep their exact HWND.
 static HWND ResolveMoveSizeTarget(DWORD event, HWND hwnd) {

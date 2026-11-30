@@ -355,8 +355,8 @@ void StepFocusedWindowSize(bool grow) {
 
 // Returns the focused window to its default size. A tiled window gets the
 // layout default and keeps its position. A floating window is placed as if it
-// were newly admitted (NewWindowCenter): centered at its override-size rule's
-// size, else the default floating size; a preserve-size rule keeps its size.
+// were newly admitted (NewWindowCenter): centered at its rule's Floating Size,
+// else the default floating size; a Floating Size of "App" keeps its size.
 void ResetFocusedWindowSize() {
   ++Diagnostics::g_runtime.counters.resetWindowSizeCommands;
   const HWND foreground = GetForegroundWindow();

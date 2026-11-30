@@ -405,9 +405,9 @@ static void RunFloatingPlacementTests() {
   r.rule = sizeRule;
   check(is(plan(r), {200, 250, 1000, 750}, false), "fallback: a size rule names the size");
   r.rule = preserveRule;
-  check(is(plan(r), {450, 400, 750, 600}, false), "fallback: a preserve-size rule keeps the current size");
+  check(is(plan(r), {450, 400, 750, 600}, false), "fallback: a Floating Size of \"App\" keeps the current size");
   r.honorPreserveSize = false;
-  check(is(plan(r), {300, 300, 900, 700}, false), "fallback: an ignored preserve-size rule gives the default");
+  check(is(plan(r), {300, 300, 900, 700}, false), "fallback: an ignored Floating Size of \"App\" gives the default");
   r = request(FloatingSizeSource::Fallback);
   r.defaultSize.reset();
   check(!plan(r), "fallback: no default and no rule gives no placement");
@@ -1315,7 +1315,7 @@ static void RunCompanionRuleEncodingTests() {
       CompanionAbi::SerializeRules(rules, buffer.data(), CompanionAbi::kRulesCapacity, &complete);
   std::vector<CompanionAbi::SnapshotRule> decoded;
   check(complete && CompanionAbi::DeserializeRules(buffer.data(), size, &decoded), "rules round-trip");
-  check(decoded.size() == 4, "trace-to-owner and keep-on-top rules are left out");
+  check(decoded.size() == 4, "Drag Moves Its Owner and Keep on Top are left out");
   auto same = [](const WindowRule& original, const CompanionAbi::SnapshotRule& copy) {
     return original.treatment == copy.treatment && original.events == copy.events &&
            original.matchGroups == copy.matchGroups &&

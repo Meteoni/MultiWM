@@ -62,7 +62,7 @@ inline RECT CenteredClampedIn(const RECT& area, LONG width, LONG height) {
   return ClampToArea(CenteredIn(area, width, height), area);
 }
 
-// The size an override-size window rule gives a centred floating window: the
+// The size a rule's Floating Size gives a centred floating window: the
 // whole work area for "Workspace", else the rule's DIP size at `dpi`. `Rule` is
 // MultiWM's WindowRule or the snapshot's SnapshotRule; both have
 // `useWorkspaceSize` and `floatingSizeDip.width/height`.
@@ -210,13 +210,13 @@ inline RECT MoveInsideArea(const RECT& frame, const RECT& area) {
 // What sizes a floating placement.
 enum class FloatingSizeSource {
   Remembered,  // The window's remembered floating size; without one, as Fallback.
-  Fallback,    // An override-size rule's size, else the default floating size.
-  Own,         // The window's current size, unless an override-size rule names
+  Fallback,    // A rule's Floating Size, else the default floating size.
+  Own,         // The window's current size, unless a rule's Floating Size names
                // another and the window can resize. At its own size it is only
                // moved, and may extend past the work area.
 };
 
-// An override-size rule as it applies to one placement.
+// A rule's Floating Size as it applies to one placement.
 struct FloatingSizeRule {
   bool preserveSize = false;  // Keep the window's current size.
   SIZE size{};                // Otherwise this size (physical pixels).
@@ -237,8 +237,8 @@ struct FloatingRequest {
   std::optional<SIZE> remembered;        // The remembered size, at this DPI.
   std::optional<SIZE> current;           // The window's current size.
   bool canResize = true;
-  std::optional<FloatingSizeRule> rule;  // A matching override-size rule.
-  bool honorPreserveSize = true;         // False: a preserve-size rule is ignored.
+  std::optional<FloatingSizeRule> rule;  // A matching rule's Floating Size.
+  bool honorPreserveSize = true;         // False: a Floating Size of "App" is ignored.
   std::optional<POINT> center;           // Default: the work area's center.
 };
 

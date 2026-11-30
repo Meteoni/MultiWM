@@ -159,7 +159,7 @@ static bool ReconcileTrackedSnapshotOwnership(
 //
 // "Automatic admission policy" means the window appeared by itself while in
 // Automatic mode (as opposed to an explicit Tile Workspace command). Only that
-// policy honours default-to-floating rules and waits for initial-placement rules.
+// policy honours Float actions and waits for Move actions.
 
 // True when `hwnd` is unknown to every workspace and is ready to be admitted.
 static bool IsAdmissionCandidate(
@@ -168,13 +168,13 @@ static bool IsAdmissionCandidate(
       Platform::Windows::IsWindowCloaked(hwnd)) {
     return false;
   }
-  // An initial-placement rule will move this window first; admit it at its destination.
+  // A Move action will move this window first; admit it at its destination.
   return !(useAutomaticAdmissionPolicy && Platform::Windows::IsWindowAwaitingInitialPlacement(hwnd));
 }
 
 // Returns a Floating record when a window rule says this window starts floating,
-// or no value when it should be tiled. Always-floating rules apply under every
-// policy; default-to-floating rules apply only to automatic admission.
+// or no value when it should be tiled. Always Float applies under every
+// policy; Float actions apply only to automatic admission.
 static std::optional<WindowRecord> MakeFloatingAdmissionRecord(
     HWND hwnd, bool useAutomaticAdmissionPolicy) {
   bool alwaysFloating = false;
