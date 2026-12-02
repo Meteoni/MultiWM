@@ -49,6 +49,7 @@ struct TestManager final : Platform::VirtualDesktop::IVirtualDesktopManagerInter
 };
 struct TestWindowDesktops final : IVirtualDesktopManager {
   GUID desktop{};
+  std::unordered_map<HWND, GUID> windowDesktops;
   bool fail = false;
   unsigned queries = 0;
   unsigned onCurrentQueries = 0;
@@ -60,10 +61,11 @@ struct TestWindowDesktops final : IVirtualDesktopManager {
     *current = TRUE;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE GetWindowDesktopId(HWND, GUID* result) override {
+  HRESULT STDMETHODCALLTYPE GetWindowDesktopId(HWND hwnd, GUID* result) override {
     ++queries;
     if (fail) return E_FAIL;
-    *result = desktop;
+    const auto window = windowDesktops.find(hwnd);
+    *result = window == windowDesktops.end() ? desktop : window->second;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE MoveWindowToDesktop(HWND, REFGUID) override { return E_NOTIMPL; }
@@ -763,8 +765,11 @@ class FloatingWindowFixture {
     g_wm.timers.conformance = 0;
   }
 
-  // The desktop Windows reports for every test window (GUID_NULL: none yet).
-  void SetWindowDesktop(const GUID& desktop) { windows_.desktop = desktop; }
+  // The desktop Windows reports for one window or by default (GUID_NULL: none yet).
+  void SetWindowDesktop(const GUID& desktop, HWND window = nullptr) {
+    if (window) windows_.windowDesktops[window] = desktop;
+    else windows_.desktop = desktop;
+  }
 
   // Switches the fake current desktop and has MultiWM observe the switch, as
   // the native notification does. No switch toasts are left queued.
@@ -795,6 +800,206 @@ class FloatingWindowFixture {
   TestManager manager_;
   std::vector<HWND> created_;
 };
+
+static void RunPinnedWindowTests() {
+  CheckCounter check;
+  FloatingWindowFixture fixture(check);
+  const HWND hwnd = fixture.hwnd;
+  const HWND neighbor = fixture.CreateTestWindow(nullptr);
+  const GUID windowPin{0xC2DDEA68, 0x66F2, 0x4CF9, {0x82, 0x64, 0x1B, 0xFD, 0x00, 0xFB, 0xBB, 0xAC}};
+  const GUID appPin{0xBB64D5B7, 0x4DE3, 0x4AB2, {0xA8, 0x7C, 0xDB, 0x76, 0x01, 0xAE, 0xA7, 0xDC}};
+  DesktopMonitorKey other = fixture.key;
+  other.desktopId.Data1 = 0xF10A7001;
+  const HMONITOR monitor = fixture.key.ResolveMonitor();
+  const auto settle = [](const std::vector<HWND>& dirty) {
+    std::vector<DesktopMonitorKey> changed;
+    Reconcile::ReconcileSettledKnownWindows(dirty, false, &changed);
+    for (const auto& key : changed) Placement::ArrangeWorkspace(key);
+  };
+
+  Workspace home;
+  home.SetLayout(TileLayout::Columns);
+  home.AdmitTiled(FloatingWindowFixture::Record(neighbor));
+  home.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+  std::vector<RECT> rectangles;
+  check(Layout::BuildWorkspaceLayoutPlan(home, fixture.workArea, fixture.metrics.gap, &rectangles) ==
+            Layout::LayoutPlanStatus::Success, "plan the home columns");
+  MoveSizeGesture resize;
+  resize.hasRects = true;
+  resize.start = resize.end = rectangles.front();
+  resize.end.right += 40;
+  check(home.LearnGridResize(fixture.workArea, fixture.metrics.gap, 0, resize),
+        "give the columns unequal weights");
+  g_workspaces.Save(fixture.key, home);
+  Placement::ArrangeWorkspace(fixture.key);
+  const RECT narrowFrame = FloatingWindowFixture::Frame(neighbor);
+  check(Commands::LoadForegroundWorkspace(hwnd).has_value(), "the command can load the home workspace before pinning");
+
+  fixture.SetWindowDesktop(windowPin, hwnd);
+  DesktopMonitorKey markerKey = fixture.key;
+  markerKey.desktopId = windowPin;
+  check(!Commands::LoadForegroundWorkspace(hwnd) &&
+            !Reconcile::EnsureUniqueWindowOwnership(hwnd, markerKey) &&
+            !g_workspaces.Contains(markerKey), "the window pin marker cannot be used as a workspace");
+
+  // Exercise the Current sink through its vtable and dispatch the posted message.
+  using namespace Platform::VirtualDesktop;
+  const auto savedNotification = g_vd.abi.notification;
+  VirtualDesktopAbiProfile profile;
+  check(SelectVirtualDesktopAbiProfile(26100, 0, &profile), "select the Current notification ABI");
+  g_vd.abi.notification = profile.notification;
+  auto* sink = CreateVirtualDesktopNotificationObject();
+  check(sink != nullptr, "create a notification sink");
+  const auto viewChanged = reinterpret_cast<decltype(&VirtualDesktopNotification_ViewChanged)>(
+      sink->vtable[9]);
+  const auto savedThread = g_wm.threadId.exchange(GetCurrentThreadId());
+  auto savedDirty = std::exchange(g_wm.lifecycle.dirtyWindows, {neighbor});
+  MSG message{};
+  const UINT viewMessage = WM_APP_VIEW_VIRTUAL_DESKTOP_CHANGED;
+  PeekMessageW(&message, nullptr, viewMessage, viewMessage, PM_NOREMOVE);
+  check(viewChanged(sink, nullptr) == S_OK && viewChanged(sink, nullptr) == S_OK &&
+            g_wm.lifecycle.dirtyWindows == std::vector<HWND>{neighbor},
+        "the COM callback only posts");
+  check(PeekMessageW(&message, nullptr, viewMessage, viewMessage, PM_REMOVE) &&
+            RuntimeLifecycle::DispatchWmThreadMessage(message) == WmMessageDisposition::Handled,
+        "dispatch the coalesced view change on the WM thread");
+  check(!PeekMessageW(&message, nullptr, viewMessage, viewMessage, PM_REMOVE) && !g_vd.viewChangeQueued,
+        "the WM handler clears the queued flag and duplicate callbacks post only once");
+  const auto known = g_workspaces.KnownWindows();
+  check(g_wm.timers.lifecycle && g_wm.lifecycle.dirtyWindows.size() == known.size() &&
+            std::ranges::all_of(known, [](HWND window) {
+              return Model::ContainsWindow(g_wm.lifecycle.dirtyWindows, window);
+            }), "the handler marks every known window dirty and schedules a settled pass");
+  const auto dirty = std::exchange(g_wm.lifecycle.dirtyWindows, std::move(savedDirty));
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.lifecycle);
+  g_wm.threadId.store(savedThread);
+  VirtualDesktopNotification_Release(sink);
+  g_vd.abi.notification = savedNotification;
+  settle(dirty);
+
+  Workspace suspended = fixture.Load();
+  const WindowRecord* record = suspended.Find(hwnd);
+  check(record && record->pinned && record->state == ManageState::Suspended &&
+            record->suspensionReason == SuspensionReason::Pinned && record->hasSavedSlot &&
+            record->savedSlot.index == 1 && record->savedSlot.hasWeight &&
+            record->savedSlot.weight == home.GridWeights()[1], "pinning suspends the tile and saves its index and weight");
+  check(suspended.TiledWindows() == std::vector<HWND>{neighbor} &&
+            Layout::RectWidth(FloatingWindowFixture::Frame(neighbor)) > Layout::RectWidth(narrowFrame),
+        "the remaining tile closes the gap");
+  const RECT pinFrame = FloatingWindowFixture::Frame(hwnd);
+  const POINT pinCenter{(pinFrame.left + pinFrame.right) / 2, (pinFrame.top + pinFrame.bottom) / 2};
+  check(!record->pendingFloatingPlacement && record->hasFloatingRect && EqualRect(&record->floatingRect, &pinFrame) &&
+            std::abs(pinCenter.x - fixture.center.x) <= 1 && std::abs(pinCenter.y - fixture.center.y) <= 1,
+        "the pin leaves its tile centered at its floating size, as Float does");
+  check(!suspended.ActivateTiled(hwnd) && !suspended.Float(hwnd) && !suspended.Restore(hwnd),
+        "workspace commands refuse the suspended pin");
+  const auto hint = CompanionSnapshot::MakeTrackedWindowHint(*record, fixture.key.desktopId, fixture.workArea);
+  auto snapshot = std::make_unique<CompanionAbi::SnapshotBody>();
+  CompanionSnapshot::AppendWorkspaceHints(fixture.key.desktopId, snapshot.get());
+  check(hint.treatment == CompanionAbi::WindowTreatment::Floating &&
+            IsEqualGUID(hint.desktopId, GUID_NULL) && IsRectEmpty(&hint.monitorRect) &&
+            snapshot->workspaceCount == 1 && snapshot->restoreWindowCount == 0,
+        "the companion sees a pin as floating with no desktop or restore slot");
+  check(Reconcile::RefreshOverflowTrialMembers(fixture.key, monitor, suspended) && suspended.HasRecord(hwnd),
+        "an overflow trial keeps the owner's suspended pin");
+  Workspace maximized = suspended;
+  maximized.Suspend(hwnd, SuspensionReason::Maximized);
+  check(maximized.VisibleWindowCount() == 1 &&
+            Placement::CollectAutomaticLimitOccupants(fixture.key, maximized, monitor).size() == 1,
+        "a pin that is also maximized reserves no space in the automatic window limit");
+
+  SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_SIZEBOX);
+  FloatingWindowFixture::AppMove(hwnd, fixture.workArea.left + 40, fixture.workArea.top + 40, 380, 280);
+  const RECT beforeGrow = FloatingWindowFixture::Frame(hwnd);
+  Commands::ResizeFocusedWindowDirectly(hwnd, 1, L"Grow window", std::nullopt);
+  const RECT afterGrow = FloatingWindowFixture::Frame(hwnd);
+  check(afterGrow.right - afterGrow.left > beforeGrow.right - beforeGrow.left &&
+            fixture.Load().Find(hwnd)->hasSavedSlot,
+        "grow changes a pinned window's native frame and preserves its saved tile");
+  const RECT movedFrame = FloatingWindowFixture::Frame(hwnd);
+  const auto placements = Diagnostics::g_runtime.counters.placementChecks;
+  Commands::ApplyUserMoveSize(hwnd);
+  check(Diagnostics::g_runtime.counters.placementChecks == placements &&
+            g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{fixture.key},
+        "a completed drag leaves the pin's ownership and placement alone");
+  g_wm.managementMode = ManagementMode::Automatic;
+  fixture.SwitchToDesktop(other.desktopId);
+  Reconcile::HandleVirtualDesktopChanged();
+  Reconcile::ReconcileDeferredLifecycle();
+  const RECT switchedFrame = FloatingWindowFixture::Frame(hwnd);
+  check(Diagnostics::g_runtime.counters.placementChecks == placements &&
+            EqualRect(&movedFrame, &switchedFrame),
+        "switching desktops issues no placement and preserves the pin's frame");
+  check(!g_workspaces.Contains(other) && g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{fixture.key},
+        "the switch creates no destination workspace or second record for the pin");
+
+  fixture.SwitchToDesktop(fixture.key.desktopId);
+  fixture.SetWindowDesktop(fixture.key.desktopId, hwnd);
+  check(!Commands::LoadForegroundWorkspace(hwnd), "commands refuse a cached pin until the desktop pass clears it");
+  settle({hwnd});
+  const Workspace restored = fixture.Load();
+  check(restored.TiledWindows() == home.TiledWindows() && restored.GridWeights() == home.GridWeights() &&
+            restored.Find(hwnd) && !restored.Find(hwnd)->pinned, "unpinning at home restores the same slot and weights");
+  check(restored.Find(hwnd)->hasFloatingRect && EqualRect(&restored.Find(hwnd)->floatingRect, &movedFrame),
+        "unpinning remembers where the user left the pin as its floating frame");
+
+  for (const ManagementMode mode : {ManagementMode::Automatic, ManagementMode::Manual}) {
+    g_wm.managementMode = mode;
+    g_workspaces.Save(fixture.key, home);
+    fixture.SwitchToDesktop(fixture.key.desktopId);
+    fixture.SetWindowDesktop(appPin, hwnd);
+    settle({hwnd});
+    const Workspace pinned = fixture.Load();
+    check(pinned.Find(hwnd) && pinned.Find(hwnd)->pinned &&
+              pinned.Find(hwnd)->suspensionReason == SuspensionReason::Pinned,
+          "the app pin marker also suspends a tiled window");
+    fixture.SwitchToDesktop(other.desktopId);
+    fixture.SetWindowDesktop(other.desktopId, hwnd);
+    check(!Reconcile::ReconcileTrackedSnapshotOwnership(other, {hwnd}, nullptr) &&
+              g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{fixture.key},
+          "a snapshot waits for desktop reconciliation before moving a pin that was just unpinned");
+    settle({hwnd});
+    Workspace destination;
+    if (mode == ManagementMode::Automatic) {
+      check(g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{other} &&
+                g_workspaces.Load(other, &destination) && destination.IsTiled(hwnd) && !destination.Find(hwnd)->pinned,
+            "Automatic unpin on another desktop migrates and tiles the window there");
+      Reconcile::ForgetManagedWindow(hwnd);
+    } else {
+      check(!g_workspaces.IsTracked(hwnd), "Manual unpin on another desktop forgets the window");
+    }
+  }
+
+  fixture.SwitchToDesktop(fixture.key.desktopId);
+  Workspace floating = fixture.Load();
+  check(floating.AdmitFloating(FloatingWindowFixture::Record(hwnd)), "seed a floating window");
+  floating.AwaitFloatingPlacement(hwnd, Placement::FloatingPlacementHint{});
+  g_workspaces.Save(fixture.key, floating);
+  const RECT floatingFrame = FloatingWindowFixture::Frame(hwnd);
+  fixture.SetWindowDesktop(appPin, hwnd);
+  settle({hwnd});
+  floating = fixture.Load();
+  check(floating.Find(hwnd) && floating.Find(hwnd)->pinned &&
+            floating.Find(hwnd)->state == ManageState::Floating && !floating.Find(hwnd)->hasSavedSlot,
+        "a floating pin stays floating without a saved slot");
+  fixture.SetWindowDesktop(fixture.key.desktopId, hwnd);
+  settle({hwnd});
+  floating = fixture.Load();
+  const RECT unpinnedFrame = FloatingWindowFixture::Frame(hwnd);
+  check(floating.Find(hwnd) && !floating.Find(hwnd)->pinned && floating.Find(hwnd)->state == ManageState::Floating &&
+            EqualRect(&floatingFrame, &unpinnedFrame), "a floating window keeps its frame through pin and unpin");
+  fixture.SetWindowDesktop(appPin, neighbor);
+  settle({neighbor});
+  ShowWindow(neighbor, SW_SHOWMINNOACTIVE);
+  settle({neighbor});
+  check(!g_workspaces.IsTracked(neighbor), "Manual minimizing forgets a pin");
+  fixture.SetWindowDesktop(windowPin, hwnd);
+  settle({hwnd});
+  DestroyWindow(hwnd);
+  Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_DESTROY, hwnd);
+  check(!g_workspaces.IsTracked(hwnd), "closing a pin leaves no record");
+  std::printf("Passed %u pinned window checks.\n", check.passed);
+}
 
 // The overflow planner judges a destination by each member's cached size
 // limits and probes only the windows it has no usable report for: none cached,
@@ -4610,6 +4815,7 @@ int main() {
   RunFirstFloatingSizeTests();
   RunHiddenArrivalTests();
   RunFloatingArrivalTests();
+  RunPinnedWindowTests();
   RunFloatingPlacementTests();
   RunOverflowDestinationProbeTests();
   RunOverflowDestinationFitTests();

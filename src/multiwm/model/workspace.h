@@ -60,7 +60,7 @@ struct DesktopMonitorKey {
 
   static bool FromHMonitor(
       const GUID& desktopId, HMONITOR hmonitor, DesktopMonitorKey* out) {
-    if (!out) return false;
+    if (!out || Platform::VirtualDesktop::IsPinnedDesktopId(desktopId)) return false;
     MonitorId monitorId;
     if (!MonitorId::FromHMonitor(hmonitor, &monitorId)) return false;
     out->desktopId = desktopId;
@@ -87,7 +87,7 @@ struct DesktopMonitorKeyEqual {
   bool operator()(const DesktopMonitorKey& a, const DesktopMonitorKey& b) const { return a == b; }
 };
 
-// Where a suspended (minimized/maximized/hidden) window returns to when restored.
+// Where a suspended window returns to when restored.
 struct SuspendedSlot {
   size_t index = 0;        // Logical position, counting other suspended windows too.
   double weight = 1.0;     // Saved weight or Dwindle ratio for that slot.
@@ -110,6 +110,7 @@ enum class SuspensionReason {
   Hidden,
   Minimized,
   Maximized,
+  Pinned,
 };
 
 enum class PlacementResult {
@@ -153,6 +154,7 @@ struct WindowRecord {
   HWND hwnd = nullptr;
   DWORD pid = 0;
   ManageState state = ManageState::Tiled;
+  bool pinned = false;
 
   // Capabilities are observations, not hard policy yet. They give later rule/
   // constraint work somewhere stable to live without re-querying every branch.
@@ -293,7 +295,7 @@ class Workspace {
   const BspTree& Bsp() const { return bspTree_; }
   void SetBspSplitDirection(size_t node, std::optional<Layout::Axis> direction);
   size_t ActiveCount() const { return windows_.size(); }
-  // Windows counted against the auto-tiling limit: tiled plus maximized-suspended.
+  // Unpinned windows counted against the auto-tiling limit: tiled plus maximized-suspended.
   // Always 0 in the Floating layout.
   size_t VisibleWindowCount() const;
   // A workspace with no windows that keeps this one's layout, master ratio and
@@ -324,6 +326,7 @@ class Workspace {
 
   // Remembers `hwnd` as the focused window. Requires a record for it.
   bool RememberFocusedWindow(HWND hwnd);
+  bool SetPinned(HWND hwnd, bool pinned);
   // Stores a fresh minimum-size report. Returns true when it differs from the
   // previous one. Also assigns a tiling generation to a non-floating record that
   // had none, even when it returns false.
@@ -371,14 +374,15 @@ class Workspace {
   // Marks a settling window as settled in its slot.
   bool MarkSettled(HWND hwnd);
   // Records that `hwnd` waits for `hint` (see WindowRecord::pendingFloatingPlacement):
-  // a per-window float in any layout, or a tiled or suspended member of the
-  // Floating layout. False for a tiled or suspended window in another layout.
+  // a per-window float in any layout, a tiled or suspended member of the
+  // Floating layout, or a pin suspended out of its tile. False for any other
+  // tiled or suspended window.
   bool AwaitFloatingPlacement(HWND hwnd, const Placement::FloatingPlacementHint& hint);
   // Drops the floating placement `hwnd` waits for: it was placed, or the user
   // put the window somewhere. False when there was none.
   bool ClearPendingFloatingPlacement(HWND hwnd);
-  // Per-window floats and tiled members of the Floating layout that wait for a
-  // floating placement.
+  // Per-window floats, tiled members of the Floating layout and suspended pins
+  // that wait for a floating placement.
   std::vector<HWND> WindowsAwaitingFloatingPlacement() const;
   // Applies Always Float: marks the record and floats it if needed.
   bool EnforceAlwaysFloating(HWND hwnd);

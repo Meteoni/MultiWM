@@ -240,7 +240,7 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
   GUID sourceDesktop{};
   GetWindowThreadProcessId(hwnd, &processId);
   if (!processId || !Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &sourceDesktop) ||
-      IsEqualGUID(sourceDesktop, GUID_NULL)) {
+      IsEqualGUID(sourceDesktop, GUID_NULL) || Platform::VirtualDesktop::IsPinnedDesktopId(sourceDesktop)) {
     return std::nullopt;
   }
 
@@ -479,27 +479,32 @@ struct OverflowDestination {
 // Brings a destination trial up to date with what its saved members are doing
 // now: forgets windows that are gone or have moved to another desktop or
 // monitor, and suspends or restores members as their physical state requires.
-// False when a desktop query fails, so the destination can't be judged.
+// False when a desktop query fails or a pin still needs reconciliation.
 static bool RefreshOverflowTrialMembers(const DesktopMonitorKey& key, HMONITOR monitor, Workspace& trial) {
   const auto oldRecords = trial.Records();
   for (const auto& member : oldRecords) {
-    GUID owner{};
     if (!Platform::Windows::IsSameLiveWindow(member.first, member.second.pid)) {
       trial.Forget(member.first);
-    } else if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(member.first, &owner)) {
-      return false;
-    } else if (!IsEqualGUID(owner, key.desktopId) || Platform::Windows::GetWindowPhysicalMonitor(member.first) != monitor) {
+      continue;
+    }
+    GUID owner{};
+    if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(member.first, &owner)) return false;
+    const bool pinned = Platform::VirtualDesktop::IsPinnedDesktopId(owner);
+    // A saved trial becomes the real workspace, so retain its pinned members.
+    if (pinned != member.second.pinned || (pinned && member.second.state == ManageState::Tiled)) return false;
+    if (pinned) continue;
+    if (!IsEqualGUID(owner, key.desktopId) || Platform::Windows::GetWindowPhysicalMonitor(member.first) != monitor) {
       trial.Forget(member.first);
-    } else {
-      const SuspensionReason reason = EffectiveSuspensionReason(
-          key, trial, member.first, member.second.state,
-          Platform::Windows::GetPhysicalSuspensionReason(member.first));
-      if (member.second.state == ManageState::Tiled && reason != SuspensionReason::None) {
-        trial.Suspend(member.first, reason);
-      } else if (member.second.state == ManageState::Suspended) {
-        if (reason == SuspensionReason::None) trial.Restore(member.first);
-        else trial.Suspend(member.first, reason);
-      }
+      continue;
+    }
+    const SuspensionReason reason = EffectiveSuspensionReason(
+        key, trial, member.first, member.second.state,
+        Platform::Windows::GetPhysicalSuspensionReason(member.first));
+    if (member.second.state == ManageState::Tiled && reason != SuspensionReason::None) {
+      trial.Suspend(member.first, reason);
+    } else if (member.second.state == ManageState::Suspended) {
+      if (reason == SuspensionReason::None) trial.Restore(member.first);
+      else trial.Suspend(member.first, reason);
     }
   }
   return true;
@@ -860,10 +865,11 @@ static OverflowRequestResult ProcessOverflowRequest(
       !g_wm.overflow.windows.count(hwnd) || Gestures::IsMoveSizeGestureInProgress(hwnd)) return {OverflowOutcome::Ignored};
   GUID observedDesktop{};
   source.monitor = Platform::Windows::GetWindowPhysicalMonitor(hwnd);
-  if (!batch.desktopKnown || !Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &observedDesktop) ||
-      !DesktopMonitorKey::FromHMonitor(observedDesktop, source.monitor, &source.key)) {
+  if (!batch.desktopKnown || !Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &observedDesktop)) {
     return {OverflowOutcome::Retry};
   }
+  if (Platform::VirtualDesktop::IsPinnedDesktopId(observedDesktop)) return {OverflowOutcome::Ignored};
+  if (!DesktopMonitorKey::FromHMonitor(observedDesktop, source.monitor, &source.key)) return {OverflowOutcome::Retry};
   if (!IsEqualGUID(observedDesktop, request.sourceDesktop) ||
       source.key.monitor.deviceId != request.sourceMonitorId) {
     // An app or the shell can relocate a queued window. Preserve its overflow
@@ -874,7 +880,7 @@ static OverflowRequestResult ProcessOverflowRequest(
   }
   if (!g_workspaces.Load(source.key, &source.workspace)) return {OverflowOutcome::Ignored};
   const WindowRecord* sourceRecord = source.workspace.Find(hwnd);
-  if (!sourceRecord || sourceRecord->pid != processId ||
+  if (!sourceRecord || sourceRecord->pinned || sourceRecord->pid != processId ||
       sourceRecord->tilingGeneration != request.tilingGeneration ||
       !g_wm.overflow.windows.count(hwnd) ||
       sourceRecord->state != ManageState::Floating || sourceRecord->alwaysFloating ||

@@ -87,6 +87,7 @@ These practices draw on the [C++ Core Guidelines](https://isocpp.github.io/CppCo
 | Record | A known window's membership, preferences, and cached observations. | Floating a window keeps its record and remembered floating frame. |
 | Tiled participant | A record currently consuming a slot in the active layout. | Three participants produce three rectangles in Columns. |
 | Suspended window | A retained member temporarily absent from the active layout, with its slot saved. | A maximized tiled editor returns to its saved slot when restored. |
+| Pin | A window Windows shows on all virtual desktops, either individually or because its app is pinned. | Pinning a tiled editor suspends it in its home workspace and frees its tile for the other windows. |
 | Preferred geometry | Durable user intent, expressed by ratios or weights. | A divider prefers 50% even while a large minimum temporarily requires 65%. |
 | Observed geometry | The native window frame sampled from Windows. | An application reports a 700-pixel frame after a 650-pixel placement request. |
 | Conformance lease | A bounded period for a window to settle on its assigned tile, or, in the Floating layout, on the frame MultiWM just gave it. | A snap-back can trigger a repair; expiry checks the current tile before floating a persistently displaced window. A floating lease's expiry instead keeps the app's frame. |

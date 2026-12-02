@@ -238,6 +238,16 @@ WindowRecord* Workspace::FindMutable(HWND hwnd) {
   return it == records_.end() ? nullptr : &it->second;
 }
 
+bool Workspace::SetPinned(HWND hwnd, bool pinned) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::SetPinned");
+  WindowRecord* record = FindMutable(hwnd);
+  if (!record || record->pinned == pinned) return false;
+  record->pinned = pinned;
+  // Pinning drops placements meant for the tile; unpinning, the pin's own.
+  record->pendingFloatingPlacement.reset();
+  return true;
+}
+
 bool Workspace::IsTiled(HWND hwnd) const {
   const WindowRecord* record = Find(hwnd);
   return record && record->state == ManageState::Tiled &&
@@ -373,7 +383,7 @@ WindowRecord& Workspace::UpsertRecord(WindowRecord record) {
 bool Workspace::ActivateTiled(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::ActivateTiled");
   WindowRecord* record = FindMutable(hwnd);
-  if (!record || record->alwaysFloating) return false;
+  if (!record || record->pinned || record->alwaysFloating) return false;
 
   const ManageState previousState = record->state;
   bool changed = false;
@@ -777,7 +787,7 @@ size_t Workspace::VisibleWindowCount() const {
   size_t count = windows_.size();
   for (const auto& member : records_) {
     const WindowRecord& record = member.second;
-    if (record.state == ManageState::Suspended && record.hasSavedSlot &&
+    if (!record.pinned && record.state == ManageState::Suspended && record.hasSavedSlot &&
         record.suspensionReason == SuspensionReason::Maximized) ++count;
   }
   return count;
@@ -873,7 +883,7 @@ bool Workspace::AdmitInitialAfter(
 bool Workspace::Restore(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Restore");
   WindowRecord* record = FindMutable(hwnd);
-  if (!record || record->state != ManageState::Suspended || !record->hasSavedSlot) {
+  if (!record || record->pinned || record->state != ManageState::Suspended || !record->hasSavedSlot) {
     return false;
   }
 
@@ -914,8 +924,7 @@ bool Workspace::Restore(HWND hwnd) {
         dwindleRatios_.begin() + ratioIndex,
         slot.hasWeight ? Layout::ClampSplitRatio(slot.weight) : 0.5);
   } else if (layout_ == TileLayout::Bsp) {
-    // A maximized window returns to its leaf; a minimized or hidden one
-    // arrives like a new window.
+    // A maximized window returns to its leaf. Other restores arrive like a new window.
     InsertBspLeaf(hwnd, true, true);
   }
 
@@ -936,7 +945,7 @@ bool Workspace::Restore(HWND hwnd) {
 bool Workspace::Float(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Float");
   WindowRecord* existing = FindMutable(hwnd);
-  if (existing && existing->state == ManageState::Floating) return false;
+  if (existing && (existing->pinned || existing->state == ManageState::Floating)) return false;
 
   auto activeIt = std::find(windows_.begin(), windows_.end(), hwnd);
   if (activeIt != windows_.end()) {
@@ -1480,7 +1489,8 @@ bool Workspace::MarkSettled(HWND hwnd) {
 bool Workspace::AwaitFloatingPlacement(HWND hwnd, const Placement::FloatingPlacementHint& hint) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::AwaitFloatingPlacement");
   WindowRecord* record = FindMutable(hwnd);
-  if (!record || (record->state != ManageState::Floating && layout_ != TileLayout::Floating)) return false;
+  const bool suspendedPin = record && record->pinned && record->state == ManageState::Suspended;
+  if (!record || (record->state != ManageState::Floating && layout_ != TileLayout::Floating && !suspendedPin)) return false;
   record->pendingFloatingPlacement = hint;
   DebugValidateMutation(L"Workspace::AwaitFloatingPlacement");
   return true;
@@ -1499,8 +1509,9 @@ std::vector<HWND> Workspace::WindowsAwaitingFloatingPlacement() const {
   std::vector<HWND> waiting;
   for (const auto& [hwnd, record] : records_) {
     if (!record.pendingFloatingPlacement) continue;
-    if (record.state == ManageState::Floating ||
-        (record.state == ManageState::Tiled && layout_ == TileLayout::Floating)) {
+    if (record.pinned ? record.state == ManageState::Suspended
+                      : record.state == ManageState::Floating ||
+                            (record.state == ManageState::Tiled && layout_ == TileLayout::Floating)) {
       waiting.push_back(hwnd);
     }
   }

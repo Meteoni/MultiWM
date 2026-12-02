@@ -299,6 +299,7 @@ struct VirtualDesktopRuntime {
   Platform::VirtualDesktop::VirtualDesktopAbiProfile abi{};
   bool abiResolved = false;
   LONG changeQueued = 0;
+  LONG viewChangeQueued = 0;
   GUID lastKnownDesktop{};
   bool lastKnownDesktopValid = false;
   bool initialized = false;

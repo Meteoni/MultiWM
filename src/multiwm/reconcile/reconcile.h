@@ -141,6 +141,10 @@ static bool ReconcileTrackedSnapshotOwnership(
         !IsEqualGUID(windowDesktop, key.desktopId)) {
       continue;
     }
+    // A pin that just got a real desktop is still owned until the desktop pass.
+    if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty()) {
+      continue;
+    }
     const auto owners = g_workspaces.OwnersOf(hwnd);
     if (RuntimeLifecycle::IsManualMode() && std::any_of(
             owners.begin(), owners.end(), [&](const DesktopMonitorKey& owner) {
@@ -252,7 +256,7 @@ static bool ReadoptFloatingSnapshot(
   bool changed = false;
   for (HWND hwnd : snapshot) {
     const WindowRecord* record = workspace.Find(hwnd);
-    if (record && record->state == ManageState::Floating) {
+    if (record && !record->pinned && record->state == ManageState::Floating) {
       RECT frame{};
       if (Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
         workspace.RememberFloatingGeometry(hwnd, frame, dpi);
@@ -508,6 +512,7 @@ static bool MigrateManagedWindow(
 static bool EnsureUniqueWindowOwnership(
     HWND hwnd, const DesktopMonitorKey& targetKey,
     std::vector<DesktopMonitorKey>* changedKeys) {
+  if (Platform::VirtualDesktop::IsPinnedDesktopId(targetKey.desktopId)) return false;
   const std::vector<DesktopMonitorKey> owners = g_workspaces.OwnersOf(hwnd);
   if (owners.empty()) return false;
 
@@ -518,6 +523,9 @@ static bool EnsureUniqueWindowOwnership(
 
   bool changed = false;
   if (!targetAlreadyOwns) {
+    if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty()) {
+      return false;
+    }
     const DesktopMonitorKey sourceKey = owners.front();
     if (!MigrateManagedWindow(hwnd, sourceKey, targetKey)) {
       Wh_Log(L"Failed to reconcile HWND %p to observed workspace", hwnd);
@@ -552,40 +560,6 @@ static bool EnsureUniqueWindowOwnership(
   return changed;
 }
 
-// Refreshes only the requested ownership aspects from physical window state.
-static bool GetObservedWorkspaceKey(
-    HWND hwnd, const DesktopMonitorKey& fallback, ReconcileScope scope,
-    DesktopMonitorKey* outKey) {
-  if (!outKey) return false;
-
-  DesktopMonitorKey observed = fallback;
-  bool observedAnything = false;
-
-  if (HasReconcileScope(scope, ReconcileScope::Desktop)) {
-    // A window shown moments ago can report GUID_NULL until the shell assigns
-    // its desktop (about 10 ms, traced). That is no desktop to move it to.
-    GUID desktopId{};
-    if (Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId) &&
-        !IsEqualGUID(desktopId, GUID_NULL)) {
-      observed.desktopId = desktopId;
-      observedAnything = true;
-    }
-  }
-
-  if (HasReconcileScope(scope, ReconcileScope::Monitor)) {
-    HMONITOR monitor = Platform::Windows::GetWindowPhysicalMonitor(hwnd);
-    Model::MonitorId monitorId;
-    if (monitor && Model::MonitorId::FromHMonitor(monitor, &monitorId)) {
-      observed.monitor = std::move(monitorId);
-      observedAnything = true;
-    }
-  }
-
-  if (!observedAnything || !observed.monitor) return false;
-  *outKey = observed;
-  return true;
-}
-
 static void ForgetWindowFromOwners(
     HWND hwnd, const std::vector<DesktopMonitorKey>& ownerKeys,
     std::vector<DesktopMonitorKey>* changedKeys) {
@@ -609,17 +583,52 @@ static std::vector<DesktopMonitorKey> ReconcileWindowOwnership(
   const ReconcileScope ownershipScope = scope & (ReconcileScope::Desktop | ReconcileScope::Monitor);
   if (ownershipScope == ReconcileScope::None || ownerKeys.empty()) return ownerKeys;
 
-  DesktopMonitorKey observedKey{};
-  if (GetObservedWorkspaceKey(hwnd, ownerKeys.front(), ownershipScope, &observedKey)) {
-    const bool desktopChanged =
-        HasReconcileScope(ownershipScope, ReconcileScope::Desktop) &&
-        !IsEqualGUID(ownerKeys.front().desktopId, observedKey.desktopId);
+  DesktopMonitorKey observedKey = ownerKeys.front();
+  bool observedAnything = false;
+  GUID desktopId{};
+  // A newly shown window can report GUID_NULL until the shell assigns it a desktop.
+  if (HasReconcileScope(ownershipScope, ReconcileScope::Desktop) &&
+      Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId) &&
+      !IsEqualGUID(desktopId, GUID_NULL)) {
+    const bool pinned = Platform::VirtualDesktop::IsPinnedDesktopId(desktopId);
+    const auto changedOwners = g_workspaces.OwnersWhereRecord(
+        hwnd, [&](const WindowRecord& record) { return record.pinned != pinned; });
+    if (pinned && !changedOwners.empty()) {
+      Placement::CancelConformanceLease(hwnd);
+      Gestures::ClearMoveSizeSamples(hwnd);
+    }
+    g_workspaces.UpdateEach(
+        changedOwners,
+        [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.SetPinned(hwnd, pinned); },
+        [&](const DesktopMonitorKey& key) {
+          if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, key);
+        });
+    if (pinned) {
+      if (ownerKeys.size() > 1) {
+        EnsureUniqueWindowOwnership(hwnd, ownerKeys.front(), changedKeys);
+        ownerKeys.resize(1);
+      }
+      return ownerKeys;
+    }
+    observedKey.desktopId = desktopId;
+    observedAnything = true;
+  }
 
+  if (HasReconcileScope(ownershipScope, ReconcileScope::Monitor)) {
+    HMONITOR monitor = Platform::Windows::GetWindowPhysicalMonitor(hwnd);
+    Model::MonitorId monitorId;
+    if (monitor && Model::MonitorId::FromHMonitor(monitor, &monitorId)) {
+      observedKey.monitor = std::move(monitorId);
+      observedAnything = true;
+    }
+  }
+
+  if (observedAnything && observedKey.monitor) {
     // Manual groups are deliberately inert. Moving a member to another virtual
     // desktop breaks its membership instead of transplanting it into that
     // desktop's workspace. Monitor-only moves retain the existing migration
     // behavior; Automatic mode continues to migrate across both dimensions.
-    if (RuntimeLifecycle::IsManualMode() && desktopChanged) {
+    if (RuntimeLifecycle::IsManualMode() && !IsEqualGUID(ownerKeys.front().desktopId, observedKey.desktopId)) {
       ForgetWindowFromOwners(hwnd, ownerKeys, changedKeys);
       return {};
     }
@@ -687,13 +696,19 @@ static void ReconcileWindowParticipation(
     const WindowRecord* record = workspace.Find(hwnd);
     if (!record) continue;
 
-    const SuspensionReason reason =
+    SuspensionReason reason =
         EffectiveSuspensionReason(ownerKey, workspace, hwnd, record->state, physicalReason);
+    if (reason == SuspensionReason::None && record->pinned) reason = SuspensionReason::Pinned;
 
     bool changed = false;
     const bool settlingBeforeSuspension =
         record->state == ManageState::Tiled &&
         record->settling;
+    // A pin leaving its tile gets the frame Float would give it (ADR 0006). In
+    // the Floating layout it already floats where it is.
+    const bool pinLeavesTile = reason == SuspensionReason::Pinned && workspace.Layout() != TileLayout::Floating &&
+        (record->state == ManageState::Tiled ||
+         (record->state == ManageState::Suspended && record->suspensionReason != SuspensionReason::Pinned));
 
     if (record->state == ManageState::Tiled &&
         reason != SuspensionReason::None) {
@@ -722,6 +737,14 @@ static void ReconcileWindowParticipation(
           continue;
         }
         g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
+        // An unpinned window keeps where the user left it as its floating frame.
+        RECT pinFrame{};
+        if (record->suspensionReason == SuspensionReason::Pinned &&
+            Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &pinFrame)) {
+          changed |= workspace.RememberFloatingGeometry(
+              hwnd, pinFrame,
+              Platform::Monitors::GetMonitorEffectiveDpi(Platform::Windows::GetWindowPhysicalMonitor(hwnd)));
+        }
         // In the Floating layout it now waits for its floating frame, which
         // arranging its workspace applies.
         changed |= workspace.Restore(hwnd);
@@ -730,6 +753,12 @@ static void ReconcileWindowParticipation(
           changed = true;
         }
       }
+    }
+    const WindowRecord* suspended = workspace.Find(hwnd);
+    if (pinLeavesTile && suspended && suspended->state == ManageState::Suspended &&
+        suspended->suspensionReason == SuspensionReason::Pinned) {
+      changed |= workspace.AwaitFloatingPlacement(
+          hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::CenterWithFloatingSize});
     }
 
     if (changed) {
@@ -785,7 +814,7 @@ static void ReconcileKnownWindow(
     g_workspaces.UpdateEach(
         g_workspaces.OwnersWhereRecord(
             hwnd, [](const WindowRecord& record) {
-              return !record.alwaysFloating || record.state != ManageState::Floating;
+              return !record.pinned && (!record.alwaysFloating || record.state != ManageState::Floating);
             }),
         [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.EnforceAlwaysFloating(hwnd); },
         [&](const DesktopMonitorKey& ownerKey) {
@@ -1118,6 +1147,13 @@ static void HandleVirtualDesktopChanged() {
 
   // Coalesce the remaining shell burst for discovery/fallback and the unconditional
   // incoming-desktop reinforcement. The settled pass may also repair physical state.
+  ScheduleLifecycleReconcile(nullptr);
+}
+
+static void HandleViewVirtualDesktopChanged() {
+  InterlockedExchange(&g_vd.viewChangeQueued, 0);
+  // Pinning an app can change the desktop reported for several known windows.
+  RequeueDirtyWindows(g_workspaces.KnownWindows());
   ScheduleLifecycleReconcile(nullptr);
 }
 

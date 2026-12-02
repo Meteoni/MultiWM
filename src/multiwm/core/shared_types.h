@@ -147,6 +147,12 @@ void CleanupVirtualDesktopAPI();
 void AbandonVirtualDesktopAPIForShellRestart();
 bool GetCurrentDesktopId(GUID* outGuid);
 bool GetWindowDesktopIdSafe(HWND hwnd, GUID* outGuid);
+// Shell markers for a pinned view or app, neither of which owns a desktop.
+inline bool IsPinnedDesktopId(const GUID& desktopId) {
+  constexpr GUID pinnedWindow = {0xC2DDEA68, 0x66F2, 0x4CF9, {0x82, 0x64, 0x1B, 0xFD, 0x00, 0xFB, 0xBB, 0xAC}};
+  constexpr GUID pinnedApp = {0xBB64D5B7, 0x4DE3, 0x4AB2, {0xA8, 0x7C, 0xDB, 0x76, 0x01, 0xAE, 0xA7, 0xDC}};
+  return IsEqualGUID(desktopId, pinnedWindow) || IsEqualGUID(desktopId, pinnedApp);
+}
 bool IsWindowOnCurrentDesktopSafe(HWND hwnd, BOOL* onCurrent);
 bool RegisterVirtualDesktopNotifications();
 bool GetDesktopIdsInOrder(std::vector<GUID>* desktopIds);
@@ -210,6 +216,7 @@ enum HotkeyIds {
 constexpr UINT WM_APP_MOVE_SIZE_END = WM_APP + 1;
 constexpr UINT WM_APP_WINDOW_EVENT = WM_APP + 2;
 constexpr UINT WM_APP_VIRTUAL_DESKTOP_CHANGED = WM_APP + 3;
+constexpr UINT WM_APP_VIEW_VIRTUAL_DESKTOP_CHANGED = WM_APP + 4;
 constexpr UINT WM_APP_LAYOUT_CYCLE = WM_APP + 5;
 constexpr UINT WM_APP_RECONCILE_NOW = WM_APP + 6;
 constexpr UINT WM_APP_LAYOUT_SET = WM_APP + 7;

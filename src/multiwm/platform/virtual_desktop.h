@@ -404,6 +404,18 @@ static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_NoOp() {
   return S_OK;
 }
 
+// The IApplicationView belongs to the callback. The WM thread re-queries HWNDs.
+static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_ViewChanged(
+    VirtualDesktopNotificationObject*, void*) {
+  const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire);
+  if (threadId && InterlockedExchange(&g_vd.viewChangeQueued, 1) == 0 &&
+      !PostThreadMessage(threadId, WM_APP_VIEW_VIRTUAL_DESKTOP_CHANGED, 0, 0)) {
+    InterlockedExchange(&g_vd.viewChangeQueued, 0);
+    Wh_Log(L"Failed to queue view virtual desktop changed notification: %lu", GetLastError());
+  }
+  return S_OK;
+}
+
 // Newer notification ABIs pass old/new IVirtualDesktop pointers after `self`.
 // We deliberately don't consume those private-interface parameters here: the
 // callback is the authoritative *signal*, then the WM thread queries the current
@@ -425,10 +437,10 @@ static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_CurrentChangedWithMo
 }
 
 // Builds the minimal COM sink required by the selected private ABI: IUnknown,
-// one desktop-change callback, and no-op implementations for unrelated slots.
+// desktop and view change callbacks, and no-ops for unrelated slots.
 static VirtualDesktopNotificationObject* CreateVirtualDesktopNotificationObject() {
   NotificationInterfaceConfig config = GetNotificationInterfaceConfig();
-  if (config.methodCount <= 0 || config.currentChangedIndex < 3 ||
+  if (config.methodCount <= 0 || config.currentChangedIndex < 4 ||
       config.currentChangedIndex >= config.methodCount) {
     return nullptr;
   }
@@ -448,6 +460,10 @@ static VirtualDesktopNotificationObject* CreateVirtualDesktopNotificationObject(
   object->vtable[0] = reinterpret_cast<void*>(&VirtualDesktopNotification_QueryInterface);
   object->vtable[1] = reinterpret_cast<void*>(&VirtualDesktopNotification_AddRef);
   object->vtable[2] = reinterpret_cast<void*>(&VirtualDesktopNotification_Release);
+  // ViewVirtualDesktopChanged precedes CurrentVirtualDesktopChanged in the
+  // published layouts. Only the Current ABI has been verified on Explorer.
+  object->vtable[config.currentChangedIndex - 1] =
+      reinterpret_cast<void*>(&VirtualDesktopNotification_ViewChanged);
   if (config.currentChangedHasMonitors) {
     object->vtable[config.currentChangedIndex] =
         reinterpret_cast<void*>(&VirtualDesktopNotification_CurrentChangedWithMonitors);
@@ -464,6 +480,7 @@ static VirtualDesktopNotificationObject* CreateVirtualDesktopNotificationObject(
 static void ClearVirtualDesktopNotificationState(bool unregisterFromShell) {
   g_vd.notificationsRegistered = false;
   InterlockedExchange(&g_vd.changeQueued, 0);
+  InterlockedExchange(&g_vd.viewChangeQueued, 0);
 
   if (g_vd.notificationService) {
     if (unregisterFromShell && g_vd.notificationCookie) {

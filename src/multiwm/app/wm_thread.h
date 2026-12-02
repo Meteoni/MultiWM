@@ -117,11 +117,11 @@ static void ToggleWindowManagementMode() {
 static void HandleMoveSizeEndMessage(HWND hwnd) {
   DragPreview::End(hwnd);
   ++Diagnostics::g_runtime.counters.moveSizeEndMessages;
-  // MOVESIZEEND is an authoritative monitor-transition boundary. Repair monitor
-  // ownership before interpreting final geometry, without querying desktop
-  // ownership for unrelated lifecycle noise.
+  // Check desktop ownership before repairing the monitor so a pin stays in
+  // its original workspace even if its view-change notification hasn't settled.
   std::vector<DesktopMonitorKey> changedKeys;
-  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Monitor, &changedKeys, hwnd);
+  Reconcile::ReconcileKnownWindows(
+      Reconcile::ReconcileScope::Desktop | Reconcile::ReconcileScope::Monitor, &changedKeys, hwnd);
   Commands::ApplyUserMoveSize(hwnd);
   for (const auto& key : changedKeys) Placement::ArrangeWorkspace(key);
   Reconcile::ScheduleLifecycleReconcile(hwnd);
@@ -199,6 +199,10 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       DragPreview::End();
       Reconcile::HandleVirtualDesktopChanged();
       Overlay::PruneDesktopIcons();
+      return WmMessageDisposition::Handled;
+
+    case WM_APP_VIEW_VIRTUAL_DESKTOP_CHANGED:
+      Reconcile::HandleViewVirtualDesktopChanged();
       return WmMessageDisposition::Handled;
 
     case WM_APP_FOREGROUND_CHANGED: {
@@ -392,6 +396,7 @@ static void CleanupWmThread() {
   Gestures::ClearAllMoveSizeSamples();
   Platform::Monitors::ClearMonitorIdentityCache();
   InterlockedExchange(&g_vd.changeQueued, 0);
+  InterlockedExchange(&g_vd.viewChangeQueued, 0);
 }
 
 // Owns the STA apartment and delegates startup, serialized dispatch, and cleanup

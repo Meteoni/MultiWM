@@ -582,19 +582,13 @@ static HMONITOR GetCurrentManagedWindowMonitor(
   // at the moment we enumerate (race between uncloak/cloak during switch).
   // Fail closed when the desktop predicate is temporarily unavailable; the
   // centralized runtime-maintenance path will recover the COM service and retry.
-  if (expectedDesktop) {
-    // Bind enumeration to one desktop, rather than a moving "current" predicate.
-    GUID windowDesktop{};
-    if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &windowDesktop) ||
-        !IsEqualGUID(windowDesktop, *expectedDesktop)) {
-      return nullptr;
-    }
-  } else {
-    BOOL onCurrent = FALSE;
-    if (!Platform::VirtualDesktop::IsWindowOnCurrentDesktopSafe(hwnd, &onCurrent) || !onCurrent) {
-      return nullptr;
-    }
+  // A pin is visible on the current desktop but has no desktop of its own.
+  GUID currentDesktop{};
+  if (!expectedDesktop) {
+    if (!Platform::VirtualDesktop::GetCurrentDesktopId(&currentDesktop)) return nullptr;
+    expectedDesktop = &currentDesktop;
   }
+  if (!Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, *expectedDesktop)) return nullptr;
 
   return GetWindowPhysicalMonitor(hwnd);
 }

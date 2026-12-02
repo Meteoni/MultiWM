@@ -497,8 +497,8 @@ struct LimitOccupant {
 
 // Everything that counts against the automatic window limit, in arrival order:
 // visible tiled members, visible maximized members that keep a slot, and
-// maximized windows still awaiting initial placement here. Minimized, hidden and
-// cloaked members don't count. EnforceAutomaticWindowLimit floats the occupants
+// maximized windows still awaiting initial placement here. Pinned, minimized,
+// hidden and cloaked members don't count. EnforceAutomaticWindowLimit floats the occupants
 // past the limit; the companion snapshot uses the same list to tell whether a
 // new window would overflow, so the two can never disagree.
 // Reads only; native queries, including one desktop COM call per pending
@@ -508,6 +508,7 @@ static std::vector<LimitOccupant> CollectAutomaticLimitOccupants(
   std::vector<LimitOccupant> occupants;
   for (const auto& member : workspace.Records()) {
     const WindowRecord& record = member.second;
+    if (record.pinned) continue;
     if (record.state == ManageState::Tiled ||
         (record.state == ManageState::Suspended && record.hasSavedSlot &&
          record.suspensionReason == SuspensionReason::Maximized)) {
@@ -985,7 +986,7 @@ static TiledPlacementOutcome PlaceTiledWindow(
   using Stop = TiledPlacementOutcome::Stop;
   const WindowRecord* record = IsWindow(hwnd) ? workspace.Find(hwnd) : nullptr;
   if (!record) return {Workspace::PlacementAction::Forget};
-  if (Platform::Windows::IsSuspendedOrCloaked(hwnd)) {
+  if (record->pinned || Platform::Windows::IsSuspendedOrCloaked(hwnd)) {
     return {};
   }
   // The user is dragging or resizing it: placing it now would snap it back

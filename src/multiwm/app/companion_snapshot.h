@@ -123,9 +123,13 @@ static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
   CompanionAbi::TrackedWindowHint hint{};
   hint.hwnd = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(record.hwnd));
   hint.processId = record.pid;
+  using CompanionAbi::WindowTreatment;
+  if (record.pinned) {
+    hint.treatment = WindowTreatment::Floating;
+    return hint;
+  }
   hint.desktopId = desktop;
   hint.monitorRect = monitorRect;
-  using CompanionAbi::WindowTreatment;
   if (record.state == ManageState::Tiled || (record.state == ManageState::Suspended && record.hasSavedSlot)) {
     hint.treatment = WindowTreatment::Tiled;
   } else if (record.state == ManageState::Floating) hint.treatment = WindowTreatment::Floating;
@@ -193,7 +197,7 @@ static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody
     // Records are visited in HWND order so equal models publish equal bytes.
     std::vector<const WindowRecord*> suspended;
     for (const auto& member : workspace.Records()) {
-      if (member.second.state == ManageState::Suspended && member.second.hasSavedSlot) {
+      if (!member.second.pinned && member.second.state == ManageState::Suspended && member.second.hasSavedSlot) {
         suspended.push_back(&member.second);
       }
     }

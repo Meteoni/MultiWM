@@ -174,6 +174,12 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
     g_wm.ruleRuns.pendingEvents[hwnd] |= event;
     return;
   }
+  GUID desktopId{};
+  if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty() ||
+      (Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId) &&
+       Platform::VirtualDesktop::IsPinnedDesktopId(desktopId))) {
+    return;
+  }
   if (event != kRuleOnDiscovered) RunDiscoveredCommandsOnce(hwnd);
   SharedRules::LazyWindowFacts facts(hwnd, Platform::Windows::GetWindowProcessName);
   // A copy: actions call into Windows, where a window's destruction can be

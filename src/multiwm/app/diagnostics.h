@@ -26,6 +26,7 @@ static const wchar_t* DiagnosticSuspensionReasonName(SuspensionReason reason) {
     case SuspensionReason::Hidden: return L"Hidden";
     case SuspensionReason::Minimized: return L"Minimized";
     case SuspensionReason::Maximized: return L"Maximized";
+    case SuspensionReason::Pinned: return L"Pinned";
     default: return L"Unknown";
   }
 }

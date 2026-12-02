@@ -28,7 +28,8 @@ static FloatingPlacementHint MakeFloatingPlacementHintFromGesture(
 static bool PlaceFloatingWindow(
     Workspace& workspace, HWND hwnd, UINT dpi, const RECT& target, bool positionOnly) {
   const WindowRecord* record = workspace.Find(hwnd);
-  if (!record) return false;
+  // A pin is placed only once, as it leaves its tile; a floating one never.
+  if (!record || (record->pinned && record->state != ManageState::Suspended)) return false;
   const bool floatingLayoutMember =
       workspace.Layout() == TileLayout::Floating && record->state == ManageState::Tiled;
   PlacementObservation observation =
@@ -223,9 +224,9 @@ static bool StepFloatingWindowSize(
   return target && PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, false);
 }
 
-// An explicit resize of a window outside the workspace model. A zero direction
+// An explicit resize independent of the saved layout. A zero direction
 // resets it to the configured floating size at the center of its work area.
-static bool ResizeUnmanagedWindow(HWND hwnd, HMONITOR monitor, int direction) {
+static bool ResizeWindowDirectly(HWND hwnd, HMONITOR monitor, int direction) {
   const WindowRecord window = Platform::Windows::MakeWindowRecord(hwnd);
   Platform::Monitors::WorkspaceMetrics metrics;
   RECT current{};

@@ -47,6 +47,10 @@ static std::optional<ForegroundWorkspace> LoadForegroundWorkspace(HWND foregroun
       !g_workspaces.Load(current.key, &current.workspace)) {
     return std::nullopt;
   }
+  if (!g_workspaces.OwnersWhereRecord(current.foreground,
+          [](const WindowRecord& record) { return record.pinned; }).empty()) {
+    return std::nullopt;
+  }
   return current;
 }
 
@@ -276,17 +280,26 @@ static std::optional<FocusedMember> LoadFocusedMember(std::optional<ForegroundWo
   return focused;
 }
 
-static void ResizeUnmanagedFocusedWindow(
+static void ResizeFocusedWindowDirectly(
     HWND foreground, int direction, const wchar_t* action,
     const std::optional<ForegroundWorkspace>& current) {
-  if (!foreground || Platform::Windows::IsWindowTrackedInAnyState(foreground)) {
+  // An explicit size command also applies to pins and windows excluded from tiling.
+  // Keep ordinary tracked windows on the workspace path even during a desktop switch.
+  GUID desktop{};
+  if (!foreground || !Platform::VirtualDesktop::GetWindowDesktopIdSafe(foreground, &desktop) ||
+      (!Platform::VirtualDesktop::IsPinnedDesktopId(desktop) &&
+       (Platform::Windows::IsWindowTrackedInAnyState(foreground) ||
+        !Platform::VirtualDesktop::IsCurrentDesktop(desktop)))) {
     return ReportNoTargetWindow(current);
   }
-  const HMONITOR monitor = Platform::Windows::GetCurrentManagedWindowMonitor(foreground);
-  if (!monitor) return ReportNoTargetWindow(current);
+  const HMONITOR monitor = Platform::Windows::GetWindowPhysicalMonitor(foreground);
+  if (!monitor || !IsWindowEnabled(foreground) || Platform::Windows::HungWindowOfGhost(foreground) ||
+      Platform::Windows::IsSuspendedOrCloaked(foreground)) {
+    return ReportCommandRefused(L"This window can't be resized", current);
+  }
 
-  if (Placement::ResizeUnmanagedWindow(foreground, monitor, direction)) {
-    Diagnostics::RecordEvent(L"%ls unmanaged hwnd=%p", action, foreground);
+  if (Placement::ResizeWindowDirectly(foreground, monitor, direction)) {
+    Diagnostics::RecordEvent(L"%ls hwnd=%p", action, foreground);
   } else {
     TrayUi::ShowCommandFailureToast(L"Couldn't resize this window", monitor);
   }
@@ -315,7 +328,7 @@ void StepFocusedWindowSize(bool grow) {
   const HWND foreground = GetForegroundWindow();
   auto current = LoadForegroundWorkspace(foreground);
   auto focused = LoadFocusedMember(current);
-  if (!focused) return ResizeUnmanagedFocusedWindow(foreground, grow ? 1 : -1, action, current);
+  if (!focused) return ResizeFocusedWindowDirectly(foreground, grow ? 1 : -1, action, current);
 
   // A press that can't move the window says why, rather than doing nothing
   // silently. Rejections by the layout check report their own message.
@@ -362,7 +375,7 @@ void ResetFocusedWindowSize() {
   const HWND foreground = GetForegroundWindow();
   auto current = LoadForegroundWorkspace(foreground);
   auto focused = LoadFocusedMember(current);
-  if (!focused) return ResizeUnmanagedFocusedWindow(foreground, 0, L"Reset window size", current);
+  if (!focused) return ResizeFocusedWindowDirectly(foreground, 0, L"Reset window size", current);
 
   if (focused->floating) {
     Placement::FloatingPlacementHint hint;
@@ -742,6 +755,11 @@ void ApplyUserMoveSize(HWND hwnd) {
 
   GUID desktopId{};
   if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId)) return;
+  if (Platform::VirtualDesktop::IsPinnedDesktopId(desktopId) ||
+      !g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty()) {
+    Gestures::ClearMoveSizeSamples(hwnd);
+    return;
+  }
 
   DesktopMonitorKey key{};
   if (!DesktopMonitorKey::FromHMonitor(desktopId, monitor, &key)) return;
