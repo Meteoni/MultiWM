@@ -1076,7 +1076,11 @@ void ResizeToward(Direction direction, HWND foreground = GetForegroundWindow()) 
       1, MulDiv(horizontal ? Layout::RectWidth(metrics.workArea) : Layout::RectHeight(metrics.workArea),
                 static_cast<int>(g_settings.resizeStepPercent), 100));
   RECT frame{};
-  Platform::Windows::GetDisplayedWindowFrameRect(focused->hwnd, &frame);
+  if (!Platform::Windows::GetDisplayedWindowFrameRect(focused->hwnd, &frame)) {
+    // Learning from an empty frame would save a wrong size.
+    TrayUi::ShowCommandFailureToast(CantResizeToward(direction), focused->monitor);
+    return;
+  }
   const size_t index = focused->workspace.TiledIndex(focused->hwnd);
   for (const bool farEdge : {true, false}) {
     MoveSizeGesture gesture{.intent = MoveSizeIntent::Resize, .start = frame, .end = frame, .hasRects = true};
