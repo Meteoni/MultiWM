@@ -282,12 +282,7 @@ static bool TileWorkspaceToggles() {
 static void RememberFramesBeforeTiling(
     Workspace& workspace, const std::unordered_set<HWND>& known, UINT dpi) {
   for (HWND hwnd : workspace.TiledWindows()) {
-    RECT frame{};
-    if (known.count(hwnd) || Platform::Windows::IsSuspendedOrCloaked(hwnd) ||
-        !Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
-      continue;
-    }
-    workspace.RememberFloatingGeometry(hwnd, frame, dpi);
+    if (!known.count(hwnd)) Placement::RememberShownFrame(workspace, hwnd, dpi);
   }
 }
 

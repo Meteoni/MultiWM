@@ -2036,6 +2036,26 @@ static void RunPauseWorkspaceTests() {
   check(TrayUi::IconLayoutFor(f.key, &dimmed) == TileLayout::Floating && !dimmed,
         "nor is the Floating layout, whatever the mode");
 
+  // Choosing the Floating layout enters it as a pause does: a window with a
+  // remembered frame goes there, one without stays where it is.
+  Workspace tiled;
+  tiled.SetLayout(TileLayout::Columns);
+  for (HWND window : {f.hwnd, second}) {
+    tiled.AdmitTiled(FloatingWindowFixture::Record(window));
+    tiled.MarkSettled(window);
+  }
+  const RECT spot{f.workArea.left + 70, f.workArea.top + 80, f.workArea.left + 570, f.workArea.top + 430};
+  tiled.RememberFloatingGeometry(second, spot, f.metrics.dpi);
+  g_workspaces.Save(f.key, tiled);
+  Placement::ArrangeWorkspace(f.key);
+  const RECT stayingTile = FloatingWindowFixture::Frame(f.hwnd);
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(second), spot, 1),
+        "switching to Floating returns a window to its remembered frame");
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), stayingTile, 1) &&
+            EqualRect(&f.Load().Find(f.hwnd)->floatingRect, &stayingTile),
+        "and leaves one without where it is, remembering that, rather than centring it");
+
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u pause workspace checks.\n", check.passed);
 }

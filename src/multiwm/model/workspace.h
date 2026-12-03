@@ -181,7 +181,9 @@ struct WindowRecord {
   bool automaticOverflowMonitorFixed = false;
   // A floating placement this window is waiting for: a floating rule admitted
   // it, or it became a member of the Floating layout (admitted, moved in from a
-  // tiled layout, restored, or its workspace switched to Floating), and it still
+  // tiled layout, restored, or its workspace switched to Floating or paused
+  // while it had a remembered frame: Placement::AwaitRememberedFloatingFrames),
+  // and it still
   // holds a frame that isn't its own. Arrangement applies it once the window can
   // be placed, so a window still minimized, cloaked or on an inactive desktop
   // gets it later.

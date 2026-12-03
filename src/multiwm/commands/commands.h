@@ -451,21 +451,38 @@ class CommandReleaseScope {
   std::vector<SpaceFloat> released_;
 };
 
-// Tile Workspace Toggles: pauses `workspace`, tiled at `key`, and puts its
-// windows back where they were. The Floating layout returns each to its
-// remembered frame.
-static void ToggleTilingOff(const DesktopMonitorKey& key, HMONITOR monitor, const Workspace& workspace) {
+// Pauses `workspace`, tiled at `key` (see the Vocabulary in CONTRIBUTING.md):
+// it enters the Floating layout as any layout change does, so each window goes
+// to its remembered frame or stays where it is
+// (Placement::AwaitRememberedFloatingFrames), and keeps the layout it was in.
+// `action` names the command in logs. True when paused.
+static bool EnterPause(const DesktopMonitorKey& key, HMONITOR monitor, const Workspace& workspace,
+                       const wchar_t* action) {
   Workspace candidate = workspace;
-  if (!candidate.Pause()) return;
+  if (!candidate.Pause()) return false;
   const TileLayout layout = *candidate.PausedLayout();
   if (!Placement::CommitUserLayoutMutation(
-          {key, monitor, workspace, nullptr, Placement::UserLayoutMutationKind::LayoutChange, L"Restore windows"},
+          {key, monitor, workspace, nullptr, Placement::UserLayoutMutationKind::LayoutChange, action},
           std::move(candidate))) {
-    return;
+    return false;
   }
   TrayUi::RefreshForMonitor(monitor);
-  Diagnostics::RecordEvent(L"Tile Workspace toggled off desktop=%08X monitorId=%ls layout=%d", key.desktopId.Data1,
-                           key.monitor.deviceId.c_str(), static_cast<int>(layout));
+  Diagnostics::RecordEvent(L"workspace paused action=%ls desktop=%08X monitorId=%ls layout=%d", action,
+                           key.desktopId.Data1, key.monitor.deviceId.c_str(), static_cast<int>(layout));
+  return true;
+}
+
+// After a paused workspace left its pause by a layout change (a resume, Cycle
+// Layout or a tray choice): in Automatic mode, windows opened meanwhile join
+// now, keeping where they were for the next pause.
+static void AdmitWindowsOpenedWhilePaused(HMONITOR monitor) {
+  if (RuntimeLifecycle::IsAutomaticMode()) Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor, true);
+}
+
+// Tile Workspace Toggles: pauses `workspace`, tiled at `key`, which puts its
+// windows back where they were before Tile Workspace tiled them.
+static void ToggleTilingOff(const DesktopMonitorKey& key, HMONITOR monitor, const Workspace& workspace) {
+  EnterPause(key, monitor, workspace, L"Tile Workspace toggle");
 }
 
 // Leaves the Floating layout of `workspace`, paused at `key`, for the layout it
@@ -572,8 +589,7 @@ void CycleCurrentWorkspaceLayout(HMONITOR monitor = nullptr) {
   if (!candidate.CycleLayout(g_settings.layoutCycle) && !paused) return;
   const TileLayout layout = candidate.Layout();
   if (!CommitWorkspaceLayoutChange(key, monitor, state, std::move(candidate))) return;
-  // Windows opened while it was paused join now, as on a resume.
-  if (paused && RuntimeLifecycle::IsAutomaticMode()) Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor, true);
+  if (paused) AdmitWindowsOpenedWhilePaused(monitor);
   Wh_Log(L"Workspace layout changed to %d", static_cast<int>(layout));
   Diagnostics::RecordEvent(
       L"layout cycle desktop=%08X monitorId=%ls from=%d to=%d", key.desktopId.Data1,
@@ -620,8 +636,7 @@ void SetCurrentWorkspaceLayout(TileLayout layout, HMONITOR monitor = nullptr) {
   Workspace candidate = state;
   candidate.SetLayout(layout);
   if (!CommitWorkspaceLayoutChange(key, monitor, state, std::move(candidate))) return;
-  // Windows opened while it was paused join now, as on a resume.
-  if (paused && RuntimeLifecycle::IsAutomaticMode()) Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor, true);
+  if (paused) AdmitWindowsOpenedWhilePaused(monitor);
   Wh_Log(L"Workspace layout set to %d", static_cast<int>(layout));
   Diagnostics::RecordEvent(
       L"layout set desktop=%08X monitorId=%ls from=%d to=%d", key.desktopId.Data1,
@@ -629,40 +644,12 @@ void SetCurrentWorkspaceLayout(TileLayout layout, HMONITOR monitor = nullptr) {
       static_cast<int>(layout));
 }
 
-// Pauses the workspace at `key`: the Floating layout, keeping the layout it was
-// in. Each window goes back to its remembered floating frame: where it was when
-// the workspace last left the Floating layout (a resume remembers it), or before
-// Tile Workspace first tiled it. Pausing and resuming so switch between the
-// tiles and the user's own arrangement. A window with no such frame stays where
-// it is, which is then remembered for it, so it comes back there if minimized
-// and restored meanwhile. Never centres a window as the Floating layout would.
-static void PauseWorkspace(const DesktopMonitorKey& key, HMONITOR monitor, Workspace workspace) {
-  Placement::g_pendingProofs.DiscardLayoutMutation(key);
-  const UINT dpi = Platform::Monitors::GetMonitorEffectiveDpi(monitor);
-  std::vector<HWND> returning;
-  for (HWND hwnd : workspace.TiledWindows()) {
-    Placement::CancelConformanceLease(hwnd);
-    const WindowRecord* record = workspace.Find(hwnd);
-    RECT frame{};
-    if (record && record->hasFloatingRect) {
-      returning.push_back(hwnd);
-    } else if (!Platform::Windows::IsSuspendedOrCloaked(hwnd) &&
-               Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
-      workspace.RememberFloatingGeometry(hwnd, frame, dpi);
-    }
-  }
-  if (!workspace.Pause()) return;
-  for (HWND hwnd : returning) {
-    workspace.AwaitFloatingPlacement(hwnd, Placement::FloatingPlacementHint{});
-    Gestures::ClearMoveSizeSamples(hwnd);  // A drag in progress started from the tile.
-  }
-  const TileLayout layout = *workspace.PausedLayout();
-  g_workspaces.Save(key, workspace);
-  if (!returning.empty()) Placement::ArrangeWorkspace(key);
-  TrayUi::RefreshForMonitor(monitor);
-  TrayUi::ShowStatusToast(L"Tiling paused", monitor);
-  Diagnostics::RecordEvent(L"workspace paused desktop=%08X monitorId=%ls layout=%d", key.desktopId.Data1,
-                           key.monitor.deviceId.c_str(), static_cast<int>(layout));
+// Pause Tiling on a tiled workspace (EnterPause). Each window goes back to where
+// it was when the workspace last left the Floating layout (a resume remembers
+// it), or before Tile Workspace first tiled it, so pausing and resuming switch
+// between the tiles and the user's own arrangement.
+static void PauseWorkspace(const DesktopMonitorKey& key, HMONITOR monitor, const Workspace& workspace) {
+  if (EnterPause(key, monitor, workspace, L"Pause tiling")) TrayUi::ShowStatusToast(L"Tiling paused", monitor);
 }
 
 // Resumes `workspace`, paused at `key`, in `layout` with the order and sizes
@@ -679,7 +666,7 @@ static void ResumeWorkspace(const DesktopMonitorKey& key, HMONITOR monitor, cons
   }
   TrayUi::RefreshForMonitor(monitor);
   TrayUi::ShowStatusToast(L"Tiling resumed", monitor);
-  if (RuntimeLifecycle::IsAutomaticMode()) Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor, true);
+  AdmitWindowsOpenedWhilePaused(monitor);
   Diagnostics::RecordEvent(L"workspace resumed desktop=%08X monitorId=%ls layout=%d", key.desktopId.Data1,
                            key.monitor.deviceId.c_str(), static_cast<int>(layout));
 }

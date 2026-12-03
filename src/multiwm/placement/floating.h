@@ -362,18 +362,23 @@ static bool RememberCurrentFloatingGeometry(
   return workspace.RememberFloatingGeometry(hwnd, frame, Platform::Monitors::GetMonitorEffectiveDpi(monitor));
 }
 
+// Remembers where `hwnd` is shown, captured at `dpi`, as its floating frame.
+// Nothing for a minimized, maximized, hidden or cloaked window, whose frame
+// isn't where it shows, or one whose frame can't be read.
+static void RememberShownFrame(Workspace& workspace, HWND hwnd, UINT dpi) {
+  RECT frame{};
+  if (Platform::Windows::IsSuspendedOrCloaked(hwnd) || !Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
+    return;
+  }
+  workspace.RememberFloatingGeometry(hwnd, frame, dpi);
+}
+
 // Leaving the Floating layout: remembers each active member's current frame,
 // captured at `dpi`, so returning to the layout restores where the windows
 // really were. A frame the app chose, or a keyboard snap, is not recorded
 // otherwise. Minimized, maximized, hidden and cloaked members keep theirs.
 static void RememberFloatingLayoutFrames(Workspace& workspace, UINT dpi) {
-  for (HWND hwnd : workspace.TiledWindows()) {
-    RECT frame{};
-    if (Platform::Windows::IsSuspendedOrCloaked(hwnd) || !Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
-      continue;
-    }
-    workspace.RememberFloatingGeometry(hwnd, frame, dpi);
-  }
+  for (HWND hwnd : workspace.TiledWindows()) RememberShownFrame(workspace, hwnd, dpi);
 }
 
 // Places each window of the workspace at `key` that waits for a floating
@@ -403,14 +408,23 @@ static void PlaceWindowsAwaitingFloatingPlacement(const DesktopMonitorKey& key) 
   if (changed) g_workspaces.Save(key, workspace);
 }
 
-// Entering the workspace-level Floating layout is a state restoration, not a
-// per-window drag/float command: each tiled member waits for its complete
-// remembered floating frame, which arranging the workspace applies. Windows
-// without one get the configured centered fallback. Per-window Floating records
-// are already user-positioned and deliberately remain untouched.
-static void AwaitRememberedFloatingFrames(Workspace& workspace) {
+// Entering the workspace-level Floating layout, by any path (a layout choice,
+// a pause, a rollback), is a state restoration, not a per-window float: each
+// member with a remembered floating frame waits for it, which arranging the
+// workspace applies. One without stays where it is, which is remembered for it
+// (captured at `dpi`), so a restore while floating returns it there: centring
+// every such window, as a single float does, would stack them. Per-window
+// Floating records are already user-positioned and deliberately remain untouched.
+static void AwaitRememberedFloatingFrames(Workspace& workspace, UINT dpi) {
   if (workspace.Layout() != TileLayout::Floating) return;
-  for (HWND hwnd : workspace.TiledWindows()) workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{});
+  for (HWND hwnd : workspace.TiledWindows()) {
+    const WindowRecord* record = workspace.Find(hwnd);
+    if (record && record->hasFloatingRect) {
+      workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{});
+    } else {
+      RememberShownFrame(workspace, hwnd, dpi);
+    }
+  }
 }
 
 } // namespace Placement
