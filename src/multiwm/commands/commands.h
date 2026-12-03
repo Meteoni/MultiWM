@@ -487,10 +487,9 @@ static bool EnterPause(const DesktopMonitorKey& key, HMONITOR monitor, const Wor
   return true;
 }
 
-// After a paused workspace left its pause by a layout change (a resume, Cycle
-// Layout or a tray choice): in Automatic mode, windows opened meanwhile join
-// now, keeping where they were for the next pause.
-static void AdmitWindowsOpenedWhilePaused(HMONITOR monitor) {
+// Catch windows that have yet to be discovered when a pause ends. If they tile
+// now, remember their current frames for the next pause.
+static void DiscoverAfterPause(HMONITOR monitor) {
   if (RuntimeLifecycle::IsAutomaticMode()) Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor, true);
 }
 
@@ -612,7 +611,7 @@ void CycleCurrentWorkspaceLayout(HMONITOR monitor = nullptr) {
   if (!candidate.CycleLayout(g_settings.layoutCycle) && !paused) return;
   const TileLayout layout = candidate.Layout();
   if (!CommitWorkspaceLayoutChange(key, monitor, state, std::move(candidate))) return;
-  if (paused) AdmitWindowsOpenedWhilePaused(monitor);
+  if (paused) DiscoverAfterPause(monitor);
   Wh_Log(L"Workspace layout changed to %d", static_cast<int>(layout));
   Diagnostics::RecordEvent(
       L"layout cycle desktop=%08X monitorId=%ls from=%d to=%d", key.desktopId.Data1,
@@ -649,7 +648,7 @@ void SetCurrentWorkspaceLayout(TileLayout layout, HMONITOR monitor = nullptr) {
   Workspace candidate = state;
   candidate.SetLayout(layout);
   if (!CommitWorkspaceLayoutChange(key, monitor, state, std::move(candidate))) return;
-  if (paused) AdmitWindowsOpenedWhilePaused(monitor);
+  if (paused) DiscoverAfterPause(monitor);
   Wh_Log(L"Workspace layout set to %d", static_cast<int>(layout));
   Diagnostics::RecordEvent(
       L"layout set desktop=%08X monitorId=%ls from=%d to=%d", key.desktopId.Data1,
@@ -666,8 +665,7 @@ static void PauseWorkspace(const DesktopMonitorKey& key, HMONITOR monitor, const
 }
 
 // Resumes `workspace`, paused at `key`, in `layout` with the order and sizes
-// that layout remembers. In Automatic mode, windows opened meanwhile then join
-// as new windows do.
+// that layout remembers. Windows admitted during the pause can now tile.
 static void ResumeWorkspace(const DesktopMonitorKey& key, HMONITOR monitor, const Workspace& workspace,
                             TileLayout layout) {
   Workspace candidate = workspace;
@@ -679,7 +677,7 @@ static void ResumeWorkspace(const DesktopMonitorKey& key, HMONITOR monitor, cons
   }
   TrayUi::RefreshForMonitor(monitor);
   TrayUi::ShowStatusToast(L"Tiling resumed", monitor);
-  AdmitWindowsOpenedWhilePaused(monitor);
+  DiscoverAfterPause(monitor);
   Diagnostics::RecordEvent(L"workspace resumed desktop=%08X monitorId=%ls layout=%d", key.desktopId.Data1,
                            key.monitor.deviceId.c_str(), static_cast<int>(layout));
 }

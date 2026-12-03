@@ -264,19 +264,16 @@ static bool ReadoptFloatingSnapshot(
   return changed;
 }
 
-// True when Automatic discovery may add a new window to `workspace`: not while
-// it is paused, whose new windows wait for the resume. Discovery and the
-// companion snapshot both ask here, so they can't disagree.
-static bool TakesNewWindows(const Workspace& workspace) { return !workspace.PausedLayout(); }
-
 // True when Tile Workspace on a tiled workspace puts its windows back where they
 // were (Tile Workspace Toggles, Manual mode only).
 static bool TileWorkspaceToggles() {
   return g_settings.tileWorkspaceToggles && RuntimeLifecycle::IsManualMode();
 }
 
-// Tile Workspace in Manual mode, or windows joining a workspace that resumes
-// from a pause: remembers the current frame, captured at `dpi`, of each tiled
+// Tile Workspace in Manual mode, or windows first discovered as a pause ends
+// (paused Automatic workspaces admit new windows as Floating-layout members,
+// so this catches only those not yet seen): remembers the current frame,
+// captured at `dpi`, of each tiled
 // window not in `known`: where the user left it untiled. Pausing (by either
 // key) or floating it then puts it back there. Windows it already knew were
 // remembered when they last left a tile. Automatic admission otherwise tiles a
@@ -944,9 +941,9 @@ struct WorkspaceDiscovery {
 // may query native windows and save ownership repairs; nothing is placed here
 // (arrangement places new floating windows). Saved means the requested workspace
 // itself was saved. Input snapshots are never retained. With
-// `rememberArrivalFrames` (a workspace resuming from a pause), each window it
-// tiles keeps its current frame, where it was while the workspace was paused,
-// for the next pause to return it to (RememberFramesBeforeTiling).
+// `rememberArrivalFrames` (as a pause ends), each window it newly tiles keeps
+// its current frame, where it was before it was tiled, for the next pause to
+// return it to (RememberFramesBeforeTiling).
 static WorkspaceDiscovery DiscoverWorkspaceWindows(
     HMONITOR monitor, const GUID& desktopId, const std::vector<HWND>& snapshot,
     const std::vector<HWND>* suspendedSnapshot = nullptr, bool rememberArrivalFrames = false) {
@@ -956,11 +953,8 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
   DesktopMonitorKey& key = result.key;
   if (!DesktopMonitorKey::FromHMonitor(desktopId, monitor, &key)) return result;
 
-  Workspace workspace;
-  const bool workspaceExisted = g_workspaces.Load(key, &workspace);
-  const bool admitUntracked =
-      RuntimeLifecycle::IsAutomaticMode() && (!workspaceExisted || TakesNewWindows(workspace));
-  const bool initializing = !workspaceExisted && admitUntracked;
+  const bool admitUntracked = RuntimeLifecycle::IsAutomaticMode();
+  const bool initializing = admitUntracked && !g_workspaces.Contains(key);
   const std::vector<HWND> initialSnapshot = initializing
       ? Platform::Windows::CollectWorkspaceWindowsForInitialization(monitor, desktopId)
       : std::vector<HWND>{};
@@ -973,6 +967,7 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
   bool changed = ReconcileTrackedSnapshotOwnership(
       key, initializing ? initialSnapshot : snapshot, &result.ownershipChanges);
 
+  Workspace workspace;
   bool hasState = g_workspaces.Load(key, &workspace);
   if (!hasState) workspace = MakeDefaultWorkspace(key);
   std::unordered_set<HWND> known;

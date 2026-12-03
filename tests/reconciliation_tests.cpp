@@ -1911,9 +1911,9 @@ static void RunTileWorkspaceToggleTests() {
   std::printf("Passed %u Tile Workspace toggle checks.\n", check.passed);
 }
 
-// Pause Tiling: the first pause leaves every window where it is, and a paused
-// workspace admits no new window in Automatic mode; resuming brings the layout
-// back as it was, and the next pause puts each window back where it was left.
+// Pause Tiling: the first pause leaves each window where it is. New windows
+// center in Automatic mode. Resuming restores the tiled layout, and the next
+// pause puts each window back where it was left.
 // Resumes run in Manual mode: an Automatic one discovers every window on the
 // monitor. Real invisible windows, really placed.
 static void RunPauseWorkspaceTests() {
@@ -1953,12 +1953,6 @@ static void RunPauseWorkspaceTests() {
             Layout::RectsNear(FloatingWindowFixture::Frame(second), secondTile, 1),
         "every window stays where it is");
 
-  // Automatic discovery leaves a new window alone while the workspace is paused.
-  g_wm.managementMode = ManagementMode::Automatic;
-  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {arrival});
-  check(!f.Load().HasRecord(arrival), "a paused workspace admits no new window in Automatic mode");
-  g_wm.managementMode = ManagementMode::Manual;
-
   // The user moves a window while paused; resuming tiles it again as it was.
   FloatingWindowFixture::AppMove(second, f.workArea.left + 50, f.workArea.top + 60, 400, 300);
   const RECT moved = FloatingWindowFixture::Frame(second);
@@ -1983,24 +1977,37 @@ static void RunPauseWorkspaceTests() {
   Commands::TogglePauseWorkspace(monitor);
   check(Layout::RectsNear(FloatingWindowFixture::Frame(second), secondTile, 1), "and resuming tiles it again");
 
+  Commands::TogglePauseWorkspace(monitor);
+  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {arrival});
+  check(!f.Load().HasRecord(arrival), "Manual mode leaves a new window unmanaged while paused");
+
+  g_wm.managementMode = ManagementMode::Automatic;
+  std::vector<DesktopMonitorKey> changedKeys;
+  Reconcile::DiscoverAndArrangeMonitors(f.key.desktopId, {monitor}, {{arrival}}, {{}}, &changedKeys);
+  const Workspace pausedWithArrival = f.Load();
+  check(pausedWithArrival.PausedLayout() == TileLayout::Columns && pausedWithArrival.HasRecord(arrival) &&
+            IsCenteredIn(FloatingWindowFixture::Frame(arrival), f.center),
+        "Automatic mode centers a new window while tiling is paused");
+  auto snapshot = std::make_unique<CompanionAbi::SnapshotBody>();
+  CompanionSnapshot::BuildBody(f.key.desktopId, snapshot.get());
+  check(snapshot->workspaceCount == 1 && snapshot->workspaces[0].floatingLayout &&
+            snapshot->workspaces[0].hasFloatingFrame && !snapshot->workspaces[0].hasTiledFrame,
+        "the companion gets a floating placement hint while tiling is paused");
+  g_wm.managementMode = ManagementMode::Manual;
+
+  FloatingWindowFixture::AppMove(arrival, f.workArea.left + 60, f.workArea.top + 70, 400, 300);
+  const RECT arrivalWhilePaused = FloatingWindowFixture::Frame(arrival);
+  Commands::TogglePauseWorkspace(monitor);
+  const Workspace resumedWithArrival = f.Load();
+  check(resumedWithArrival.IsTiled(arrival) && resumedWithArrival.Find(arrival)->hasFloatingRect &&
+            EqualRect(&resumedWithArrival.Find(arrival)->floatingRect, &arrivalWhilePaused),
+        "resuming tiles the new window and remembers where it was while paused");
+
   // Choosing the Floating layout for a paused workspace ends the pause.
   Commands::TogglePauseWorkspace(monitor);
   Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
   check(f.Load().Layout() == TileLayout::Floating && !f.Load().PausedLayout(),
         "choosing Floating for a paused workspace makes it plain Floating");
-  Commands::SetCurrentWorkspaceLayout(TileLayout::Columns, monitor);
-  // Once resumed, discovery admits the window opened meanwhile, keeping where
-  // it was during the pause for the next one.
-  const RECT arrivalWhilePaused = FloatingWindowFixture::Frame(arrival);
-  g_wm.managementMode = ManagementMode::Automatic;
-  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {arrival}, nullptr, true);
-  {
-    const Workspace joined = f.Load();
-    check(joined.IsTiled(arrival) && joined.Find(arrival)->hasFloatingRect &&
-              EqualRect(&joined.Find(arrival)->floatingRect, &arrivalWhilePaused),
-          "once resumed, discovery admits the new window and remembers where it was while paused");
-  }
-  g_wm.managementMode = ManagementMode::Manual;
 
   // The Floating layout has nothing to pause.
   Workspace floating = f.Load();
@@ -2008,6 +2015,18 @@ static void RunPauseWorkspaceTests() {
   g_workspaces.Save(f.key, floating);
   Commands::TogglePauseWorkspace(monitor);
   check(f.Load().Layout() == TileLayout::Floating && !f.Load().PausedLayout(), "the Floating layout isn't paused");
+
+  // A window discovered only at resume still keeps its pre-tiling frame.
+  const HWND lateArrival = f.CreateTestWindow(nullptr);
+  const RECT lateArrivalFrame = FloatingWindowFixture::Frame(lateArrival);
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Columns, monitor);
+  g_wm.managementMode = ManagementMode::Automatic;
+  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {lateArrival}, nullptr, true);
+  const Workspace joined = f.Load();
+  check(joined.IsTiled(lateArrival) && joined.Find(lateArrival)->hasFloatingRect &&
+            EqualRect(&joined.Find(lateArrival)->floatingRect, &lateArrivalFrame),
+        "discovery at resume remembers the frame of a window that had yet to be admitted");
+  g_wm.managementMode = ManagementMode::Manual;
 
   // A maximized window keeps its tile, so its workspace is still tiling.
   Workspace maximized;

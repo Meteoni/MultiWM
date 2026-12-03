@@ -250,7 +250,7 @@ Several memories survive changes, each with its own rule for when it goes:
 
 | Memory | Kept by | Used | Dropped |
 | --- | --- | --- | --- |
-| A window's floating frame | `WindowRecord::floatingRect` | Floating it, entering or pausing the Floating layout, a restore while floating | Replaced when the window is next seen untiled: leaving or entering the Floating layout, a drag, Manual Tile Workspace, joining after a pause. Never cleared. |
+| A window's floating frame | `WindowRecord::floatingRect` | Floating it, entering or pausing the Floating layout, a restore while floating | Replaced when the window is next seen untiled: leaving or entering the Floating layout, a drag, Manual Tile Workspace, first discovery as a pause ends. Never cleared. |
 | Each layout's sizes | `RememberedGeometry` per family, `RememberedBsp` | Switching back to that layout | Fitted to windows that left or arrived (`RefitRememberedWeights`, `SyncBspTree`); dropped when the windows both have were reordered |
 | A suspended window's slot | `WindowRecord::savedSlot` | `Restore` | Its weight and master flag reset on a layout change |
 | An overflow desktop's slot sizes | `inheritedSlotWeights_` | New slots there | Any layout change |
