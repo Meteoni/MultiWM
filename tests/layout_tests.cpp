@@ -2120,6 +2120,79 @@ static void RunMaximumSizeTests() {
 // BSP keeps its split tree as windows arrive, leave, or are resized. A
 // maximized window keeps its leaf. When a window gives up its leaf, its sibling
 // takes its space and any splits in that subtree turn as their depth changes.
+// Switching away from a layout and back keeps its weights and ratios when
+// windows closed or opened meanwhile, as when a paused workspace resumes.
+static void RunRememberedGeometryTests() {
+  g_settings = SettingsState{};
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  const RECT area{0, 0, 1600, 900};
+  const HWND a = reinterpret_cast<HWND>(0x9100), b = reinterpret_cast<HWND>(0x9104);
+  const HWND c = reinterpret_cast<HWND>(0x9108), d = reinterpret_cast<HWND>(0x910C);
+  const HWND e = reinterpret_cast<HWND>(0x9110);
+  auto make = [&](TileLayout layout, std::initializer_list<HWND> windows) {
+    Workspace workspace;
+    workspace.SetLayout(layout);
+    for (HWND hwnd : windows) check(workspace.AdmitTiled({.hwnd = hwnd, .pid = 1}), "admit a window");
+    return workspace;
+  };
+  // Leaves `workspace` for `away`, runs `meanwhile`, then switches back.
+  auto awayAndBack = [](Workspace workspace, TileLayout away, auto meanwhile) {
+    const TileLayout layout = workspace.Layout();
+    workspace.SetLayout(away);
+    meanwhile(workspace);
+    workspace.SetLayout(layout);
+    return workspace;
+  };
+
+  Workspace columns = make(TileLayout::Columns, {a, b, c});
+  check(columns.StepTiledSize(area, 0, 1, true, 10), "widen the middle column");
+  const std::vector<double> grid = columns.GridWeights();
+  check(awayAndBack(columns, TileLayout::Floating, [&](Workspace& w) { w.Forget(c); }).GridWeights() ==
+            std::vector<double>{grid[0], grid[1]},
+        "a closed window's column goes; the others keep their weights");
+  check(awayAndBack(columns, TileLayout::Floating, [&](Workspace& w) { w.Forget(a); }).GridWeights() ==
+            std::vector<double>{grid[1], grid[2]},
+        "so does the first one's");
+  check(awayAndBack(columns, TileLayout::Monocle, [&](Workspace& w) { w.AdmitTiled({.hwnd = d, .pid = 1}); })
+                .GridWeights() == std::vector<double>{grid[0], grid[1], grid[2], 1.0},
+        "an opened window gets a new column's weight");
+  const std::vector<double> reordered =
+      awayAndBack(columns, TileLayout::MasterStack, [&](Workspace& w) { w.SwapTiled(a, c); }).GridWeights();
+  check(reordered.size() == 3 && reordered[0] == reordered[1] && reordered[1] == reordered[2],
+        "reordered windows start from even weights");
+
+  Workspace master = make(TileLayout::MasterStack, {a, b, c, d});
+  check(master.StepTiledSize(area, 0, 2, true, 10), "grow a stack window");
+  const std::vector<double> stack = master.StackWeights();
+  check(awayAndBack(master, TileLayout::Floating, [&](Workspace& w) { w.Forget(a); }).StackWeights() ==
+            std::vector<double>{stack[1], stack[2]},
+        "when the master closed, the next window becomes master and gives up its stack weight");
+  check(awayAndBack(master, TileLayout::Floating, [&](Workspace& w) { w.Forget(c); }).StackWeights() ==
+            std::vector<double>{stack[0], stack[2]},
+        "a closed stack window's weight goes");
+  check(awayAndBack(master, TileLayout::Monocle, [&](Workspace& w) { w.AdmitTiled({.hwnd = e, .pid = 1}); })
+                .StackWeights() == std::vector<double>{stack[0], stack[1], stack[2], 1.0},
+        "an opened window joins the stack with a new weight");
+
+  Workspace dwindle = make(TileLayout::Dwindle, {a, b, c});
+  check(dwindle.StepTiledSize(area, 0, 0, true, 10), "move the first Dwindle divider");
+  const std::vector<double> ratios = dwindle.DwindleRatios();
+  check(awayAndBack(dwindle, TileLayout::Floating, [&](Workspace& w) { w.Forget(c); }).DwindleRatios() ==
+            std::vector<double>{ratios[0]},
+        "a closed window's Dwindle split goes; the first divider stays");
+  const Workspace grown =
+      awayAndBack(dwindle, TileLayout::Floating, [&](Workspace& w) { w.AdmitTiled({.hwnd = d, .pid = 1}); });
+  check(grown.DwindleRatios().size() == 3 && grown.DwindleRatios()[0] == ratios[0] &&
+            grown.DwindleRatios()[1] == ratios[1] &&
+            grown.Validate(DesktopMonitorKey{}, L"remembered geometry", nullptr, false),
+        "an opened window gets a new split; the others stay");
+  std::printf("Passed %d remembered geometry checks.\n", checks);
+}
+
 static void RunBspLayoutTests() {
   g_settings = SettingsState{};
   int checks = 0;
@@ -2255,6 +2328,24 @@ static void RunBspLayoutTests() {
   cycled.SetLayout(TileLayout::Monocle);
   cycled.SetLayout(TileLayout::Bsp);
   check(same(frames(cycled, {a, b, c}), frames(dragged, {a, b, c})), "switching away and back keeps the tree");
+  Workspace closedAway = dragged;
+  closedAway.SetLayout(TileLayout::Floating);
+  closedAway.Forget(c);
+  closedAway.SetLayout(TileLayout::Bsp);
+  check(same(frames(closedAway, {a, b}), {{0, 0, 1300, 900}, {1300, 0, 1600, 900}}) && valid(closedAway),
+        "a window closed meanwhile gives its sibling its space, and the other splits stay");
+  Workspace openedAway = dragged;
+  openedAway.SetLayout(TileLayout::Monocle);
+  admit(openedAway, d);
+  openedAway.SetLayout(TileLayout::Bsp);
+  check(same(frames(openedAway, {a, b}), frames(dragged, {a, b})) && valid(openedAway),
+        "a window opened meanwhile splits the largest tile, and the other splits stay");
+  Workspace reorderedAway = dragged;
+  reorderedAway.SetLayout(TileLayout::Columns);
+  reorderedAway.SwapTiled(a, b);
+  reorderedAway.SetLayout(TileLayout::Bsp);
+  check(!same(frames(reorderedAway, {b}), frames(dragged, {b})) && valid(reorderedAway),
+        "windows reordered meanwhile get a fresh tree");
 
   // Adaptive splits (Adaptive Split Depth) move only as far as minimums need,
   // within the adaptive range; the saved ratio stays.
@@ -2848,6 +2939,7 @@ static void RunNearestInDirectionTests() {
 int main() {
   RunNearestInDirectionTests();
   RunOverlayGeometryTests();
+  RunRememberedGeometryTests();
   RunBspLayoutTests();
   RunBspPropertyTests();
   RunBspArrivalTileTests();

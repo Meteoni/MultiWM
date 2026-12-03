@@ -659,11 +659,12 @@ class Workspace {
   std::vector<DwindlePush> dwindlePushes_;
   BspTree bspTree_;
 
-  // Active slot geometry is remembered per layout family. This makes Monocle
-  // and ordinary layout cycling presentation-like with respect to the previous
-  // tiling geometry: switching away and back restores the exact weights/ratios
-  // when the active window order is unchanged. Membership/order changes make the
-  // remembered snapshot ineligible rather than trying to reinterpret old slots.
+  // Active slot geometry is remembered per layout family. This makes Monocle,
+  // the Floating layout and ordinary layout cycling presentation-like with
+  // respect to the previous tiling geometry: switching away and back restores
+  // the weights/ratios. Windows that closed or arrived meanwhile are fitted in
+  // (RefitRememberedWeights); a reordering makes the snapshot ineligible, since
+  // the slots no longer belong to the same windows.
   struct RememberedGeometry {
     std::vector<HWND> order;
     std::vector<double> weights;
@@ -672,10 +673,16 @@ class Workspace {
   // Where the current layout family's geometry is remembered, or nullptr for
   // Monocle and Floating.
   RememberedGeometry* RememberedGeometryForCurrentLayout();
+  // `remembered`'s weights fitted to the tiled windows: a window that left
+  // loses its slot's weight, as suspending it would, and one that arrived gets
+  // a new slot's weight where it now is. None when they have no window in
+  // common, or the windows they share were reordered.
+  std::optional<std::vector<double>> RefitRememberedWeights(const RememberedGeometry& remembered) const;
   RememberedGeometry rememberedMasterStack_;
   RememberedGeometry rememberedGrid_;
   RememberedGeometry rememberedDwindle_;
-  // BSP's tree, kept on the same terms: reused when the tiled order is unchanged.
+  // BSP's tree, kept on the same terms: SyncBspTree removes the leaves of
+  // windows that left and splits the largest leaf for each that arrived.
   struct RememberedBsp {
     std::vector<HWND> order;
     BspTree tree;

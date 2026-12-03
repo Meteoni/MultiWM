@@ -1155,19 +1155,64 @@ void Workspace::RememberCurrentLayoutGeometry() {
   }
 }
 
+// True when `remembered` and `current` have windows in common, in the same
+// order in each: only windows that left or arrived tell them apart.
+static bool KeepsSharedOrder(const std::vector<HWND>& remembered, const std::vector<HWND>& current) {
+  std::vector<HWND> shared;
+  for (HWND hwnd : remembered) {
+    if (ContainsWindow(current, hwnd)) shared.push_back(hwnd);
+  }
+  if (shared.empty()) return false;
+  size_t next = 0;
+  for (HWND hwnd : current) {
+    if (!ContainsWindow(remembered, hwnd)) continue;
+    if (next >= shared.size() || shared[next] != hwnd) return false;
+    ++next;
+  }
+  return next == shared.size();
+}
+
+std::optional<std::vector<double>> Workspace::RefitRememberedWeights(const RememberedGeometry& remembered) const {
+  if (!KeepsSharedOrder(remembered.order, windows_)) return std::nullopt;
+  const bool masterStack = IsMasterStackLayout(layout_);
+  std::vector<HWND> order = remembered.order;
+  std::vector<double> weights = remembered.weights;
+  // Windows that left, as RemoveActiveAt drops their slots. A departed master's
+  // successor gives up its stack weight to become master.
+  for (size_t i = order.size(); i-- > 0;) {
+    if (ContainsWindow(windows_, order[i])) continue;
+    const size_t weightIndex = masterStack && i > 0 ? i - 1 : i;
+    if (weightIndex < weights.size()) weights.erase(weights.begin() + weightIndex);
+    order.erase(order.begin() + i);
+  }
+  // `order` is now in the tiled order with gaps; each gap is a window that
+  // arrived. A new master pushes the old one into the stack at its front.
+  for (size_t i = 0; i < windows_.size(); ++i) {
+    if (i < order.size() && order[i] == windows_[i]) continue;
+    if (!(masterStack && order.empty())) {
+      const size_t weightIndex = masterStack && i > 0 ? i - 1 : i;
+      weights.insert(weights.begin() + std::min(weightIndex, weights.size()), NewSlotWeight(weightIndex));
+    }
+    order.insert(order.begin() + i, windows_[i]);
+  }
+  if (weights.size() != ExpectedWeightCount()) return std::nullopt;
+  return weights;
+}
+
 void Workspace::RestoreRememberedLayoutGeometry() {
   RuntimeLifecycle::AssertWmThread(L"Workspace::RestoreRememberedLayoutGeometry");
   if (layout_ == TileLayout::Bsp) {
     // SyncLayoutState then drops leaves of windows that left meanwhile and adds
     // ones for windows that arrived.
-    bspTree_ = rememberedBsp_.order == windows_ ? rememberedBsp_.tree : BspTree{};
+    bspTree_ = KeepsSharedOrder(rememberedBsp_.order, windows_) ? rememberedBsp_.tree : BspTree{};
     return;
   }
   const RememberedGeometry* remembered = RememberedGeometryForCurrentLayout();
   if (!remembered) return;
   std::vector<double>& weights = *CurrentLayoutWeights();
-  if (remembered->order == windows_ && remembered->weights.size() == ExpectedWeightCount()) {
-    weights = remembered->weights;
+  std::optional<std::vector<double>> refitted = RefitRememberedWeights(*remembered);
+  if (refitted) {
+    weights = std::move(*refitted);
   } else {
     weights.clear();
   }
