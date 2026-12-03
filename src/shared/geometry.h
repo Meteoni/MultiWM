@@ -143,6 +143,9 @@ struct TrackingDefaults {
   POINT maximum;
 };
 
+// The minimum the companion's Disable Minimum Size gives a window: none.
+inline constexpr POINT kUnrestrictedMinimumTrackSize{1, 1};
+
 inline TrackingDefaults DefaultTrackingLimits(UINT windowDpi) {
   const UINT dpi = windowDpi ? windowDpi : 96;
   const LONG minWidth = std::max<LONG>(1, GetSystemMetricsForDpi(SM_CXMINTRACK, dpi));
@@ -152,10 +155,29 @@ inline TrackingDefaults DefaultTrackingLimits(UINT windowDpi) {
            std::max<LONG>(minHeight, GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi))}};
 }
 
+// `reply` with its minimum raised to `systemMinimum`: what Windows enforces when
+// the app resizes a window with a caption itself (SetWindowPos without
+// SWP_NOSENDCHANGING), whatever it replies; measured, a 1×1 reply still leaves
+// it at the system minimum. The companion predicts such resizes, so it raises
+// the reply before TrackingLimitsToFrame (a window without a caption has a
+// smaller floor of its own; raising it too is the companion's cautious choice).
+inline MINMAXINFO WithSystemMinimumFloor(MINMAXINFO reply, POINT systemMinimum) {
+  reply.ptMinTrackSize.x = std::max(reply.ptMinTrackSize.x, systemMinimum.x);
+  reply.ptMinTrackSize.y = std::max(reply.ptMinTrackSize.y, systemMinimum.y);
+  return reply;
+}
+
 // Convert an application's WM_GETMINMAXINFO reply and the supplied defaults
 // from window-DPI units to physical frame sizes. Decoration spans are already
 // physical. Callers obtain the metrics and send the message using their own
 // timeout/reentrancy policy; both DPIs must be nonzero.
+//
+// The app's minimum is taken as it is, per axis. MultiWM places windows with
+// SWP_NOSENDCHANGING, which skips Windows' own clamp, so the app's minimum is
+// the only one its placements meet (measured: any reply, down to 1×1). An app
+// that leaves the reply alone reports `systemMinimum`, which the query is seeded
+// with; a nonpositive one counts as that too. To predict the app's own resize
+// instead, raise the reply first (WithSystemMinimumFloor).
 inline FrameLimits TrackingLimitsToFrame(
     const MINMAXINFO& reply, POINT systemMinimum, POINT systemMaximum,
     UINT windowDpi, UINT physicalDpi, LONG decorationWidth, LONG decorationHeight) {
@@ -163,10 +185,10 @@ inline FrameLimits TrackingLimitsToFrame(
     return MulDiv(windowUnits, static_cast<int>(physicalDpi), static_cast<int>(windowDpi));
   };
   FrameLimits frame;
-  frame.minWidth = std::max<LONG>(
-      1, toPhysical(std::max(systemMinimum.x, reply.ptMinTrackSize.x)) - decorationWidth);
-  frame.minHeight = std::max<LONG>(
-      1, toPhysical(std::max(systemMinimum.y, reply.ptMinTrackSize.y)) - decorationHeight);
+  const LONG minimumWidth = reply.ptMinTrackSize.x > 0 ? reply.ptMinTrackSize.x : systemMinimum.x;
+  const LONG minimumHeight = reply.ptMinTrackSize.y > 0 ? reply.ptMinTrackSize.y : systemMinimum.y;
+  frame.minWidth = std::max<LONG>(1, toPhysical(minimumWidth) - decorationWidth);
+  frame.minHeight = std::max<LONG>(1, toPhysical(minimumHeight) - decorationHeight);
   // Identify an explicit maximum in the window's units, before scaling.
   if (reply.ptMaxTrackSize.x < systemMaximum.x) {
     frame.maxWidth = std::max<LONG>(frame.minWidth, toPhysical(reply.ptMaxTrackSize.x) - decorationWidth);

@@ -194,6 +194,7 @@ static void SteerHeldWindow(HWND hwnd, UINT message, LPARAM lparam) {
 // thread) before any native probe.
 static BOOL ShowWithHint(NtUserShowWindow_t show, HWND hwnd, int command, const char* path,
                          const char* restorePath) {
+  if (!g_minimumSizeMatches.empty() && command != SW_HIDE && !IsWindowVisible(hwnd)) AttachMinimumSizeOverride(hwnd);
   if (PrepareRestorePlacement(hwnd, command, restorePath)) {
     PlacementScope placing;
     return show(hwnd, command);
@@ -284,6 +285,7 @@ static BOOL WINAPI SetWindowPosHook(HWND hwnd, HWND after, int x, int y, int cx,
   if (g_placing || !hwnd || !NeedsPositionHint(hwnd, flags) || RejectStructurally(hwnd)) {
     return g_unhookedSetWindowPos(hwnd, after, x, y, cx, cy, flags);
   }
+  AttachMinimumSizeOverride(hwnd);
   BOOL result = FALSE;
   std::optional<RECT> holdAt;
   RECT appRect{};
@@ -303,6 +305,7 @@ static HDWP WINAPI DeferWindowPosHook(
   if (g_placing || !batch || !hwnd || !NeedsPositionHint(hwnd, flags) || RejectStructurally(hwnd)) {
     return g_unhookedDeferWindowPos(batch, hwnd, after, x, y, cx, cy, flags);
   }
+  AttachMinimumSizeOverride(hwnd);
   PlacementScope placing;
   WINDOWPOS position{hwnd, after, x, y, cx, cy, flags};
   RECT appRect{};
@@ -316,6 +319,7 @@ static HDWP WINAPI DeferWindowPosHook(
 static BOOL WINAPI SetWindowPlacementHook(HWND hwnd, const WINDOWPLACEMENT* placement) {
   if (!g_placing && hwnd && placement && placement->length == sizeof(*placement) &&
       (IsIconic(hwnd) || IsZoomed(hwnd))) {
+    AttachMinimumSizeOverride(hwnd);
     PlacementScope placing;
     WINDOWPLACEMENT adjusted = *placement;
     if (AdjustRestorePlacement(hwnd, &adjusted, "SetWindowPlacement restore")) {
@@ -328,6 +332,7 @@ static BOOL WINAPI SetWindowPlacementHook(HWND hwnd, const WINDOWPLACEMENT* plac
       IsWindowVisible(hwnd) || RejectStructurally(hwnd)) {
     return g_unhookedSetWindowPlacement(hwnd, placement);
   }
+  AttachMinimumSizeOverride(hwnd);
   std::optional<RECT> holdAt;
   RECT appRect{};
   BOOL result = FALSE;
@@ -375,6 +380,7 @@ static HWND WINAPI CreateWindowExWHook(DWORD exStyle, LPCWSTR className, LPCWSTR
                                        LPVOID param) {
   const HWND hwnd = g_unhookedCreateWindowExW(exStyle, className, windowName, style, x, y, width, height, parent,
                                               menu, instance, param);
+  if (style & WS_THICKFRAME) AttachMinimumSizeOverride(hwnd);
   PlaceIfCreatedVisible(hwnd, style, className);
   return hwnd;
 }
@@ -384,6 +390,7 @@ static HWND WINAPI CreateWindowExAHook(DWORD exStyle, LPCSTR className, LPCSTR w
                                        LPVOID param) {
   const HWND hwnd = g_unhookedCreateWindowExA(exStyle, className, windowName, style, x, y, width, height, parent,
                                               menu, instance, param);
+  if (style & WS_THICKFRAME) AttachMinimumSizeOverride(hwnd);
   PlaceIfCreatedVisible(hwnd, style);
   return hwnd;
 }

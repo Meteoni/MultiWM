@@ -2114,6 +2114,29 @@ static void RunMaximumSizeTests() {
   auto loose = plan(TileLayout::Columns, {capped(800, 1200), free});
   check(same(loose[0], {0, 0, 600, 1000}), "a maximum at least as large as the cell changes nothing");
 
+  // A size-limit reply is taken as the app gives it: MultiWM's placements skip
+  // Windows' clamp. Same DPI and no decoration, so units are equal.
+  const POINT systemMinimum{258, 71};
+  const POINT systemMaximum{4000, 3000};
+  auto frameOf = [&](POINT minimum) {
+    MINMAXINFO reply{};
+    reply.ptMinTrackSize = minimum;
+    reply.ptMaxTrackSize = systemMaximum;
+    return SharedGeometry::TrackingLimitsToFrame(reply, systemMinimum, systemMaximum, 96, 96, 0, 0);
+  };
+  check(frameOf(systemMinimum).minWidth == 258 && frameOf(systemMinimum).minHeight == 71,
+        "an untouched reply keeps the system minimum it was seeded with");
+  check(frameOf({1, 1}).minWidth == 1 && frameOf({1, 1}).minHeight == 1, "a 1x1 reply allows any size");
+  check(frameOf({100, 40}).minWidth == 100 && frameOf({100, 40}).minHeight == 40,
+        "a reply below the system minimum is taken as it is");
+  check(frameOf({0, -5}).minWidth == 258 && frameOf({0, -5}).minHeight == 71,
+        "a nonpositive reply counts as the system minimum");
+  MINMAXINFO small{};
+  small.ptMinTrackSize = {100, 40};
+  const MINMAXINFO floored = SharedGeometry::WithSystemMinimumFloor(small, systemMinimum);
+  check(floored.ptMinTrackSize.x == 258 && floored.ptMinTrackSize.y == 71,
+        "predicting an app's own resize raises the reply to the system minimum");
+
   std::printf("Passed %d maximum size checks.\n", checks);
 }
 

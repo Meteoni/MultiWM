@@ -145,8 +145,10 @@ static std::optional<SharedGeometry::FrameLimits> QueryFrameLimits(HWND hwnd, UI
       (GetWindowLongPtrW(hwnd, GWL_STYLE) & (WS_MINIMIZE | WS_MAXIMIZE)) != showState) {
     return std::nullopt;
   }
-  return SharedGeometry::TrackingLimitsToFrame(limits, defaults.minimum, defaults.maximum,
-      windowDpi, dpi, margins.left + margins.right, margins.top + margins.bottom);
+  // The companion's hint rewrites the app's own resize, which Windows clamps
+  // to the system minimum: predict that, not MultiWM's own placement.
+  return SharedGeometry::TrackingLimitsToFrame(SharedGeometry::WithSystemMinimumFloor(limits, defaults.minimum),
+      defaults.minimum, defaults.maximum, windowDpi, dpi, margins.left + margins.right, margins.top + margins.bottom);
 }
 
 // One axis of FitSlotToLimits. `start`/`end` are the slot's edges, `areaStart`/

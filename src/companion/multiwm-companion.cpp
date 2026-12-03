@@ -21,7 +21,7 @@
 // @exclude         GameBarPresenceWriter.exe
 // @exclude         backgroundTaskHost.exe
 // @exclude         SecurityHealthSystray.exe
-// @compilerOptions -ldwmapi
+// @compilerOptions -ldwmapi -lcomctl32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -40,13 +40,14 @@ it, the window opens in its tile directly.
   don't fit) open where they'll float.
 - If a guess turns out wrong (say the app resizes itself right after opening),
   MultiWM moves the window as usual.
+- Optional **Disable Minimum Size for Windows** to let resizable windows shrink further
+  (excluding Avalonia windows).
 
-Dialogs, tool windows, excluded windows, and windows that open maximized or
-fullscreen are left alone.
+Placement leaves dialogs, tool windows, excluded windows, and windows that
+open maximized or fullscreen alone.
 
 ## Requirements
-- MultiWM installed and running, in Automatic mode. In Manual mode this mod does
-  nothing.
+- Placement needs MultiWM running in Automatic mode.
 - A matching MultiWM release (see the version chart below). Try to update MultiWM
   and the companion together: mismatched versions may give no hints.
 
@@ -66,11 +67,35 @@ Enable logging for this mod in Windhawk to see each placement decision.
 */
 // ==/WindhawkModReadme==
 
+// ==WindhawkModSettings==
+/*
+- minimumSizeMode: opt_in
+  $name: Disable Minimum Size for Windows
+  $options:
+    - opt_in: Opt-In
+    - opt_out: Opt-Out
+  $description: Opt-In overrides matching windows only. Opt-Out overrides eligible windows except matches.
+- minimumSizeWindows:
+    - - Match:
+          - Process: ""
+            $name: App File Name
+            $description: Required. Enter an executable name, such as notepad.exe.
+          - Class: ""
+            $name: Window Class
+            #! $hideIf: {Process: ""}
+            $description: Leave blank to match any class in the app.
+        $name: Match
+  $name: Window List
+  $description: Leave empty to turn off the override.
+*/
+// ==/WindhawkModSettings==
+
 // Like src/multiwm/multiwm.cpp, the headers below are chapters of this one file, pasted
 // in order by WHAM into output/companion/multiwm-companion.wh.cpp. This mod runs inside
 // every application, so it stays small: one decision per window as it is shown.
 
 #include <windows.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <windhawk_utils.h>
 
@@ -78,8 +103,11 @@ Enable logging for this mod in Windhawk to see each placement decision.
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Shared with MultiWM (src/multiwm/multiwm.cpp): rule matching and the snapshot ABI.
@@ -91,13 +119,25 @@ Enable logging for this mod in Windhawk to see each placement decision.
 #include "snapshot_reader.h"
 #include "placement.h"
 #include "restoration.h"
+#include "minimum_size.h"
 #include "show_hooks.h"
 
 BOOL Wh_ModInit() {
+  Companion::LoadMinimumSizeSettings();
   if (!Companion::InstallShowHooks()) Wh_Log(L"Some show hooks could not be installed");
   return TRUE;
 }
 
+void Wh_ModAfterInit() {
+  if (!Companion::g_minimumSizeMatches.empty()) EnumWindows(Companion::AttachExistingMinimumSizeOverride, 0);
+}
+
+BOOL Wh_ModSettingsChanged(BOOL* reload) {
+  *reload = TRUE;
+  return TRUE;
+}
+
 void Wh_ModUninit() {
+  Companion::DetachMinimumSizeOverrides();
   Companion::CloseSnapshotReader();
 }

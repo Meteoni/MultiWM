@@ -34,7 +34,7 @@ foreach ($name in $suites) {
     '-DWINVER=0x0A00', '-D_WIN32_WINNT=0x0A00', '-D_WIN32_IE=0x0A00',
     '-DNTDDI_VERSION=0x0A000008', '-D__USE_MINGW_ANSI_STDIO=0', '-DWH_MOD', '-DWH_EDITING',
     '-include', $apiHeader, $source, '-lole32', '-loleaut32', '-luuid', '-ldwmapi',
-    '-lversion', '-lgdi32', '-ladvapi32', '-static', '-o', $executable
+    '-lversion', '-lgdi32', '-ladvapi32', '-lcomctl32', '-static', '-o', $executable
   )
   & $compilerPath @compilerArguments
   if ($LASTEXITCODE -ne 0) {

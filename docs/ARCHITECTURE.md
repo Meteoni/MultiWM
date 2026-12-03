@@ -86,6 +86,20 @@ becomes `output/companion/multiwm-companion.wh.cpp`. That mod is loaded into eve
 application and predicts placement before a new window is shown or a known tiled
 window is restored.
 
+It can also lower a window's minimum size (`src/companion/minimum_size.h`, the
+"Disable Minimum Size for Windows" setting), which only it can do: the minimum is
+the app's own reply to `WM_GETMINMAXINFO`, so it is changed inside the app, by
+subclassing matching resizable windows, never in MultiWM's solver. MultiWM then
+reads the lower minimum through its usual size-limit query. This works without
+MultiWM and in either mode.
+
+The two mods read a minimum differently on purpose. MultiWM places windows with
+`SWP_NOSENDCHANGING`, which skips Windows' own size clamp, so it takes the app's
+reply as it is (`SharedGeometry::TrackingLimitsToFrame`). The companion's hint
+rewrites the app's own resize, which Windows clamps to the system minimum for a
+window with a caption whatever the app replies, so it raises the reply to that
+first (`SharedGeometry::WithSystemMinimumFloor`). Both were measured on Windows 11.
+
 Data flows one way. Between messages, the WM thread
 (`CompanionSnapshot::PublishIfChanged`) checks repository revision, mode, desktop,
 display changes and effective overflow routing. Changed inputs rebuild a snapshot;

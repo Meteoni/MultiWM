@@ -107,6 +107,59 @@ int main() {
   const HWND hwnd = CreateWindowExW(0, windowClass.lpszClassName, L"Companion test", WS_OVERLAPPEDWINDOW,
                                     100, 100, 800, 600, nullptr, nullptr, windowClass.hInstance, &limits);
   check(hwnd != nullptr, "create test-owned hidden window");
+  {
+    Companion::LoadMinimumSizeSettings();
+    check(Companion::g_minimumSizeOptIn, "a missing list mode defaults to opt-in");
+    auto minimumTrackSizeOverridden = [&] {
+      MINMAXINFO reply{};
+      SendMessageW(hwnd, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&reply));
+      check(reply.ptMaxTrackSize.x == limits.maximum.x && reply.ptMaxTrackSize.y == limits.maximum.y,
+            "minimum-size settings preserve the application's maximum");
+      return reply.ptMinTrackSize.x == 1 && reply.ptMinTrackSize.y == 1;
+    };
+    Companion::AttachMinimumSizeOverride(hwnd);
+    check(!minimumTrackSizeOverridden(), "the default empty opt-in list disables the override");
+    Companion::g_minimumSizeOptIn = false;
+    Companion::AttachMinimumSizeOverride(hwnd);
+    check(!minimumTrackSizeOverridden(), "an empty opt-out list disables the override");
+
+    Companion::g_minimumSizeOptIn = true;
+    auto& match = Companion::g_minimumSizeMatches.emplace_back();
+    std::wstring process = Companion::CurrentProcessName(hwnd);
+    if (process.ends_with(L".exe")) process.resize(process.size() - 4);
+    match.process.values = {process};
+    match.windowClass.values = {L"different-class"};
+    Companion::AttachMinimumSizeOverride(hwnd);
+    check(!minimumTrackSizeOverridden(), "opt-in keeps the minimum when the class does not match");
+    match.windowClass.values = {L"multiwmcompaniontest"};
+    Companion::AttachMinimumSizeOverride(hwnd);
+    check(!minimumTrackSizeOverridden(), "each class is decided once, until the match list changes");
+    Companion::ForgetMinimumSizeDecisions();  // As a settings reload does.
+    Companion::AttachMinimumSizeOverride(hwnd);
+    check(minimumTrackSizeOverridden(), "opt-in matches the executable stem and ignores class case");
+    // Windows clamps the app's own resize of a captioned window to the system
+    // minimum whatever it replies, so the companion predicts that. MultiWM's
+    // own placements skip the clamp and take the 1×1 reply as it is.
+    const UINT testDpi = GetDpiForWindow(hwnd);
+    const auto frame = Companion::QueryFrameLimits(hwnd, testDpi, {});
+    const auto systemMinimum = SharedGeometry::DefaultTrackingLimits(testDpi).minimum;
+    check(frame && frame->minWidth == systemMinimum.x && frame->minHeight == systemMinimum.y,
+          "the companion predicts the system minimum the app's own resize is clamped to");
+    Companion::DetachMinimumSizeOverrides();
+    check(!minimumTrackSizeOverridden(), "detaching restores the native reply");
+
+    Companion::g_minimumSizeOptIn = false;
+    match.windowClass.values.clear();
+    Companion::AttachMinimumSizeOverride(hwnd);
+    check(!minimumTrackSizeOverridden(), "opt-out keeps the minimum for an app-wide match");
+    match.windowClass.values = {L"different-class"};
+    Companion::ForgetMinimumSizeDecisions();
+    Companion::AttachMinimumSizeOverride(hwnd);
+    check(minimumTrackSizeOverridden(), "opt-out removes the minimum for a nonmatching window");
+    Companion::DetachMinimumSizeOverrides();
+    Companion::g_minimumSizeMatches.clear();
+    Companion::g_minimumSizeOptIn = true;
+  }
   limits.probes = 0;
   Companion::g_unhookedSetWindowPos = RecordPosition;
   // The companion's own moves use the public SetWindowPos; record them the same way.
