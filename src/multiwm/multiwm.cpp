@@ -55,6 +55,9 @@ floating a window (Alt+F), and switching between Automatic and Manual management
 If another program already uses one of these shortcuts, a toast names it. A hotkey that can't act,
 such as promoting the first window, says why in a toast.
 
+Turn on **Arrow Key Shortcuts** under Hotkeys to focus (Alt+Arrow), move (Alt+Shift+Arrow) and resize (Alt+Shift+Win+Arrow)
+windows by where they are on screen, tiled or floating. They are off by default because Alt+Left and Alt+Right are Back and Forward in browsers.
+
 A small tray indicator shows the active workspace layout and provides quick access to layouts and management mode.
 
 ## Contributing
@@ -80,13 +83,11 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
       - automatic: Automatic
   - AutomaticNewWindowPosition: last_slot
     $name: Automatic Window Insertion Position
-    $description: Where new or moved windows are tiled in Automatic mode.
     $options:
       - last_slot: Last slot / Biggest tile (BSP)
       - after_focused: After focused / Focused tile (BSP)
   - TrayClickAction: cycle_layout
     $name: Tray Icon Click
-    $description: Action when the tray icon is left-clicked.
     $options:
       - cycle_layout: Switch layout
       - context_menu: Open context menu
@@ -107,7 +108,6 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
       - floating: Floating (No tiling)
   - LayoutCycle: [master_stack, master_stack_h, dwindle, columns, rows, monocle, floating, bsp]
     $name: Layout Cycle
-    $description: Layouts used by Cycle Layout, in this order.
     $options:
       - master_stack: Master + Stack (Vertical)
       - master_stack_h: Master + Stack (Horizontal)
@@ -168,7 +168,6 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
         - new_desktop: New desktop after current
     - TryOtherMonitors: false
       $name: Try Other Monitors First
-      $description: Try another monitor before floating or changing desktop.
     - MonitorLimits:
       - - Monitor: disabled
           $name: Monitor
@@ -194,7 +193,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     $name: Window Gap (DPI-scaled pixels)
     #! $min: 0
     #! $max: 100
-    $description: Space between tiled windows (0-100).
+    $description: 0-100.
   - WorkspaceInsets: "6, 6, 6, 6"
     $name: Insets (DPI-scaled pixels)
     $description: Space at the left, top, right and bottom edges (0-500 each).
@@ -228,7 +227,6 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
   - FlyoutPosition: top
     $name: Toast Position
     #! $showIf: {ShowToasts: true}
-    $description: Show messages at the top or bottom of the active monitor.
     $options:
       - top: Top
       - bottom: Bottom
@@ -257,12 +255,12 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
       $name: Outline Width (DPI-scaled pixels)
       #! $min: 1
       #! $max: 20
-      $description: Thickness of the outline (1-20).
+      $description: 1-20.
     - OutlineCornerRadius: 8
       $name: Outline Corner Radius (DPI-scaled pixels)
       #! $min: 0
       #! $max: 32
-      $description: Corner radius (0-32). Set to 0 for square corners.
+      $description: 0-32.
     - AppIconSize: 32
       $name: App Icon Size (DPI-scaled pixels)
       #! $min: 0
@@ -306,45 +304,93 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
       - ctrl+shift: Ctrl + Shift
   - TileKey: "T"
     $name: Tile Workspace
-    $description: Arrange windows on the current monitor. Blank disables this shortcut. Examples include T, Space, or F5.
+    $description: Arrange windows on the current monitor. Examples include T, Space, or F5.
   - LayoutKey: "L"
     $name: Cycle Layout
-    $description: Switch to the next layout. Blank disables this shortcut.
   - SwapMasterKey: "M"
     $name: Set Master Window
-    $description: Make the focused window the main window. In BSP, swap it with the largest window. Blank disables this shortcut.
+    $description: Make the focused window the main window. In BSP, swap it with the largest window.
   - PromoteWindowKey: ","
     $name: Promote Focused Window
-    $description: Move the focused window one place earlier. In BSP, rotate its split counter-clockwise. Blank disables this shortcut.
+    $description: Move the focused window one place earlier. In BSP, rotate its split counter-clockwise.
   - DemoteWindowKey: "."
     $name: Demote Focused Window
-    $description: Move the focused window one place later. In BSP, rotate its split clockwise. Blank disables this shortcut.
+    $description: Move the focused window one place later. In BSP, rotate its split clockwise.
   - ManagementModeToggleKey: "R"
     $name: Toggle Window Management Mode
-    $description: Switch between Automatic and Manual mode. Blank disables this shortcut.
   - FloatFocusedKey: "F"
     $name: Float Focused Window
-    $description: Remove the focused window from tiling. Blank disables this shortcut.
+  - CloseWindowKey: ""
+    $name: Close Focused Window
+    $description: Close the focused window, as Alt+F4 does; the app may still ask to save. Off by default, since Office uses Alt+Q for Search. Examples include Q, W, or F4.
   - WindowSize:
     - GrowKey: "="
       $name: Grow Focused Window
-      $description: Make the focused window larger by one step. Hold to repeat. Blank disables this shortcut.
+      $description: Hold to repeat.
     - ShrinkKey: "-"
       $name: Shrink Focused Window
-      $description: Make the focused window smaller by one step. Hold to repeat. Blank disables this shortcut.
+      $description: Hold to repeat.
     - ResetKey: "0"
       $name: Reset Focused Window Size
-      $description: Return the focused window to its default size. Floating windows are also centered. Blank disables this shortcut.
+      $description: Return the focused window to its default size. Floating windows are also centered.
     - StepPercent: 5
       $name: Step Size (%)
       #! $min: 1
       #! $max: 50
       $description: Size change per step, as a percentage of the work area.
     $name: Window Size
+  - ArrowKeys:
+    - Enabled: false
+      $name: Arrow Key Shortcuts
+      $description: Focus, move and resize windows with the arrow keys. Note that Alt+Left and Alt+Right are Back and Forward in browsers.
+    - FocusModifier: alt
+      $name: Focus
+      #! $showIf: {Enabled: true}
+      $options:
+        - "off": "Off"
+        - alt: Alt
+        - ctrl: Ctrl
+        - alt+shift: Alt + Shift
+        - ctrl+alt: Ctrl + Alt
+        - ctrl+shift: Ctrl + Shift
+        - alt+win: Alt + Win
+        - alt+shift+win: Alt + Shift + Win
+        - ctrl+alt+shift: Ctrl + Alt + Shift
+    - MoveModifier: alt+shift
+      $name: Move
+      #! $showIf: {Enabled: true}
+      $description: Hold these keys and press an arrow to move the focused window. A tiled window swaps with the next window that way.
+      $options:
+        - "off": "Off"
+        - alt: Alt
+        - ctrl: Ctrl
+        - alt+shift: Alt + Shift
+        - ctrl+alt: Ctrl + Alt
+        - ctrl+shift: Ctrl + Shift
+        - alt+win: Alt + Win
+        - alt+shift+win: Alt + Shift + Win
+        - ctrl+alt+shift: Ctrl + Alt + Shift
+    - ResizeModifier: alt+shift+win
+      $name: Resize
+      #! $showIf: {Enabled: true}
+      $description: Hold these keys and press an arrow to resize the focused window. Right and Down make it bigger; Left and Up make it smaller.
+      $options:
+        - "off": "Off"
+        - alt: Alt
+        - ctrl: Ctrl
+        - alt+shift: Alt + Shift
+        - ctrl+alt: Ctrl + Alt
+        - ctrl+shift: Ctrl + Shift
+        - alt+win: Alt + Win
+        - alt+shift+win: Alt + Shift + Win
+        - ctrl+alt+shift: Ctrl + Alt + Shift
+    $name: Arrow Keys
+    $description: Moves and resizes use the Step Size under Window Size.
   - DiagnosticDumpKey: ""
     $name: Write Diagnostic Report
-    $description: Save a diagnostic report to the Output Directory. Blank disables this shortcut.
+    $description: Saved to the Output Directory.
   $name: Hotkeys
+  $description: Blank disables a shortcut.
 
 - diagnostics:
   - DiagnosticsOutputPath: ""
@@ -356,7 +402,6 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 - windowBehavior:
   - MouseMoveBehavior: float
     $name: Tiled Window Drag Action
-    $description: What happens when you drag a tiled window.
     $options:
       - float: Float moved window
       - swap: Swap with tiled window under pointer
@@ -423,16 +468,16 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
         - Properties:
             - Exclude: false
               $name: Exclude
-              $description: Don't manage the window.
             - AlwaysFloat: false
               $name: Always Float
-              $description: Never tile the window, even with Tile Workspace.
             - DragMovesOwner: false
               $name: Drag Moves Its Owner
-              $description: Dragging this helper window moves the window that owns it.
             - KeepOnTop: false
               $name: Keep on Top
-              $description: Show the window above others. Undone when it stops matching, unless the app set it.
+            - LeaveArrowKeysToApp: false
+              $name: Leave Arrow Keys to App
+            - LeaveCloseKeyToApp: false
+              $name: Leave Close Key to App
             - FloatingSize: ""
               $name: Floating Size
               $description: 'The size MultiWM uses when it centers the window as floating: width, height in DPI-scaled pixels, "App" for its own size, or "Workspace". Blank leaves it unset.'
@@ -450,7 +495,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
               $description: Move runs only on the first, for new windows. The first also covers windows already open when MultiWM starts or its settings change.
             - RunOnce: true
               $name: Run Once per Window
-              $description: Run the rule's actions once per window. Editing the rule lets them run again.
+              $description: Editing the rule lets them run again.
             - Commands:
                 - - Action: none
                     $name: Action
@@ -490,9 +535,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
                     #! $showIf: {Action: move}
                     $description: Switch to the window's desktop after moving it.
               $name: Commands
-              $description: Run in order.
           $name: Actions
-          $description: Run on the events below.
     $name: Rules
   $name: Window Rules
   $description: For each property, and for Float or Tile, the first matching rule wins.
@@ -576,7 +619,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     $name: Window Change Delay (ms)
     #! $min: 20
     #! $max: 2000
-    $description: Wait this long before handling window changes (20-2000 ms).
+    $description: 20-2000.
   - SlowApplicationDelayMs: 250
     $name: New Window Retry Delay (ms)
     #! $min: 0

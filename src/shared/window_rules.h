@@ -34,6 +34,8 @@ enum class WindowRuleTreatment {
   Tile,
   Maximize,
   MakeMaster,
+  LeaveArrowKeysToApp,
+  LeaveCloseKeyToApp,
 };
 
 // The events a rule's actions run on, as bits.
@@ -113,6 +115,8 @@ inline constexpr WindowRuleCommandInfo kWindowRuleCommands[] = {
     {WindowRuleTreatment::Tile, L"tile", false, false, true},
     {WindowRuleTreatment::Maximize, L"maximize", false, false, true},
     {WindowRuleTreatment::MakeMaster, L"make_master", false, false, true},
+    {WindowRuleTreatment::LeaveArrowKeysToApp, L"LeaveArrowKeysToApp", true, false, false},
+    {WindowRuleTreatment::LeaveCloseKeyToApp, L"LeaveCloseKeyToApp", true, false, false},
 };
 static_assert([] {
   for (size_t i = 0; i < std::size(kWindowRuleCommands); ++i) {

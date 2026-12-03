@@ -176,6 +176,19 @@ static bool PlaceFloatingWindowByHint(
   return PlaceFloatingWindow(workspace, hwnd, targetDpi, target, placement->moveOnly);
 }
 
+// A floating window's span after one grow (`direction` > 0) or shrink step of
+// the step percentage of `areaSpan`. It stays within the window's `minimum` and
+// `maximum` (0: none), at least `smallest` and at most `areaSpan`, and never
+// moves further outside them.
+static LONG StepFloatingSpan(LONG span, LONG areaSpan, LONG minimum, LONG maximum, LONG smallest, int direction) {
+  const LONG step = std::max<LONG>(1, MulDiv(areaSpan, static_cast<int>(g_settings.resizeStepPercent), 100));
+  const LONG lowest = std::max(smallest, minimum);
+  LONG highest = areaSpan;
+  if (maximum > 0) highest = std::min(highest, maximum);
+  return direction > 0 ? std::max(span, std::min(span + step, highest))
+                       : std::min(span, std::max(span - step, lowest));
+}
+
 // One grow or shrink step around the current center. Each dimension changes by
 // a percentage of the work area's span, within the app and work-area limits.
 static std::optional<RECT> PlanFloatingSizeStep(
@@ -183,73 +196,150 @@ static std::optional<RECT> PlanFloatingSizeStep(
     const std::optional<SharedGeometry::FrameLimits>& limits, int direction) {
   const RECT& workArea = metrics.workArea;
   const LONG smallest = SharedGeometry::ScaleDip(100, metrics.dpi);
-  auto stepSpan = [&](LONG span, LONG areaSpan, LONG minimum, LONG maximum) {
-    const LONG step = std::max<LONG>(1, MulDiv(areaSpan, static_cast<int>(g_settings.resizeStepPercent), 100));
-    const LONG lowest = std::max(smallest, limits ? minimum : 1);
-    LONG highest = areaSpan;
-    if (limits && maximum > 0) highest = std::min(highest, maximum);
-    return direction > 0 ? std::max(span, std::min(span + step, highest))
-                         : std::min(span, std::max(span - step, lowest));
-  };
   const LONG width = Layout::RectWidth(current);
   const LONG height = Layout::RectHeight(current);
   const SharedGeometry::FrameLimits none{};
   const SharedGeometry::FrameLimits& frame = limits ? *limits : none;
-  const LONG newWidth = stepSpan(width, Layout::RectWidth(workArea), frame.minWidth, frame.maxWidth);
-  const LONG newHeight = stepSpan(height, Layout::RectHeight(workArea), frame.minHeight, frame.maxHeight);
+  const LONG newWidth =
+      StepFloatingSpan(width, Layout::RectWidth(workArea), frame.minWidth, frame.maxWidth, smallest, direction);
+  const LONG newHeight =
+      StepFloatingSpan(height, Layout::RectHeight(workArea), frame.minHeight, frame.maxHeight, smallest, direction);
   if (newWidth == width && newHeight == height) return std::nullopt;
 
   return SharedGeometry::ClampToArea(
       SharedGeometry::CenteredRect(SharedGeometry::RectCenter(current), newWidth, newHeight), workArea);
 }
 
-static bool StepFloatingWindowSize(
-    const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd, int direction) {
+// One arrow-key step for a floating frame. A move shifts it by the step
+// percentage of the work area toward `direction`. A resize makes it wider
+// (Right), narrower (Left), taller (Down) or shorter (Up) by the same step, as
+// Grow and Shrink do, keeping its left or top edge. Either way it stays in the
+// work area. No value when nothing would change.
+static std::optional<RECT> PlanFloatingArrowStep(
+    const RECT& current, const Platform::Monitors::WorkspaceMetrics& metrics,
+    const std::optional<SharedGeometry::FrameLimits>& limits, Direction direction, bool resize) {
+  const bool horizontal = IsHorizontal(direction);
+  const LONG areaSpan = horizontal ? Layout::RectWidth(metrics.workArea) : Layout::RectHeight(metrics.workArea);
+  RECT target = current;
+  if (resize) {
+    const SharedGeometry::FrameLimits none{};
+    const SharedGeometry::FrameLimits& frame = limits ? *limits : none;
+    const LONG span = horizontal ? Layout::RectWidth(current) : Layout::RectHeight(current);
+    const LONG newSpan = StepFloatingSpan(span, areaSpan, horizontal ? frame.minWidth : frame.minHeight,
+                                          horizontal ? frame.maxWidth : frame.maxHeight,
+                                          SharedGeometry::ScaleDip(100, metrics.dpi), IsForward(direction) ? 1 : -1);
+    if (horizontal) {
+      target.right = target.left + newSpan;
+    } else {
+      target.bottom = target.top + newSpan;
+    }
+    target = SharedGeometry::ClampToArea(target, metrics.workArea);
+  } else {
+    // A move keeps the size; a frame larger than the work area stays at its
+    // left or top edge.
+    LONG step = std::max<LONG>(1, MulDiv(areaSpan, static_cast<int>(g_settings.resizeStepPercent), 100));
+    if (!IsForward(direction)) step = -step;
+    OffsetRect(&target, horizontal ? step : 0, horizontal ? 0 : step);
+    target = SharedGeometry::MoveInsideArea(target, metrics.workArea);
+  }
+  if (EqualRect(&target, &current)) return std::nullopt;
+  return target;
+}
+
+// Plans a floating step from the window's frame, its work area's metrics and
+// its size limits (no value for those when it isn't resized).
+using FloatingStepPlanner = std::function<std::optional<RECT>(
+    const RECT& current, const Platform::Monitors::WorkspaceMetrics& metrics,
+    const std::optional<SharedGeometry::FrameLimits>& limits)>;
+
+// How a floating step went: done, nothing to change (at the edge or a size
+// limit), or the window couldn't be placed.
+enum class StepResult { Done, Unchanged, Failed };
+
+// Places a member of `workspace` sized as a floating window where `plan` says.
+// Failed when it can't be moved (or `resizes` and resized).
+static StepResult StepFloatingWindow(
+    const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd, bool resizes, const FloatingStepPlanner& plan) {
   const WindowRecord* record = workspace.Find(hwnd);
-  if (!record || !record->canMove || !record->canResize || !IsWindow(hwnd) ||
+  if (!record || !record->canMove || (resizes && !record->canResize) || !IsWindow(hwnd) ||
       Platform::Windows::GhostWindowOf(hwnd) ||
       Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) {
-    return false;
+    return StepResult::Failed;
   }
   HMONITOR monitor = key.ResolveMonitor();
   Platform::Monitors::WorkspaceMetrics metrics;
   RECT current{};
   if (!monitor || !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics) ||
       !Platform::Windows::GetWindowFrameRect(hwnd, &current)) {
-    return false;
+    return StepResult::Failed;
   }
 
-  const auto target = PlanFloatingSizeStep(
-      current, metrics, FloatingSizeLimits(workspace, hwnd, metrics.dpi), direction);
-  return target && PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, false);
+  const auto limits = resizes ? FloatingSizeLimits(workspace, hwnd, metrics.dpi) : std::nullopt;
+  const auto target = plan(current, metrics, limits);
+  if (!target) return StepResult::Unchanged;
+  return PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, !resizes) ? StepResult::Done : StepResult::Failed;
+}
+
+// False when it can't be resized, or nothing changed.
+static bool StepFloatingWindowSize(
+    const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd, int direction) {
+  return StepFloatingWindow(key, workspace, hwnd, true, [direction](const RECT& current, const auto& metrics,
+                                                                    const auto& limits) {
+    return PlanFloatingSizeStep(current, metrics, limits, direction);
+  }) == StepResult::Done;
+}
+
+// One arrow-key move or resize of a floating window (PlanFloatingArrowStep).
+static StepResult StepFloatingWindowToward(
+    const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd, Direction direction, bool resize) {
+  return StepFloatingWindow(key, workspace, hwnd, resize, [direction, resize](const RECT& current, const auto& metrics,
+                                                                             const auto& limits) {
+    return PlanFloatingArrowStep(current, metrics, limits, direction, resize);
+  });
+}
+
+// Places a window outside any workspace where `plan` says, on `monitor`'s work
+// area. Failed when it can't be moved (or `resizes` and resized).
+static StepResult StepWindowDirectly(HWND hwnd, HMONITOR monitor, bool resizes, const FloatingStepPlanner& plan) {
+  const WindowRecord window = Platform::Windows::MakeWindowRecord(hwnd);
+  Platform::Monitors::WorkspaceMetrics metrics;
+  RECT current{};
+  if (!window.canMove || (resizes && !window.canResize) || Platform::Windows::GhostWindowOf(hwnd) ||
+      !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics) ||
+      !Platform::Windows::GetWindowFrameRect(hwnd, &current)) {
+    return StepResult::Failed;
+  }
+
+  const auto limits =
+      resizes ? FloatingFrameLimits(Platform::Windows::ProbeWindowConstraints(hwnd), metrics.dpi) : std::nullopt;
+  const std::optional<RECT> target = plan(current, metrics, limits);
+  if (!target) return StepResult::Unchanged;
+  if (!Platform::Windows::IsSameLiveWindow(hwnd, window.pid)) return StepResult::Failed;
+
+  const auto result = Platform::Windows::PlaceWindowChecked(hwnd, window.canMove, *target, !resizes).result;
+  return result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow ? StepResult::Done
+                                                                                            : StepResult::Failed;
 }
 
 // An explicit resize independent of the saved layout. A zero direction
 // resets it to the configured floating size at the center of its work area.
-static bool ResizeWindowDirectly(HWND hwnd, HMONITOR monitor, int direction) {
-  const WindowRecord window = Platform::Windows::MakeWindowRecord(hwnd);
-  Platform::Monitors::WorkspaceMetrics metrics;
-  RECT current{};
-  if (!window.canMove || !window.canResize || Platform::Windows::GhostWindowOf(hwnd) ||
-      !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics) ||
-      !Platform::Windows::GetWindowFrameRect(hwnd, &current)) {
-    return false;
-  }
-
-  const auto limits = FloatingFrameLimits(Platform::Windows::ProbeWindowConstraints(hwnd), metrics.dpi);
-  std::optional<RECT> target;
-  if (direction) {
-    target = PlanFloatingSizeStep(current, metrics, limits, direction);
-  } else {
+static StepResult ResizeWindowDirectly(HWND hwnd, HMONITOR monitor, int direction) {
+  return StepWindowDirectly(hwnd, monitor, true, [direction](const RECT& current, const auto& metrics,
+                                                             const auto& limits) -> std::optional<RECT> {
+    if (direction) return PlanFloatingSizeStep(current, metrics, limits, direction);
     const auto placement = SharedGeometry::PlanFloatingPlacement({
         .workArea = metrics.workArea, .defaultSize = FloatingDefaultSizeAtDpi(metrics.dpi)});
-    if (!placement) return false;
-    target = limits ? SharedGeometry::FitFloatingPlacementToLimits(*placement, *limits) : placement->frame;
-  }
-  if (!target || !Platform::Windows::IsSameLiveWindow(hwnd, window.pid)) return false;
+    if (!placement) return std::nullopt;
+    return limits ? SharedGeometry::FitFloatingPlacementToLimits(*placement, *limits) : placement->frame;
+  });
+}
 
-  const auto result = Platform::Windows::PlaceWindowChecked(hwnd, window.canMove, *target).result;
-  return result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow;
+// One arrow-key move or resize of a window outside any workspace.
+static StepResult StepWindowDirectlyToward(HWND hwnd, HMONITOR monitor, Direction direction, bool resize) {
+  return StepWindowDirectly(hwnd, monitor, resize, [direction, resize](const RECT& current, const auto& metrics,
+                                                                      const auto& limits) {
+    return PlanFloatingArrowStep(current, metrics, limits, direction, resize);
+  });
 }
 
 static bool RememberCurrentFloatingGeometry(

@@ -431,6 +431,53 @@ bool IsWindowCloaked(HWND hwnd) {
   return cloaked;
 }
 
+// True for the Alt+Tab task switcher: Windows 11's (whose class Task View and
+// some other shell views share), Windows 10's, or the classic one.
+static bool IsTaskSwitcher(HWND hwnd) {
+  static constexpr const wchar_t* kSwitcherClasses[] = {
+      L"XamlExplorerHostIslandWindow", L"MultitaskingViewFrame", L"TaskSwitcherWnd"};
+  wchar_t className[64];
+  if (!hwnd || !GetClassNameW(hwnd, className, ARRAYSIZE(className))) return false;
+  return std::ranges::any_of(kSwitcherClasses,
+                             [&](const wchar_t* name) { return _wcsicmp(className, name) == 0; });
+}
+
+// A window arrow-key focus can reach, with the frame the user sees.
+struct FocusableWindow {
+  HWND hwnd;
+  RECT frame;
+};
+
+// True, with its frame, when the user can see and focus `hwnd`: a visible,
+// enabled, unminimized and uncloaked window on some monitor, not a child, tool
+// or shell window. Owned windows such as dialogs count; a window a dialog
+// disables doesn't, so focus reaches the dialog instead.
+static bool IsFocusableWindow(HWND hwnd, RECT* frame) {
+  if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !IsWindowEnabled(hwnd) ||
+      (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) || SharedRules::RejectToolOrShellWindow(hwnd) ||
+      IsWindowCloaked(hwnd)) {
+    return false;
+  }
+  return GetDisplayedWindowFrameRect(hwnd, frame) && !IsRectEmpty(frame) &&
+         MonitorFromRect(frame, MONITOR_DEFAULTTONULL) != nullptr;
+}
+
+// Every window the user can focus on the current desktop (other desktops'
+// windows are cloaked), topmost first.
+static std::vector<FocusableWindow> FocusableWindows() {
+  std::vector<FocusableWindow> windows;
+  EnumWindows(
+      [](HWND hwnd, LPARAM parameter) WINAPI -> BOOL {
+        RECT frame{};
+        if (IsFocusableWindow(hwnd, &frame)) {
+          reinterpret_cast<std::vector<FocusableWindow>*>(parameter)->push_back({hwnd, frame});
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&windows));
+  return windows;
+}
+
 static bool IsWindowTrackedInAnyState(HWND hwnd) {
   // Exact HWND identity only; child/owned lifecycle events do not inherit the
   // managed state of their top-level/root-owner window.

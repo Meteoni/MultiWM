@@ -727,6 +727,10 @@ static constexpr DiagnosticCounterRowSpec kRuntimeCounterRows[] = {
     {L"Grow window commands", &Counters::growWindowCommands},
     {L"Shrink window commands", &Counters::shrinkWindowCommands},
     {L"Reset window size commands", &Counters::resetWindowSizeCommands},
+    {L"Arrow focus commands", &Counters::arrowFocusCommands},
+    {L"Arrow move commands", &Counters::arrowMoveCommands},
+    {L"Arrow resize commands", &Counters::arrowResizeCommands},
+    {L"Dropped hotkey repeats", &Counters::droppedHotkeyRepeats},
     {L"Rejected order commands", &Counters::rejectedOrderCommands},
     {L"Rejected layout changes", &Counters::rejectedLayoutChanges},
 };

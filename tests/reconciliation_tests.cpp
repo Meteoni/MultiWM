@@ -988,6 +988,32 @@ static void RunPinnedWindowTests() {
   const RECT unpinnedFrame = FloatingWindowFixture::Frame(hwnd);
   check(floating.Find(hwnd) && !floating.Find(hwnd)->pinned && floating.Find(hwnd)->state == ManageState::Floating &&
             EqualRect(&floatingFrame, &unpinnedFrame), "a floating window keeps its frame through pin and unpin");
+
+  // A settings reload while the window is pinned: its Discovered actions wait
+  // and run once it is unpinned, rather than count as run.
+  WindowRule discovered;
+  discovered.treatment = WindowRuleTreatment::MakeMaster;  // Does nothing to a floating window.
+  discovered.events = kRuleOnDiscovered;
+  discovered.runOnce = true;  // So `ran` records it for this window.
+  discovered.runKey = 0xD15C;
+  discovered.matchGroups = {StaticClassGroup()};
+  const auto savedRules = g_settings.windowRules;
+  g_settings.windowRules = {discovered};
+  auto ranFor = [&] {
+    const auto done = g_wm.ruleRuns.ran.find(hwnd);
+    return done != g_wm.ruleRuns.ran.end() && std::ranges::find(done->second, discovered.runKey) != done->second.end();
+  };
+  fixture.SetWindowDesktop(appPin, hwnd);
+  settle({hwnd});
+  g_wm.ruleRuns.RediscoverAfterReload();
+  Reconcile::RunDiscoveredWindowRules();
+  check(!ranFor() && g_wm.ruleRuns.pendingEvents.contains(hwnd),
+        "a pin's Discovered actions wait after a settings reload");
+  fixture.SetWindowDesktop(fixture.key.desktopId, hwnd);
+  settle({hwnd});
+  Reconcile::RunDiscoveredWindowRules();
+  check(ranFor() && !g_wm.ruleRuns.pendingEvents.contains(hwnd), "and run once it is unpinned");
+  g_settings.windowRules = savedRules;
   fixture.SetWindowDesktop(appPin, neighbor);
   settle({neighbor});
   ShowWindow(neighbor, SW_SHOWMINNOACTIVE);
@@ -1243,6 +1269,295 @@ static void RunFloatingSizeCommandTests() {
             Layout::RectsNear(frame(owned), f.Centered(489, 384), 1),
         "with a Floating Size, reset centers it at that size");
   std::printf("Passed %u floating size command checks.\n", check.passed);
+}
+
+// Arrow-key move and resize on tiled, floating and unmanaged windows. Focus
+// itself isn't run: it would move the real desktop's focus.
+static void RunArrowKeyCommandTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const bool savedToasts = TrayUi::g_preferences.showToasts;
+  TrayUi::g_preferences.showToasts = false;
+  g_settings.adaptiveDwindleSlots = 0;
+  g_settings.automaticNewWindowPosition = AutomaticNewWindowPosition::LastSlot;
+  g_settings.bspSplitEdgePercent = 25;
+  auto frame = [](HWND window) { return FloatingWindowFixture::Frame(window); };
+  auto width = [&](HWND window) { return Layout::RectWidth(frame(window)); };
+  auto height = [&](HWND window) { return Layout::RectHeight(frame(window)); };
+  const LONG stepX = MulDiv(Layout::RectWidth(f.workArea), 5, 100);
+  const LONG stepY = MulDiv(Layout::RectHeight(f.workArea), 5, 100);
+  const HWND first = f.hwnd;
+  const HWND second = f.CreateTestWindow(nullptr);
+  const HWND third = f.CreateTestWindow(nullptr);
+  auto seedTiled = [&](TileLayout layout) {
+    f.Seed(layout);
+    Workspace workspace = f.Load();
+    for (HWND window : {second, third}) {
+      check(workspace.AdmitTiled(FloatingWindowFixture::Record(window)), "admit an arrow-key test window");
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+    FloatingWindowFixture::ClearLeases();
+  };
+  auto order = [&] { return f.Load().TiledWindows(); };
+  using Commands::MoveToward;
+  using Commands::ResizeToward;
+
+  seedTiled(TileLayout::Columns);
+  check(order() == std::vector<HWND>({first, second, third}), "three columns in order");
+  MoveToward(Direction::Right, first);
+  check(order() == std::vector<HWND>({second, first, third}), "move right swaps with the next column");
+  MoveToward(Direction::Left, first);
+  check(order() == std::vector<HWND>({first, second, third}), "move left swaps back");
+  const Workspace columns = f.Load();
+  MoveToward(Direction::Left, first);
+  MoveToward(Direction::Up, first);
+  check(f.Load().HasSameLayoutStateAs(columns), "with no window that way, nothing moves");
+
+  const RECT firstStart = frame(first);
+  ResizeToward(Direction::Right, first);
+  check(std::abs(width(first) - (Layout::RectWidth(firstStart) + stepX)) <= 1 && frame(first).left == firstStart.left,
+        "resize right widens the first column by one step at its right edge");
+  ResizeToward(Direction::Left, first);
+  check(std::abs(width(first) - Layout::RectWidth(firstStart)) <= 1, "resize left narrows it back");
+  const RECT thirdStart = frame(third);
+  ResizeToward(Direction::Right, third);
+  check(std::abs(width(third) - (Layout::RectWidth(thirdStart) + stepX)) <= 1 && frame(third).right == thirdStart.right,
+        "the last column widens at its left edge");
+  const Workspace resized = f.Load();
+  ResizeToward(Direction::Down, second);
+  check(f.Load().HasSameLayoutStateAs(resized), "a column can't be made taller");
+
+  const HWND dialog = f.CreateTestWindow(second);
+  SetWindowLongPtrW(dialog, GWL_STYLE, GetWindowLongPtrW(dialog, GWL_STYLE) | WS_CAPTION);
+  SetWindowPos(dialog, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  const RECT dialogStart = frame(dialog);
+  MoveToward(Direction::Down, dialog);
+  check(frame(dialog).top == dialogStart.top + stepY && f.Load().HasSameLayoutStateAs(resized),
+        "a tiled window's dialog (it has a title bar) moves by itself, leaving the tiles");
+  const HWND popup = f.CreateTestWindow(first);
+  const RECT popupStart = frame(popup);
+  MoveToward(Direction::Right, popup);
+  check(order() == std::vector<HWND>({second, first, third}) && Layout::RectsNear(frame(popup), popupStart, 0),
+        "a popup without a title bar moves its owner's tile instead");
+
+  seedTiled(TileLayout::Monocle);
+  check(Commands::TiledNeighborInOrder(f.Load(), second, Direction::Right) == third &&
+            Commands::TiledNeighborInOrder(f.Load(), second, Direction::Up) == first &&
+            !Commands::TiledNeighborInOrder(f.Load(), first, Direction::Left),
+        "in Monocle, focus steps through the windows in order");
+  MoveToward(Direction::Down, first);
+  check(order() == std::vector<HWND>({second, first, third}), "in Monocle, move steps one place in the order");
+
+  // BSP: one window alone across the first split, a pair splitting the other
+  // side. Which window is alone, and which way each split runs, depends on the
+  // monitor's shape, so read them from the tiles.
+  seedTiled(TileLayout::Bsp);
+  const bool landscape = Layout::FirstSplitAxis(f.workArea) == Layout::Axis::X;
+  auto spansWorkArea = [&](HWND window) {
+    return landscape ? height(window) * 2 > Layout::RectHeight(f.workArea)
+                     : width(window) * 2 > Layout::RectWidth(f.workArea);
+  };
+  std::vector<HWND> pair{first, second, third};
+  const auto aloneAt = std::find_if(pair.begin(), pair.end(), spansWorkArea);
+  check(aloneAt != pair.end(), "one BSP window spans the work area");
+  const HWND alone = *aloneAt;
+  pair.erase(aloneAt);
+  const RECT aloneTile = frame(alone);
+  const RECT pairTile = frame(pair[0]);
+  const RECT otherTile = frame(pair[1]);
+  // From pair[0] toward the lone window, and from pair[1] toward pair[0].
+  auto toward = [](const RECT& from, const RECT& to) {
+    if (to.right <= from.left) return Direction::Left;
+    if (to.left >= from.right) return Direction::Right;
+    return to.bottom <= from.top ? Direction::Up : Direction::Down;
+  };
+  Workspace expected = f.Load();
+  check(expected.SwapTiled(pair[0], alone), "prepare the expected BSP swap");
+  MoveToward(toward(pairTile, aloneTile), pair[0]);
+  check(f.Load().HasSameLayoutStateAs(expected) && Layout::RectsNear(frame(pair[0]), aloneTile, 0) &&
+            Layout::RectsNear(frame(alone), pairTile, 0),
+        "in BSP, move swaps across branches as a center drop does");
+  MoveToward(toward(otherTile, pairTile), pair[1]);
+  check(Layout::RectsNear(frame(pair[1]), pairTile, 0) && Layout::RectsNear(frame(alone), otherTile, 0),
+        "and swaps siblings within a split");
+  FloatingWindowFixture::ClearLeases();
+
+  f.Seed(TileLayout::Floating);
+  check(f.Place(first, Placement::FloatingPlacementIntent::NewWindowCenter), "center the floating window");
+  const RECT start = frame(first);
+  ResizeToward(Direction::Right, first);
+  check(width(first) == Layout::RectWidth(start) + stepX && frame(first).left == start.left &&
+            height(first) == Layout::RectHeight(start),
+        "resize right widens a floating window at its right edge");
+  ResizeToward(Direction::Left, first);
+  check(Layout::RectsNear(frame(first), start, 0), "resize left undoes it");
+  ResizeToward(Direction::Down, first);
+  check(height(first) == Layout::RectHeight(start) + stepY && frame(first).top == start.top,
+        "resize down makes it taller at its bottom edge");
+  ResizeToward(Direction::Up, first);
+  MoveToward(Direction::Right, first);
+  check(frame(first).left == start.left + stepX && width(first) == Layout::RectWidth(start),
+        "move shifts it by one step");
+  for (int i = 0; i < 100; ++i) MoveToward(Direction::Right, first);
+  const Workspace moved = f.Load();
+  const WindowRecord* record = moved.Find(first);
+  check(frame(first).right == f.workArea.right && record && record->hasFloatingRect &&
+            Layout::RectsNear(record->floatingRect, frame(first), 0),
+        "moves stop at the work area's edge, and the frame is remembered");
+  Workspace atEdge = f.Load();
+  check(Placement::StepFloatingWindowToward(f.key, atEdge, first, Direction::Right, false) ==
+            Placement::StepResult::Unchanged,
+        "a floating move at the edge changes nothing rather than failing");
+  FloatingWindowFixture::AppMove(first, f.workArea.left + 50, f.workArea.top + 20,
+                                 Layout::RectWidth(f.workArea) + 200, 300);
+  const RECT wide = frame(first);
+  check(Layout::RectWidth(wide) > Layout::RectWidth(f.workArea), "make the window wider than the work area");
+  MoveToward(Direction::Down, first);
+  check(width(first) == Layout::RectWidth(wide) && height(first) == Layout::RectHeight(wide) &&
+            frame(first).left == f.workArea.left && frame(first).top == wide.top + stepY,
+        "a move keeps the size of a window wider than the work area, at its left edge");
+
+  // `second` is no member now: it moves directly.
+  FloatingWindowFixture::AppMove(second, f.workArea.left + 20, f.workArea.top + 20, 400, 300);
+  const RECT unmanaged = frame(second);
+  MoveToward(Direction::Down, second);
+  check(frame(second).top == unmanaged.top + stepY, "a window MultiWM doesn't manage moves too");
+  for (int i = 0; i < 100; ++i) MoveToward(Direction::Down, second);
+  const HMONITOR secondMonitor = Platform::Windows::GetWindowPhysicalMonitor(second);
+  check(frame(second).bottom == f.workArea.bottom &&
+            Placement::StepWindowDirectlyToward(second, secondMonitor, Direction::Down, false) ==
+                Placement::StepResult::Unchanged,
+        "at the edge, its move changes nothing rather than failing, so it stays silent");
+  check(Placement::StepWindowDirectlyToward(second, secondMonitor, Direction::Right, true) ==
+            Placement::StepResult::Failed,
+        "resizing a fixed-size window fails");
+
+
+  // Alt+Tab's list keeps its arrow keys. Arrow modifiers and the close key are
+  // off whenever hotkeys resume, so no real hotkey is registered.
+  using RuntimeLifecycle::FollowForegroundKeys;
+  using RuntimeLifecycle::KeysKeptBy;
+  WNDCLASSW switcherClass{};
+  switcherClass.lpfnWndProc = DefWindowProcW;
+  switcherClass.hInstance = GetModuleHandleW(nullptr);
+  switcherClass.lpszClassName = L"XamlExplorerHostIslandWindow";
+  check(RegisterClassW(&switcherClass) != 0, "register a stand-in task switcher class");
+  const HWND switcher = CreateWindowExW(0, switcherClass.lpszClassName, L"Task Switching", WS_POPUP, 0, 0, 0, 0,
+                                        nullptr, nullptr, switcherClass.hInstance, nullptr);
+  check(switcher && Platform::Windows::IsTaskSwitcher(switcher) && !Platform::Windows::IsTaskSwitcher(first),
+        "the task switcher is recognized by its class");
+  const RuntimeLifecycle::ForegroundKeys switcherKeys = KeysKeptBy(switcher);
+  check(switcherKeys.switcher && switcherKeys.arrows && !switcherKeys.close, "the switcher keeps its arrow keys");
+  DestroyWindow(switcher);
+  UnregisterClassW(switcherClass.lpszClassName, switcherClass.hInstance);
+  FollowForegroundKeys(switcherKeys);
+  check(!g_wm.arrowHotkeysPaused && !g_wm.timers.taskSwitcher, "with arrow keys off, the switcher pauses nothing");
+  g_settings.arrowFocusModifiers = MOD_ALT;  // Only read here: nothing is registered while paused.
+  FollowForegroundKeys(switcherKeys);
+  check(g_wm.arrowHotkeysPaused && g_wm.timers.taskSwitcher, "arrow keys pause while the switcher has focus");
+  const UINT_PTR checkTimer = g_wm.timers.taskSwitcher;
+  FollowForegroundKeys(switcherKeys);
+  check(g_wm.timers.taskSwitcher == checkTimer, "a re-check while it still has focus changes nothing");
+  g_settings.arrowFocusModifiers = 0;  // Resuming registers nothing either.
+  FollowForegroundKeys({});
+  check(!g_wm.arrowHotkeysPaused && !g_wm.timers.taskSwitcher, "they resume, and the checks stop, once it hasn't");
+
+  // Leave ... to App properties leave keys to the windows they match, with no timer.
+  const auto savedRules = g_settings.windowRules;
+  WindowRule keepArrows;
+  keepArrows.treatment = WindowRuleTreatment::LeaveArrowKeysToApp;
+  keepArrows.matchGroups = {StaticClassGroup()};
+  WindowRule keepClose = keepArrows;
+  keepClose.treatment = WindowRuleTreatment::LeaveCloseKeyToApp;
+  g_settings.windowRules = {keepArrows};
+  const RuntimeLifecycle::ForegroundKeys arrowKeys = KeysKeptBy(first);
+  check(!arrowKeys.switcher && arrowKeys.arrows && !arrowKeys.close, "Leave Arrow Keys to App leaves only the arrows");
+  g_settings.windowRules = {keepClose};
+  const RuntimeLifecycle::ForegroundKeys closeKey = KeysKeptBy(first);
+  check(!closeKey.arrows && closeKey.close, "Leave Close Key to App leaves only the close key");
+  g_settings.windowRules = {};
+  check(!KeysKeptBy(first).arrows && !KeysKeptBy(first).close, "with no rule, a window keeps nothing");
+  g_settings.windowRules = savedRules;
+  g_settings.arrowFocusModifiers = MOD_ALT;
+  FollowForegroundKeys(arrowKeys);
+  check(g_wm.arrowHotkeysPaused && !g_wm.timers.taskSwitcher, "a rule pauses arrow keys without re-checking by timer");
+  g_settings.arrowFocusModifiers = 0;
+  FollowForegroundKeys({});
+  check(!g_wm.arrowHotkeysPaused, "and they resume when another window has focus");
+  FollowForegroundKeys(closeKey);
+  check(!g_wm.closeHotkeyPaused, "with no close key set, there is none to pause");
+  const UINT savedCloseKey = g_settings.closeWindowKey;
+  g_settings.closeWindowKey = 'Q';  // Only read here: nothing is registered while paused.
+  FollowForegroundKeys(closeKey);
+  check(g_wm.closeHotkeyPaused && !g_wm.arrowHotkeysPaused, "the close key pauses alone");
+  g_settings.closeWindowKey = 0;
+  FollowForegroundKeys({});
+  check(!g_wm.closeHotkeyPaused, "and resumes");
+  g_settings.closeWindowKey = savedCloseKey;
+
+  // Repeats of a held key that piled up are dropped, up to a different hotkey.
+  using RuntimeLifecycle::IsRepeatingHotkey;
+  check(IsRepeatingHotkey(HK_MOVE_RIGHT) && IsRepeatingHotkey(HK_GROW_WINDOW) && !IsRepeatingHotkey(HK_TILE) &&
+            !IsRepeatingHotkey(HK_CLOSE_WINDOW),
+        "arrow keys and Grow repeat; Tile and Close don't");
+  MSG queued{};
+  while (PeekMessageW(&queued, nullptr, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {}
+  const DWORD thread = GetCurrentThreadId();
+  for (WPARAM id : {HK_MOVE_RIGHT, HK_MOVE_RIGHT, HK_MOVE_RIGHT, HK_FOCUS_LEFT, HK_MOVE_RIGHT}) {
+    PostThreadMessageW(thread, WM_HOTKEY, id, 0);
+  }
+  const uint64_t droppedBefore = Diagnostics::g_runtime.counters.droppedHotkeyRepeats;
+  RuntimeLifecycle::DropQueuedRepeats(HK_MOVE_RIGHT);
+  std::vector<WPARAM> left;
+  while (PeekMessageW(&queued, nullptr, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) left.push_back(queued.wParam);
+  check(left == std::vector<WPARAM>{HK_FOCUS_LEFT, HK_MOVE_RIGHT} &&
+            Diagnostics::g_runtime.counters.droppedHotkeyRepeats == droppedBefore + 3,
+        "the three queued moves go; the focus and the move after it stay, in order");
+
+  FloatingWindowFixture::ClearLeases();
+  TrayUi::g_preferences.showToasts = savedToasts;
+  std::printf("Passed %u arrow key command checks.\n", check.passed);
+}
+
+// Close Focused Window closes an app's window as Alt+F4 does, but leaves the
+// desktop and the Alt+Tab switcher alone (windows of their classes stand in
+// for them). Never shown.
+static void RunCloseWindowCommandTests() {
+  CheckCounter check;
+  auto create = [](PCWSTR className) {
+    return CreateWindowExW(0, className, L"MultiWM close test", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                           GetModuleHandleW(nullptr), nullptr);
+  };
+  auto pumpMessages = [] {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+  };
+  auto registerClass = [](PCWSTR name) {
+    WNDCLASSW windowClass{};
+    windowClass.lpfnWndProc = DefWindowProcW;
+    windowClass.hInstance = GetModuleHandleW(nullptr);
+    windowClass.lpszClassName = name;
+    return RegisterClassW(&windowClass) != 0;
+  };
+  check(registerClass(L"WorkerW") && registerClass(L"XamlExplorerHostIslandWindow"),
+        "register stand-in desktop and switcher classes");
+  const HWND app = create(L"STATIC");
+  const HWND desktop = create(L"WorkerW");
+  const HWND switcher = create(L"XamlExplorerHostIslandWindow");
+  check(app && desktop && switcher, "create the test windows");
+
+  for (const HWND window : {app, desktop, switcher}) Commands::CloseFocusedWindow(window);
+  pumpMessages();
+  check(!IsWindow(app), "an app's window closes");
+  check(IsWindow(desktop), "the desktop doesn't");
+  check(IsWindow(switcher), "nor does the Alt+Tab switcher");
+  DestroyWindow(switcher);
+  DestroyWindow(desktop);
+  UnregisterClassW(L"XamlExplorerHostIslandWindow", GetModuleHandleW(nullptr));
+  UnregisterClassW(L"WorkerW", GetModuleHandleW(nullptr));
+  std::printf("Passed %u close window command checks.\n", check.passed);
 }
 
 // A window's first floating size never comes from the frame it had when it was
@@ -4037,7 +4352,7 @@ static void RunDiagnosticReportShapeTest() {
   }
   // Includes the adaptive split settings measured from saved dividers.
   // Intentional report format changes must update this value.
-  if (digest != 0x7f81a46446afda0full) {
+  if (digest != 0xf3a94c17a19240dfull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
@@ -4811,6 +5126,8 @@ int main() {
   // After the report test: these record events the report lists.
   RunFloatingLeaseTests();
   RunFloatingSizeCommandTests();
+  RunArrowKeyCommandTests();
+  RunCloseWindowCommandTests();
   RunRuleFloatedSizeTests();
   RunFirstFloatingSizeTests();
   RunHiddenArrivalTests();

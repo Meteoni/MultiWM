@@ -6,23 +6,117 @@
 
 namespace RuntimeLifecycle {
 
-// Registers every hotkey with a key set, in kHotkeyBindings order. Returns the
-// names of those Windows refused: another program, or an earlier MultiWM
-// hotkey, already uses the key combination.
+// Registers the arrow-key hotkeys of every action that has modifiers. Adds the
+// actions Windows refused to `unavailable`, each once.
+static void RegisterArrowHotkeys(std::vector<const wchar_t*>& unavailable) {
+  for (const ArrowHotkeyBinding& hotkey : kArrowHotkeyBindings) {
+    const UINT modifiers = g_settings.*hotkey.modifiers;
+    if (!modifiers) continue;
+    if (!RegisterHotKey(nullptr, hotkey.id, modifiers, DirectionKey(hotkey.direction))) {
+      Wh_Log(L"Failed to register %s hotkey (id=%d error=%lu)",
+             hotkey.name, static_cast<int>(hotkey.id), GetLastError());
+      if (unavailable.empty() || unavailable.back() != hotkey.name) unavailable.push_back(hotkey.name);
+    }
+  }
+}
+
+static void UnregisterArrowHotkeys() {
+  for (const ArrowHotkeyBinding& hotkey : kArrowHotkeyBindings) UnregisterHotKey(nullptr, hotkey.id);
+}
+
+// Registers `hotkey` when it has a key set. False when Windows refused it.
+static bool RegisterHotkeyBinding(const HotkeyBinding& hotkey) {
+  const UINT key = g_settings.*hotkey.key;
+  if (!key) return true;
+  const UINT modifiers = hotkey.allowRepeat ? g_settings.tilingModifiers
+                                            : g_settings.tilingModifiers | MOD_NOREPEAT;
+  if (RegisterHotKey(nullptr, hotkey.id, modifiers, key)) return true;
+  Wh_Log(L"Failed to register %s hotkey (id=%d error=%lu)",
+         hotkey.name, static_cast<int>(hotkey.id), GetLastError());
+  return false;
+}
+
+// Registers every hotkey with a key set, in kHotkeyBindings order, then the
+// arrow keys. Returns the names of those Windows refused: another program, or
+// an earlier MultiWM hotkey, already uses the key combination.
 static std::vector<const wchar_t*> RegisterConfiguredHotkeys() {
   std::vector<const wchar_t*> unavailable;
   for (const HotkeyBinding& hotkey : kHotkeyBindings) {
-    const UINT key = g_settings.*hotkey.key;
-    if (!key) continue;
-    const UINT modifiers = hotkey.allowRepeat ? g_settings.tilingModifiers
-                                              : g_settings.tilingModifiers | MOD_NOREPEAT;
-    if (!RegisterHotKey(nullptr, hotkey.id, modifiers, key)) {
-      Wh_Log(L"Failed to register %s hotkey (id=%d error=%lu)",
-             hotkey.name, static_cast<int>(hotkey.id), GetLastError());
-      unavailable.push_back(hotkey.name);
+    if (!RegisterHotkeyBinding(hotkey)) unavailable.push_back(hotkey.name);
+  }
+  RegisterArrowHotkeys(unavailable);
+  return unavailable;
+}
+
+// How often the task switcher is re-checked while arrow keys are paused.
+constexpr UINT kTaskSwitcherCheckMs = 100;
+
+// The hotkeys the focused window keeps for itself.
+struct ForegroundKeys {
+  bool switcher = false;  // The task switcher has focus, which also keeps the arrow keys.
+  bool arrows = false;
+  bool close = false;
+};
+
+// What `foreground` keeps: the task switcher (or Task View, which shares its
+// window class) its arrow keys, and a window that a Leave … to App property
+// matches those keys. Read live, not from a focus event: on 26320, one saying
+// the switcher has focus arrives after it closes.
+static ForegroundKeys KeysKeptBy(HWND foreground = GetForegroundWindow()) {
+  ForegroundKeys keys;
+  if (!foreground) return keys;
+  keys.switcher = Platform::Windows::IsTaskSwitcher(foreground);
+  SharedRules::LazyWindowFacts facts(foreground, Platform::Windows::GetWindowProcessName);
+  keys.arrows = keys.switcher ||
+                Platform::Windows::FindMatchingWindowRule(facts, WindowRuleTreatment::LeaveArrowKeysToApp);
+  keys.close = Platform::Windows::FindMatchingWindowRule(facts, WindowRuleTreatment::LeaveCloseKeyToApp) != nullptr;
+  return keys;
+}
+
+// True when some hotkey could be left to the focused window: arrow keys or a
+// close key are set. Otherwise there is nothing to check on a focus change.
+static bool AnyKeysToLeave() {
+  return g_settings.arrowFocusModifiers || g_settings.arrowMoveModifiers || g_settings.arrowResizeModifiers ||
+         g_settings.closeWindowKey;
+}
+
+// A hotkey would take its keys before the focused window sees them. So the
+// hotkeys `keys` names are off while it has focus: Alt+Tab's list takes arrow
+// keys, as may an app a rule names. The switcher is re-checked every
+// kTaskSwitcherCheckMs until it closes. Run on every focus change, on a title
+// change of the focused window when a rule needs it, and by that timer.
+static void FollowForegroundKeys(ForegroundKeys keys = AnyKeysToLeave() ? KeysKeptBy() : ForegroundKeys{}) {
+  const bool pauseArrows = keys.arrows && (g_settings.arrowFocusModifiers || g_settings.arrowMoveModifiers ||
+                                           g_settings.arrowResizeModifiers);
+  if (pauseArrows != g_wm.arrowHotkeysPaused) {
+    g_wm.arrowHotkeysPaused = pauseArrows;
+    if (pauseArrows) {
+      UnregisterArrowHotkeys();
+      Wh_Log(L"Arrow keys paused: %s", keys.switcher ? L"the task switcher has focus" : L"a window rule keeps them");
+    } else {
+      std::vector<const wchar_t*> unavailable;
+      RegisterArrowHotkeys(unavailable);  // Logged; the startup toast already named any that failed.
+      Wh_Log(L"Arrow keys resumed");
     }
   }
-  return unavailable;
+  const bool watchSwitcher = pauseArrows && keys.switcher;
+  if (watchSwitcher && !g_wm.timers.taskSwitcher) {
+    g_wm.timers.taskSwitcher = SetTimer(nullptr, 0, kTaskSwitcherCheckMs, nullptr);
+  } else if (!watchSwitcher && g_wm.timers.taskSwitcher) {
+    CancelActorTimer(g_wm.timers.taskSwitcher);
+  }
+
+  const bool pauseClose = keys.close && g_settings.closeWindowKey;
+  if (pauseClose != g_wm.closeHotkeyPaused) {
+    g_wm.closeHotkeyPaused = pauseClose;
+    if (pauseClose) {
+      UnregisterHotKey(nullptr, HK_CLOSE_WINDOW);
+      Wh_Log(L"Close key paused: a window rule keeps it");
+    } else {
+      RegisterHotkeyBinding(*std::ranges::find(kHotkeyBindings, HK_CLOSE_WINDOW, &HotkeyBinding::id));
+      Wh_Log(L"Close key resumed");
+    }
+  }
 }
 
 // The toast text for what didn't take effect: hotkeys another program already
@@ -56,6 +150,7 @@ static void ReportStartupProblems(const std::vector<const wchar_t*>& unavailable
 
 static void UnregisterConfiguredHotkeys() {
   for (const HotkeyBinding& hotkey : kHotkeyBindings) UnregisterHotKey(nullptr, hotkey.id);
+  UnregisterArrowHotkeys();
 }
 
 static void RememberManagedForeground(HWND hwnd) {
@@ -157,6 +252,7 @@ static bool DispatchActorTimer(UINT_PTR timerId) {
       {g_wm.timers.conformance, Placement::ProcessConformanceTimer},
       {g_wm.timers.constraintRetry, Placement::ProcessConstraintRetryTimer},
       {g_wm.timers.titleChanges, Reconcile::ProcessTitleChangeTimer},
+      {g_wm.timers.taskSwitcher, [] { FollowForegroundKeys(); }},
   };
   for (const auto& timer : actorTimers) {
     if (timer.id && timer.id == timerId) {
@@ -190,6 +286,13 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
     case WM_APP_WINDOW_EVENT: {
       const auto event = static_cast<DWORD>(msg.wParam);
       const HWND hwnd = reinterpret_cast<HWND>(msg.lParam);
+      // A Leave ... to App rule may match the focused window by its title. Not
+      // batched as other title work is: a browser's tab switch must take
+      // effect before the next key.
+      if (event == EVENT_OBJECT_NAMECHANGE && g_settings.windowRulesLeaveKeysByTitle &&
+          hwnd == GetForegroundWindow()) {
+        FollowForegroundKeys();
+      }
       Reconcile::ProcessWindowLifecycleEvent(event, hwnd);
       DragPreview::OnWindowEvent(event, hwnd);
       return WmMessageDisposition::Handled;
@@ -207,6 +310,7 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
 
     case WM_APP_FOREGROUND_CHANGED: {
       HWND hwnd = reinterpret_cast<HWND>(msg.wParam);
+      FollowForegroundKeys();
       RememberManagedForeground(hwnd);
       if (g_settings.windowRulesWatchFocus && hwnd) {
         if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) {
@@ -265,7 +369,6 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
     case WM_APP_RECONCILE_NOW:
       Reconcile::ReconcileDeferredLifecycle();
       return WmMessageDisposition::Handled;
-
     case WM_TIMER:
       // Actor timers are created with SetTimer(nullptr, ...). A window timer can
       // use the same numeric ID and must still reach its WndProc.
@@ -294,6 +397,9 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
         case HK_FLOAT_FOCUSED:
           Commands::FloatFocusedWindow();
           break;
+        case HK_CLOSE_WINDOW:
+          Commands::CloseFocusedWindow();
+          break;
         case HK_GROW_WINDOW:
           Commands::StepFocusedWindowSize(true);
           break;
@@ -309,11 +415,38 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
         case HK_MANAGEMENT_MODE_TOGGLE:
           ToggleWindowManagementMode();
           break;
+        default:
+          for (const ArrowHotkeyBinding& hotkey : kArrowHotkeyBindings) {
+            if (msg.wParam == static_cast<WPARAM>(hotkey.id)) Commands::RunArrowCommand(hotkey.action, hotkey.direction);
+          }
+          break;
       }
       return WmMessageDisposition::Handled;
   }
 
   return WmMessageDisposition::DispatchToWindows;
+}
+
+// True for a hotkey that repeats while held: the arrow keys, and those that
+// allow it (Grow and Shrink, say).
+static bool IsRepeatingHotkey(WPARAM id) {
+  return std::ranges::any_of(kArrowHotkeyBindings,
+                             [id](const ArrowHotkeyBinding& hotkey) { return hotkey.id == id; }) ||
+         std::ranges::any_of(kHotkeyBindings,
+                             [id](const HotkeyBinding& hotkey) { return hotkey.id == id && hotkey.allowRepeat; });
+}
+
+// Drops the presses of hotkey `id` queued right behind the one just handled:
+// repeats of a held key that piled up while MultiWM was busy, which would
+// otherwise keep acting after it is let go. A different hotkey ends the run,
+// so hotkeys keep their order. Looks at posted messages only, so no sent
+// message or COM call runs here.
+static void DropQueuedRepeats(WPARAM id) {
+  MSG next{};
+  while (PeekMessageW(&next, nullptr, WM_HOTKEY, WM_HOTKEY, PM_NOREMOVE | PM_QS_POSTMESSAGE) && next.wParam == id) {
+    PeekMessageW(&next, nullptr, WM_HOTKEY, WM_HOTKEY, PM_REMOVE | PM_QS_POSTMESSAGE);
+    ++Diagnostics::g_runtime.counters.droppedHotkeyRepeats;
+  }
 }
 
 // Handles one thread message. A user command first cancels a pending desktop
@@ -327,6 +460,7 @@ static WmMessageDisposition HandleWmThreadMessage(const MSG& msg) {
   if (IsManagementModeMessage(msg)) return DispatchWmThreadMessage(msg);
   Commands::CommandReleaseScope releases;
   const WmMessageDisposition disposition = DispatchWmThreadMessage(msg);
+  if (msg.message == WM_HOTKEY && IsRepeatingHotkey(msg.wParam)) DropQueuedRepeats(msg.wParam);
   Placement::ShowSpaceFloatToast(releases.Released(), nullptr);
   return disposition;
 }
@@ -447,6 +581,7 @@ DWORD WINAPI HotkeyThreadProc(LPVOID) {
 
   Reconcile::ScheduleLifecycleReconcile(nullptr);
   const std::vector<const wchar_t*> unavailableHotkeys = RegisterConfiguredHotkeys();
+  FollowForegroundKeys();  // The window focused now may keep some.
   InitializeCurrentDesktopWorkspaces();
 
   if (!TrayUi::Initialize()) {

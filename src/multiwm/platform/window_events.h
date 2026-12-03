@@ -66,7 +66,6 @@ static bool IsSubscribedWinEvent(DWORD event) {
 static bool IsMoveSizeEvent(DWORD event) {
   return event == EVENT_SYSTEM_MOVESIZESTART || event == EVENT_SYSTEM_MOVESIZEEND;
 }
-
 // Unknown HWNDs deliberately do not clear managed focus: a just-created window
 // can become foreground before Automatic discovery admits it, matching FancyWM's
 // race-safe focus semantics. The WM thread decides what the change means.

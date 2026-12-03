@@ -1009,9 +1009,9 @@ static void RunSettingsParserDigest() {
     TileLayout layout{};
     mix(Configuration::TryParseLayoutSetting(text, &layout) ? 1 + static_cast<uint64_t>(layout) : 0);
   }
-  // Recorded from the implementation as of 2026-11-22, when "bsp" stopped
-  // naming Dwindle and became the BSP layout.
-  if (digest != 0x96a3f72e962247d1ull) {
+  // Recorded from the implementation as of 2026-12-03, when "win" became the
+  // Win key for the arrow-key modifiers.
+  if (digest != 0x2aad5f405c2d4b91ull) {
     std::fprintf(stderr, "FAILED: settings parser digest %016llx changed\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
@@ -1608,7 +1608,8 @@ static void RunWindowRuleSettingsTests() {
   }
   g_settings.problems.clear();
   Configuration::LoadWindowRules(each.Reader());
-  check(g_settings.problems == std::vector<std::wstring>{L"Window rule 1: Exclude stops all but Drag Moves Its Owner"},
+  check(g_settings.problems ==
+            std::vector<std::wstring>{L"Window rule 1: Exclude stops all but Drag Moves Its Owner and Leave ... to App"},
         "a rule with Exclude and other settings reports one problem");
   bool allRead = g_settings.windowRules.size() == std::size(kWindowRuleCommands);
   for (const WindowRuleCommandInfo& info : kWindowRuleCommands) {
@@ -1623,10 +1624,19 @@ static void RunWindowRuleSettingsTests() {
   helper.Match(dragHelper, 0, L"a.exe", L"", L"contains");
   helper.Property(dragHelper, L"Exclude");
   helper.Property(dragHelper, L"DragMovesOwner");
+  helper.Property(dragHelper, L"LeaveArrowKeysToApp");
+  helper.Property(dragHelper, L"LeaveCloseKeyToApp");
   g_settings.problems.clear();
   Configuration::LoadWindowRules(helper.Reader());
-  check(g_settings.windowRules.size() == 2 && g_settings.problems.empty(),
-        "Exclude with Drag Moves Its Owner is fine: dragging works on windows MultiWM doesn't manage");
+  check(g_settings.windowRules.size() == 4 && g_settings.problems.empty(),
+        "Exclude with Drag Moves Its Owner or Leave ... to App is fine: they work on windows MultiWM doesn't manage");
+  check(!g_settings.windowRulesLeaveKeysByTitle, "a Leave rule that matches only the app needs no title checks");
+  FakeRuleSettings titledKeys;
+  const std::wstring leaveByTitle = titledKeys.Rule(0, true);
+  titledKeys.Match(leaveByTitle, 0, L"", L"YouTube", L"contains");
+  titledKeys.Property(leaveByTitle, L"LeaveArrowKeysToApp");
+  Configuration::LoadWindowRules(titledKeys.Reader());
+  check(g_settings.windowRulesLeaveKeysByTitle, "one that matches a title has the focused window's title checked");
   FakeRuleSettings pinned;
   const std::wstring excludedOnTop = pinned.Rule(0, true);
   pinned.Match(excludedOnTop, 0, L"a.exe", L"", L"contains");
@@ -1634,7 +1644,8 @@ static void RunWindowRuleSettingsTests() {
   pinned.Property(excludedOnTop, L"KeepOnTop");
   g_settings.problems.clear();
   Configuration::LoadWindowRules(pinned.Reader());
-  check(g_settings.problems == std::vector<std::wstring>{L"Window rule 1: Exclude stops all but Drag Moves Its Owner"},
+  check(g_settings.problems ==
+            std::vector<std::wstring>{L"Window rule 1: Exclude stops all but Drag Moves Its Owner and Leave ... to App"},
         "Exclude with Keep on Top says it won't apply");
 
   // YAML typed in may leave out fields at their defaults; none of it may read
@@ -2797,7 +2808,45 @@ static void RunOverlayGeometryTests() {
   std::printf("Passed %d overlay geometry checks.\n", checks);
 }
 
+// Layout::NearestInDirection, which arrow-key focus and move use.
+static void RunNearestInDirectionTests() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  using Layout::NearestInDirection;
+  const RECT topLeft{0, 0, 100, 100};
+  const std::vector<RECT> grid{{110, 0, 210, 100}, {0, 110, 100, 210}, {110, 110, 210, 210}};
+  check(NearestInDirection(topLeft, grid, Direction::Right) == 0u &&
+            NearestInDirection(topLeft, grid, Direction::Down) == 1u,
+        "in a grid, the tile beside it wins over the diagonal one");
+  check(!NearestInDirection(topLeft, grid, Direction::Left) && !NearestInDirection(topLeft, grid, Direction::Up),
+        "nothing past the edge");
+  const std::vector<RECT> others{topLeft, grid[0], grid[1]};
+  check(NearestInDirection(grid[2], others, Direction::Up) == 1u &&
+            NearestInDirection(grid[2], others, Direction::Left) == 2u,
+        "from the far corner too");
+
+  // Centre (50, 50). Straight ahead but far: 250. Near but off to the side:
+  // 100 + 150 + 150² / 100 = 475.
+  const std::vector<RECT> spread{{125, 125, 175, 275}, {250, 0, 350, 100}};
+  check(NearestInDirection(topLeft, spread, Direction::Right) == 1u,
+        "a window straight ahead beats a nearer one far off to the side");
+  check(NearestInDirection(topLeft, std::vector<RECT>{{300, 0, 400, 100}, {300, 0, 400, 100}}, Direction::Right) == 0u,
+        "a tie goes to the earlier (topmost) window");
+  const std::vector<RECT> overlapping{{20, 20, 80, 80}, {10, 60, 90, 300}};
+  check(!NearestInDirection(topLeft, overlapping, Direction::Right) &&
+            NearestInDirection(topLeft, overlapping, Direction::Down) == 1u,
+        "a window centred in line with it lies in neither direction across");
+  const std::vector<RECT> monitors{{0, 0, 1920, 1080}, {1920, 0, 3840, 1080}};
+  check(NearestInDirection({1900, 500, 1900, 500}, monitors, Direction::Right) == 1u,
+        "from a point (the pointer), onto another monitor");
+  std::printf("Passed %d nearest-in-direction checks.\n", checks);
+}
+
 int main() {
+  RunNearestInDirectionTests();
   RunOverlayGeometryTests();
   RunBspLayoutTests();
   RunBspPropertyTests();

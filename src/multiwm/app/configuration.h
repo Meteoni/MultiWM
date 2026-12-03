@@ -34,6 +34,7 @@ UINT ParseModifiers(PCWSTR str) {
   if (wcsstr(str, L"alt")) modifiers |= MOD_ALT;
   if (wcsstr(str, L"ctrl")) modifiers |= MOD_CONTROL;
   if (wcsstr(str, L"shift")) modifiers |= MOD_SHIFT;
+  if (wcsstr(str, L"win")) modifiers |= MOD_WIN;
   return modifiers;
 }
 
@@ -680,15 +681,17 @@ static bool ReadWindowRule(const SettingsReader& read, int i, std::vector<Window
     NoteSettingProblem(L"%s ignored: no app, class or title", label.c_str());
     return true;
   }
-  // Everything else needs a window MultiWM manages; Drag Moves Its Owner works
-  // on windows it doesn't.
+  // Everything else needs a window MultiWM manages; Drag Moves Its Owner and
+  // Leave … to App work on windows it doesn't.
   auto has = [&](auto&& test) { return std::any_of(commands.begin(), commands.end(), test); };
   if (has([](const WindowRule& command) { return command.treatment == WindowRuleTreatment::Exclude; }) &&
       has([](const WindowRule& command) {
         return command.treatment != WindowRuleTreatment::Exclude &&
-               command.treatment != WindowRuleTreatment::TraceToOwner;
+               command.treatment != WindowRuleTreatment::TraceToOwner &&
+               command.treatment != WindowRuleTreatment::LeaveArrowKeysToApp &&
+               command.treatment != WindowRuleTreatment::LeaveCloseKeyToApp;
       })) {
-    NoteSettingProblem(L"%s: Exclude stops all but Drag Moves Its Owner", label.c_str());
+    NoteSettingProblem(L"%s: Exclude stops all but Drag Moves Its Owner and Leave ... to App", label.c_str());
   }
   for (WindowRule& command : commands) {
     command.ruleNumber = i + 1;
@@ -848,11 +851,16 @@ static void LoadWindowRules(const SettingsReader& read = WindhawkSettingsReader(
   g_settings.windowRulesWatchTitles = false;
   g_settings.windowRulesWatchFocus = false;
   g_settings.windowRulesKeepOnTop = false;
+  g_settings.windowRulesLeaveKeysByTitle = false;
   for (const WindowRule& rule : g_settings.windowRules) {
     if (rule.treatment == WindowRuleTreatment::KeepOnTop) g_settings.windowRulesKeepOnTop = true;
     const bool property = IsRuleProperty(rule.treatment);
     const bool matchesTitle = std::any_of(rule.matchGroups.begin(), rule.matchGroups.end(),
                                           [](const RuleMatchGroup& group) { return !group.title.Blank(); });
+    if (matchesTitle && (rule.treatment == WindowRuleTreatment::LeaveArrowKeysToApp ||
+                         rule.treatment == WindowRuleTreatment::LeaveCloseKeyToApp)) {
+      g_settings.windowRulesLeaveKeysByTitle = true;
+    }
     if ((property && matchesTitle) || (!property && (rule.events & kRuleOnTitleChange))) {
       g_settings.windowRulesWatchTitles = true;
     }
@@ -886,6 +894,38 @@ static std::vector<TileLayout> ReadLayoutCycleSetting() {
     cycle = MakeBuiltInLayoutCycle();
   }
   return cycle;
+}
+
+// The arrow-key modifiers: all off unless the section is on. "off" turns one
+// action off; an action using the same modifiers as an earlier one is turned
+// off too, with a toast, since only one of them could have the keys.
+static void LoadArrowKeySettings() {
+  struct Setting {
+    PCWSTR name;
+    UINT SettingsState::*modifiers;
+    UINT fallback;
+    const wchar_t* label;
+  };
+  static constexpr Setting kSettings[] = {
+      {L"hotkeys.ArrowKeys.FocusModifier", &SettingsState::arrowFocusModifiers, MOD_ALT, L"Focus"},
+      {L"hotkeys.ArrowKeys.MoveModifier", &SettingsState::arrowMoveModifiers, MOD_ALT | MOD_SHIFT, L"Move"},
+      {L"hotkeys.ArrowKeys.ResizeModifier", &SettingsState::arrowResizeModifiers, MOD_ALT | MOD_SHIFT | MOD_WIN,
+       L"Resize"},
+  };
+  const bool enabled = Wh_GetIntSetting(L"hotkeys.ArrowKeys.Enabled") != 0;
+  for (size_t i = 0; i < std::size(kSettings); ++i) {
+    const Setting& setting = kSettings[i];
+    UINT& modifiers = g_settings.*setting.modifiers;
+    modifiers = 0;
+    if (!enabled || StringSettingIs(setting.name, L"off")) continue;
+    modifiers = ReadModifierSetting(setting.name, setting.fallback);
+    for (size_t earlier = 0; earlier < i; ++earlier) {
+      if (g_settings.*kSettings[earlier].modifiers != modifiers) continue;
+      NoteSettingProblem(L"Arrow Key %ls off: it uses the same keys as %ls", setting.label, kSettings[earlier].label);
+      modifiers = 0;
+      break;
+    }
+  }
 }
 
 // Replaces configured policy on the WM thread. Reads stay in settings order.
@@ -967,6 +1007,7 @@ void LoadSettings() {
     g_settings.*hotkey.key = ReadHotkeySetting<UINT>(hotkey.setting, hotkey.name, ParseHotkeyKey);
   }
   g_settings.resizeStepPercent = ReadBoundedIntSetting(L"hotkeys.WindowSize.StepPercent", L"Step Size", 1, 50, 5);
+  LoadArrowKeySettings();
 
   auto diagnosticsPath = StringSetting::make(L"diagnostics.DiagnosticsOutputPath");
   g_settings.diagnosticsOutputPath =

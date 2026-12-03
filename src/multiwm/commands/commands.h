@@ -242,6 +242,26 @@ void FloatFocusedWindow() {
   Diagnostics::RecordEvent(L"Float Focused hwnd=%p", tiled);
 }
 
+// Asks the focused window to close, as Alt+F4 does: the app may still ask to
+// save, and a hung app's ghost offers to end it. Never the desktop or taskbar,
+// where Alt+F4 would open Shut Down Windows, nor the Alt+Tab switcher; with
+// those focused, nothing happens.
+void CloseFocusedWindow(HWND foreground = GetForegroundWindow()) {
+  wchar_t className[64];
+  if (!foreground || Platform::Windows::IsTaskSwitcher(foreground) ||
+      (GetClassNameW(foreground, className, ARRAYSIZE(className)) &&
+       SharedRules::IsIgnoredWindowClass(className) && !Platform::Windows::HungWindowOfGhost(foreground))) {
+    return;
+  }
+  if (!PostMessageW(foreground, WM_SYSCOMMAND, SC_CLOSE, 0)) {
+    // An administrator's window, which explorer.exe may not send to.
+    TrayUi::ShowCommandFailureToast(L"Windows didn't let MultiWM close that window",
+                                    Platform::Windows::GetWindowPhysicalMonitor(foreground));
+    return;
+  }
+  Diagnostics::RecordEvent(L"Close window hwnd=%p", foreground);
+}
+
 // The window a size command acts on, or nullptr. A focused per-window floating
 // window (floated by a rule, Alt+F or a drag) is the target itself, never its
 // owner's tile. Otherwise the focused window resolves to the tiled window it
@@ -280,10 +300,14 @@ static std::optional<FocusedMember> LoadFocusedMember(std::optional<ForegroundWo
   return focused;
 }
 
-static void ResizeFocusedWindowDirectly(
-    HWND foreground, int direction, const wchar_t* action,
-    const std::optional<ForegroundWorkspace>& current) {
-  // An explicit size command also applies to pins and windows excluded from tiling.
+// Runs `step` (a Placement::…Directly function) on the focused window outside
+// any workspace. `move` when it moves the window rather than resizing it, for
+// the toasts.
+static void StepFocusedWindowDirectly(
+    HWND foreground, const wchar_t* action, bool move,
+    const std::optional<ForegroundWorkspace>& current,
+    const std::function<Placement::StepResult(HWND, HMONITOR)>& step) {
+  // An explicit size or move command also applies to pins and windows excluded from tiling.
   // Keep ordinary tracked windows on the workspace path even during a desktop switch.
   GUID desktop{};
   if (!foreground || !Platform::VirtualDesktop::GetWindowDesktopIdSafe(foreground, &desktop) ||
@@ -295,14 +319,24 @@ static void ResizeFocusedWindowDirectly(
   const HMONITOR monitor = Platform::Windows::GetWindowPhysicalMonitor(foreground);
   if (!monitor || !IsWindowEnabled(foreground) || Platform::Windows::HungWindowOfGhost(foreground) ||
       Platform::Windows::IsSuspendedOrCloaked(foreground)) {
-    return ReportCommandRefused(L"This window can't be resized", current);
+    return ReportCommandRefused(move ? L"This window can't be moved" : L"This window can't be resized", current);
   }
 
-  if (Placement::ResizeWindowDirectly(foreground, monitor, direction)) {
+  const Placement::StepResult result = step(foreground, monitor);
+  if (result == Placement::StepResult::Done) {
     Diagnostics::RecordEvent(L"%ls hwnd=%p", action, foreground);
-  } else {
-    TrayUi::ShowCommandFailureToast(L"Couldn't resize this window", monitor);
+  } else if (!move || result == Placement::StepResult::Failed) {  // A move at the edge is silent.
+    TrayUi::ShowCommandFailureToast(move ? L"Couldn't move this window" : L"Couldn't resize this window", monitor);
   }
+}
+
+// Grow, Shrink (`direction` 1 or -1) or Reset Size (0) outside any workspace.
+static void ResizeFocusedWindowDirectly(
+    HWND foreground, int direction, const wchar_t* action,
+    const std::optional<ForegroundWorkspace>& current) {
+  StepFocusedWindowDirectly(foreground, action, false, current, [direction](HWND hwnd, HMONITOR monitor) {
+    return Placement::ResizeWindowDirectly(hwnd, monitor, direction);
+  });
 }
 
 // Commits a tiled window-size change like a resize drag: validated against
@@ -678,6 +712,30 @@ static void HandleUserMove(
   Placement::ArrangeWorkspace(key);
 }
 
+// Saves what resizing the tiled window at `resizedIndex` as `gesture` shows
+// into `candidate`'s preferences: only how far each edge moved counts. False
+// when nothing changed.
+static bool LearnTiledResize(
+    Workspace& candidate, const RECT& workArea, LONG gap, size_t resizedIndex, const MoveSizeGesture& gesture) {
+  switch (candidate.Layout()) {
+    case TileLayout::MasterStack:
+    case TileLayout::MasterStackH:
+      return candidate.LearnMasterStackResize(workArea, gap, resizedIndex, gesture);
+    case TileLayout::Columns:
+    case TileLayout::Rows:
+      return candidate.LearnGridResize(workArea, gap, resizedIndex, gesture);
+    case TileLayout::Dwindle:
+      return candidate.LearnDwindleResize(workArea, gap, resizedIndex, gesture);
+    case TileLayout::Bsp:
+      return candidate.LearnBspResize(workArea, gap, resizedIndex, gesture);
+    case TileLayout::Monocle:
+    case TileLayout::Floating:
+    case TileLayout::COUNT:
+      break;
+  }
+  return false;
+}
+
 static void HandleUserResize(
     const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
     const RECT& workArea, LONG gap, const MoveSizeGesture& gesture) {
@@ -694,38 +752,7 @@ static void HandleUserResize(
 
   Placement::RefreshWorkspaceGhostSizes(workspace);
   Workspace candidate = workspace;
-  bool changed = false;
-  switch (candidate.Layout()) {
-    case TileLayout::MasterStack:
-    case TileLayout::MasterStackH:
-      changed = candidate.LearnMasterStackResize(
-          workArea, gap, resizedIndex, gesture);
-      break;
-
-    case TileLayout::Columns:
-    case TileLayout::Rows:
-      changed = candidate.LearnGridResize(
-          workArea, gap, resizedIndex, gesture);
-      break;
-
-    case TileLayout::COUNT:
-      return;
-
-    case TileLayout::Dwindle:
-      changed = candidate.LearnDwindleResize(
-          workArea, gap, resizedIndex, gesture);
-      break;
-
-    case TileLayout::Bsp:
-      changed = candidate.LearnBspResize(workArea, gap, resizedIndex, gesture);
-      break;
-
-    case TileLayout::Monocle:
-    case TileLayout::Floating:
-      break;
-  }
-
-  if (changed) {
+  if (LearnTiledResize(candidate, workArea, gap, resizedIndex, gesture)) {
     if (!Placement::CommitUserLayoutMutation(
             {key, key.ResolveMonitor(), workspace, hwnd, Placement::UserLayoutMutationKind::Resize, L"Resize"},
             std::move(candidate))) {
@@ -824,6 +851,199 @@ void ApplyUserMoveSize(HWND hwnd) {
       HandleUserResize(
           key, state, tiledHwnd, metrics.workArea, metrics.gap, gesture);
       break;
+  }
+}
+
+// --- Arrow keys --------------------------------------------------------------
+//
+// Focus, move and resize by direction. Where windows are is all that counts
+// (Layout::NearestInDirection), so the same keys work for tiled windows,
+// floating ones and a mix of both.
+
+// Why an arrow-key resize did nothing.
+static const wchar_t* CantResizeToward(Direction direction) {
+  switch (direction) {
+    case Direction::Left: return L"Can't make it narrower";
+    case Direction::Right: return L"Can't make it wider";
+    case Direction::Up: return L"Can't make it shorter";
+    case Direction::Down: return L"Can't make it taller";
+  }
+  return L"";
+}
+
+// The tiled window before (Left, Up) or after (Right, Down) the one `focused`
+// resolves to, in the workspace's order. Null at either end, or when `focused`
+// isn't tiled there (a floating window is its own target, as for size commands).
+static HWND TiledNeighborInOrder(const Workspace& workspace, HWND focused, Direction direction) {
+  const std::vector<HWND>& tiled = workspace.TiledWindows();
+  const size_t index = workspace.TiledIndex(ResolveSizeCommandTarget(workspace, focused));
+  if (index >= tiled.size()) return nullptr;
+  if (IsForward(direction)) return index + 1 < tiled.size() ? tiled[index + 1] : nullptr;
+  return index > 0 ? tiled[index - 1] : nullptr;
+}
+
+// True when arrow move and resize act on `foreground` itself, not on the tiled
+// window `focused` resolved it to: an owned window MultiWM doesn't track with a
+// title bar, such as a dialog, as GlazeWM treats it. A popup without one, such
+// as a menu, still acts on its owner.
+static bool IsDialogOfTiledWindow(const FocusedMember& focused, HWND foreground) {
+  return focused.hwnd != foreground && (GetWindowLongPtrW(foreground, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+}
+
+// Focuses the nearest window toward `direction` among every window the user
+// can see on this desktop, on any monitor, managed or not. Measured from the
+// focused window, or from the pointer when no window has focus. In a layout
+// whose windows share one tile (Monocle), steps through its tiled windows in
+// order first.
+void FocusToward(Direction direction, HWND foreground = GetForegroundWindow()) {
+  ++Diagnostics::g_runtime.counters.arrowFocusCommands;
+  if (const HWND hung = Platform::Windows::HungWindowOfGhost(foreground)) foreground = hung;
+  const auto current = LoadForegroundWorkspace(foreground);
+  HWND target = nullptr;
+  if (current && LayoutPolicyOf(current->workspace.Layout()).arrowKeysFollowOrder) {
+    target = TiledNeighborInOrder(current->workspace, current->foreground, direction);
+  }
+  if (!target) {
+    RECT from{};
+    if (!foreground || !Platform::Windows::IsFocusableWindow(foreground, &from)) {
+      POINT cursor{};
+      GetCursorPos(&cursor);
+      from = {cursor.x, cursor.y, cursor.x, cursor.y};
+    }
+    std::vector<Platform::Windows::FocusableWindow> windows = Platform::Windows::FocusableWindows();
+    std::erase_if(windows, [foreground](const auto& window) { return window.hwnd == foreground; });
+    std::vector<RECT> frames;
+    for (const auto& window : windows) frames.push_back(window.frame);
+    if (const auto nearest = Layout::NearestInDirection(from, frames, direction)) target = windows[*nearest].hwnd;
+  }
+  if (!target) return;  // Nothing that way: silent, as in other tiling WMs.
+  if (!SetForegroundWindow(target)) {
+    return ReportCommandRefused(L"Windows didn't let MultiWM focus that window", current);
+  }
+  Diagnostics::RecordEvent(L"Focus toward hwnd=%p target=%p", foreground, target);
+}
+
+// Moves the focused window toward `direction`. A tiled window swaps with the
+// nearest tiled window that way, as dropping it on that window's center does;
+// in Monocle it moves one place in the order instead. A floating window, or one
+// MultiWM doesn't manage, moves by one step.
+void MoveToward(Direction direction, HWND foreground = GetForegroundWindow()) {
+  ++Diagnostics::g_runtime.counters.arrowMoveCommands;
+  const wchar_t* action = L"Move window";
+  auto current = LoadForegroundWorkspace(foreground);
+  auto focused = LoadFocusedMember(current);
+  if (!focused || IsDialogOfTiledWindow(*focused, current->foreground)) {
+    return StepFocusedWindowDirectly(foreground, action, true, current, [direction](HWND hwnd, HMONITOR monitor) {
+      return Placement::StepWindowDirectlyToward(hwnd, monitor, direction, false);
+    });
+  }
+  if (!focused->floating && LayoutPolicyOf(focused->workspace.Layout()).arrowKeysFollowOrder) {
+    // At either end of the order: silent, as at an edge.
+    if (!TiledNeighborInOrder(focused->workspace, focused->hwnd, direction)) return;
+    return MoveFocusedWindowOneSlot(!IsForward(direction), foreground);
+  }
+
+  if (focused->floating) {
+    const WindowRecord* record = focused->workspace.Find(focused->hwnd);
+    if ((record && !record->canMove) || Platform::Windows::GhostWindowOf(focused->hwnd)) {
+      TrayUi::ShowCommandFailureToast(L"This window can't be moved", focused->monitor);
+      return;
+    }
+    switch (Placement::StepFloatingWindowToward(focused->key, focused->workspace, focused->hwnd, direction, false)) {
+      case Placement::StepResult::Done:
+        g_workspaces.Save(focused->key, focused->workspace);
+        Diagnostics::RecordEvent(L"%ls floating hwnd=%p", action, focused->hwnd);
+        break;
+      case Placement::StepResult::Unchanged:
+        break;  // Already at the edge: silent, as in other tiling WMs.
+      case Placement::StepResult::Failed:
+        TrayUi::ShowCommandFailureToast(L"Couldn't move this window", focused->monitor);
+        break;
+    }
+    return;
+  }
+
+  const std::vector<TiledDropFrame> others = TiledDropFrames(focused->workspace, focused->hwnd);
+  std::vector<RECT> frames;
+  for (const TiledDropFrame& other : others) frames.push_back(other.frame);
+  RECT from{};
+  const auto nearest = Platform::Windows::GetDisplayedWindowFrameRect(focused->hwnd, &from)
+      ? Layout::NearestInDirection(from, frames, direction) : std::nullopt;
+  if (!nearest) return;  // Nothing that way: silent, as in other tiling WMs.
+
+  Platform::Monitors::WorkspaceMetrics metrics;
+  if (!Platform::Monitors::GetWorkspaceMetrics(focused->monitor, &metrics)) return;
+  const HWND other = others[*nearest].window;
+  Workspace candidate = focused->workspace;
+  const auto kind = PrepareTiledDrop(candidate, focused->hwnd, {other, TileDropZone::Center}, metrics.workArea);
+  if (kind && Placement::CommitUserLayoutMutation(
+                  {focused->key, focused->monitor, focused->workspace, focused->hwnd, *kind, action},
+                  std::move(candidate))) {
+    Diagnostics::RecordEvent(L"%ls hwnd=%p swapped with=%p", action, focused->hwnd, other);
+  }
+}
+
+// Resizes the focused window toward `direction`: Right makes it wider, Left
+// narrower, Down taller and Up shorter, by one step. A tiled window moves its
+// right or bottom edge, or where that edge can't move (the work area's edge, or
+// a neighbor at its smallest), its left or top edge, exactly as dragging that
+// edge would.
+void ResizeToward(Direction direction, HWND foreground = GetForegroundWindow()) {
+  ++Diagnostics::g_runtime.counters.arrowResizeCommands;
+  const wchar_t* action = L"Resize window";
+  auto current = LoadForegroundWorkspace(foreground);
+  auto focused = LoadFocusedMember(current);
+  if (!focused || IsDialogOfTiledWindow(*focused, current->foreground)) {
+    return StepFocusedWindowDirectly(foreground, action, false, current, [direction](HWND hwnd, HMONITOR monitor) {
+      return Placement::StepWindowDirectlyToward(hwnd, monitor, direction, true);
+    });
+  }
+
+  if (focused->floating) {
+    const WindowRecord* record = focused->workspace.Find(focused->hwnd);
+    if ((record && !record->canResize) || Platform::Windows::GhostWindowOf(focused->hwnd)) {
+      TrayUi::ShowCommandFailureToast(L"This window can't be resized", focused->monitor);
+    } else if (Placement::StepFloatingWindowToward(focused->key, focused->workspace, focused->hwnd, direction, true) ==
+               Placement::StepResult::Done) {
+      g_workspaces.Save(focused->key, focused->workspace);
+      Diagnostics::RecordEvent(L"%ls floating hwnd=%p", action, focused->hwnd);
+    } else {
+      TrayUi::ShowCommandFailureToast(CantResizeToward(direction), focused->monitor);
+    }
+    return;
+  }
+  if (focused->workspace.Layout() == TileLayout::Monocle) {
+    TrayUi::ShowCommandFailureToast(L"Nothing to resize in Monocle", focused->monitor);
+    return;
+  }
+
+  Platform::Monitors::WorkspaceMetrics metrics;
+  if (!Platform::Monitors::GetWorkspaceMetrics(focused->monitor, &metrics)) return;
+  const bool horizontal = IsHorizontal(direction);
+  const LONG step = std::max<LONG>(
+      1, MulDiv(horizontal ? Layout::RectWidth(metrics.workArea) : Layout::RectHeight(metrics.workArea),
+                static_cast<int>(g_settings.resizeStepPercent), 100));
+  RECT frame{};
+  Platform::Windows::GetDisplayedWindowFrameRect(focused->hwnd, &frame);
+  const size_t index = focused->workspace.TiledIndex(focused->hwnd);
+  for (const bool farEdge : {true, false}) {
+    MoveSizeGesture gesture{.intent = MoveSizeIntent::Resize, .start = frame, .end = frame, .hasRects = true};
+    LONG& edge = horizontal ? (farEdge ? gesture.end.right : gesture.end.left)
+                            : (farEdge ? gesture.end.bottom : gesture.end.top);
+    edge += farEdge == IsForward(direction) ? step : -step;
+    Workspace candidate = focused->workspace;
+    if (LearnTiledResize(candidate, metrics.workArea, metrics.gap, index, gesture)) {
+      return CommitWindowSizeChange(*focused, std::move(candidate), action);
+    }
+  }
+  TrayUi::ShowCommandFailureToast(CantResizeToward(direction), focused->monitor);
+}
+
+void RunArrowCommand(ArrowAction action, Direction direction) {
+  switch (action) {
+    case ArrowAction::Focus: return FocusToward(direction);
+    case ArrowAction::Move: return MoveToward(direction);
+    case ArrowAction::Resize: return ResizeToward(direction);
   }
 }
 

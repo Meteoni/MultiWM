@@ -174,10 +174,14 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
     g_wm.ruleRuns.pendingEvents[hwnd] |= event;
     return;
   }
+  // A pin runs no actions (ADR 0006). Its Discovered actions wait until it is
+  // unpinned, as for an inactive desktop, rather than count as run; its other
+  // events are dropped.
   GUID desktopId{};
   if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty() ||
       (Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId) &&
        Platform::VirtualDesktop::IsPinnedDesktopId(desktopId))) {
+    if (event == kRuleOnDiscovered) g_wm.ruleRuns.pendingEvents[hwnd] |= event;
     return;
   }
   if (event != kRuleOnDiscovered) RunDiscoveredCommandsOnce(hwnd);

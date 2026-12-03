@@ -588,5 +588,33 @@ bool LayoutMonocleConstrained(
   return true;
 }
 
+// The index of the candidate nearest `from` toward `direction`, by KWin's rule
+// for directional focus. Only a candidate whose centre lies past `from`'s
+// centre that way counts. With `distance` how far past, and `offset` how far
+// apart the centres are across the direction, the lowest
+// distance + offset + offset² / distance wins. Ties go to the earlier
+// candidate, so list them topmost first. No value when none lies that way.
+static std::optional<size_t> NearestInDirection(const RECT& from, std::span<const RECT> candidates,
+                                                Direction direction) {
+  const POINT origin = SharedGeometry::RectCenter(from);
+  std::optional<size_t> best;
+  long long bestScore = 0;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const POINT center = SharedGeometry::RectCenter(candidates[i]);
+    const long long dx = static_cast<long long>(center.x) - origin.x;
+    const long long dy = static_cast<long long>(center.y) - origin.y;
+    const long long along = IsHorizontal(direction) ? dx : dy;
+    const long long distance = IsForward(direction) ? along : -along;
+    if (distance <= 0) continue;
+    const long long offset = std::llabs(IsHorizontal(direction) ? dy : dx);
+    const long long score = distance + offset + offset * offset / distance;
+    if (!best || score < bestScore) {
+      best = i;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 }  // namespace Layout
 

@@ -104,6 +104,10 @@ struct Counters {
   uint64_t growWindowCommands = 0;
   uint64_t shrinkWindowCommands = 0;
   uint64_t resetWindowSizeCommands = 0;
+  uint64_t arrowFocusCommands = 0;
+  uint64_t arrowMoveCommands = 0;
+  uint64_t arrowResizeCommands = 0;
+  uint64_t droppedHotkeyRepeats = 0;  // Repeats of a held key that piled up (DropQueuedRepeats).
   uint64_t rejectedOrderCommands = 0;
   uint64_t rejectedLayoutChanges = 0;
 
@@ -353,6 +357,7 @@ struct WmRuntime {
     UINT_PTR conformance = 0;     // Next conformance-lease repair or deadline.
     UINT_PTR constraintRetry = 0; // Re-asks windows for size limits they didn't report.
     UINT_PTR titleChanges = 0;    // Handles a batch of title changes (ReconcileDelayMs).
+    UINT_PTR taskSwitcher = 0;    // Re-checks the task switcher while arrow keys are paused.
   } timers;
 
   // Work collected from window events, processed by the settled lifecycle pass.
@@ -465,6 +470,13 @@ struct WmRuntime {
   // Local space-related floats batched by the current user command, if any.
   std::vector<SpaceFloat>* commandReleases = nullptr;
 
+  // The arrow-key hotkeys are unregistered while the task switcher, or a window
+  // a Leave Arrow Keys to App property matches, has focus, so Alt+Arrow
+  // reaches it; the close hotkey likewise for Leave Close Key to App
+  // (RuntimeLifecycle::FollowForegroundKeys).
+  bool arrowHotkeysPaused = false;
+  bool closeHotkeyPaused = false;
+
   // True when `hwnd` has a queued overflow request that has not run yet.
   bool HasPendingOverflow(HWND hwnd) const {
     return std::any_of(overflow.queue.begin(), overflow.queue.end(),
@@ -492,7 +504,7 @@ struct WmRuntime {
   void ResetSession() {
     for (UINT_PTR* timer : {&timers.lifecycle, &timers.discoveryRetry, &timers.overflow,
                             &timers.maintenance, &timers.conformance, &timers.constraintRetry,
-                            &timers.titleChanges}) {
+                            &timers.titleChanges, &timers.taskSwitcher}) {
       RuntimeLifecycle::CancelActorTimer(*timer);
     }
     lifecycle = {};
@@ -503,6 +515,8 @@ struct WmRuntime {
     ghosts.clear();
     ruleRuns.RediscoverAfterReload();
     ruleRuns.onTopChecked = false;
+    arrowHotkeysPaused = false;
+    closeHotkeyPaused = false;
   }
 };
 static SettingsState g_settings;

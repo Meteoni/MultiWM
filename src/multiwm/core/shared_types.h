@@ -210,7 +210,33 @@ enum HotkeyIds {
   HK_GROW_WINDOW = 9,
   HK_SHRINK_WINDOW = 10,
   HK_RESET_WINDOW_SIZE = 11,
+  // Arrow keys: each action's four directions in Direction order.
+  HK_FOCUS_LEFT = 12,
+  HK_FOCUS_RIGHT = 13,
+  HK_FOCUS_UP = 14,
+  HK_FOCUS_DOWN = 15,
+  HK_MOVE_LEFT = 16,
+  HK_MOVE_RIGHT = 17,
+  HK_MOVE_UP = 18,
+  HK_MOVE_DOWN = 19,
+  HK_RESIZE_LEFT = 20,
+  HK_RESIZE_RIGHT = 21,
+  HK_RESIZE_UP = 22,
+  HK_RESIZE_DOWN = 23,
+  HK_CLOSE_WINDOW = 24,
 };
+
+// An arrow key's direction on screen.
+enum class Direction { Left, Right, Up, Down };
+
+constexpr bool IsHorizontal(Direction direction) {
+  return direction == Direction::Left || direction == Direction::Right;
+}
+
+// Right and Down: toward larger screen coordinates.
+constexpr bool IsForward(Direction direction) {
+  return direction == Direction::Right || direction == Direction::Down;
+}
 
 // Messages consumed by the serialized WM thread.
 constexpr UINT WM_APP_MOVE_SIZE_END = WM_APP + 1;
@@ -225,7 +251,6 @@ constexpr UINT WM_APP_TILE_WORKSPACE = WM_APP + 9;
 constexpr UINT WM_APP_FOREGROUND_CHANGED = WM_APP + 10;
 constexpr UINT WM_APP_MOVE_SIZE_START = WM_APP + 11;
 constexpr UINT WM_APP_CONVERT_OLD_WINDOW_RULES = WM_APP + 12;  // Old rule format: remove in 1.19.
-
 enum class WmMessageDisposition {
   Handled,
   DispatchToWindows,
@@ -285,6 +310,9 @@ struct LayoutPolicy {
   // use the slot settling recovery moves it to. Otherwise they give no tile.
   bool predictsRecoveredTile = false;
   OrderKeys orderKeys = OrderKeys::Slots;
+  // Arrow-key focus and move step through the tiled windows in order (Left and
+  // Up: back) instead of by position, because every window shares one tile.
+  bool arrowKeysFollowOrder = false;
 };
 
 inline constexpr LayoutPolicy kLayoutPolicies[] = {
@@ -293,7 +321,7 @@ inline constexpr LayoutPolicy kLayoutPolicies[] = {
     {},  // Rows
     {},  // MasterStackH
     {},  // Dwindle
-    {},  // Monocle
+    {.arrowKeysFollowOrder = true},  // Monocle
     {.orderKeys = OrderKeys::None},  // Floating
     {.burstChainsArrivals = false, .announcesSpaceFloats = true, .edgeDropZones = true,
      .predictsRecoveredTile = true, .orderKeys = OrderKeys::SplitTree},  // Bsp
@@ -421,11 +449,16 @@ struct SettingsState {
   UINT demoteWindowKey = VK_OEM_PERIOD;
   UINT managementModeToggleKey = 'R';
   UINT floatFocusedKey = 'F';
+  UINT closeWindowKey = 0;
   UINT growWindowKey = VK_OEM_PLUS;
   UINT shrinkWindowKey = VK_OEM_MINUS;
   UINT resetWindowSizeKey = '0';
   LONG resizeStepPercent = 5;  // Of the work area's span, per grow/shrink step.
   UINT diagnosticDumpKey = 0;
+  // Held with an arrow key for each arrow action (ArrowHotkeyBinding); 0 is off.
+  UINT arrowFocusModifiers = 0;
+  UINT arrowMoveModifiers = 0;
+  UINT arrowResizeModifiers = 0;
 
   // User-facing pixel values are logical pixels at 96 DPI; scale only at a
   // concrete monitor/window boundary so stored screen geometry remains physical.
@@ -462,6 +495,7 @@ struct SettingsState {
   bool windowRulesWatchTitles = false;
   bool windowRulesWatchFocus = false;  // Some rule runs when a window is focused.
   bool windowRulesKeepOnTop = false;   // Some rule has the Keep on Top property.
+  bool windowRulesLeaveKeysByTitle = false;  // Some Leave ... to App property matches a title.
   size_t automaticWindowLimit = 0;
   bool overflowCreateDesktop = false;
   bool overflowTryOtherMonitors = false;
@@ -506,6 +540,7 @@ inline constexpr HotkeyBinding kHotkeyBindings[] = {
     {HK_MANAGEMENT_MODE_TOGGLE, L"hotkeys.ManagementModeToggleKey", &SettingsState::managementModeToggleKey,
      L"Toggle Window Management Mode", false},
     {HK_FLOAT_FOCUSED, L"hotkeys.FloatFocusedKey", &SettingsState::floatFocusedKey, L"Float Focused Window", false},
+    {HK_CLOSE_WINDOW, L"hotkeys.CloseWindowKey", &SettingsState::closeWindowKey, L"Close Focused Window", false},
     {HK_GROW_WINDOW, L"hotkeys.WindowSize.GrowKey", &SettingsState::growWindowKey, L"Grow Focused Window", true},
     {HK_SHRINK_WINDOW, L"hotkeys.WindowSize.ShrinkKey", &SettingsState::shrinkWindowKey, L"Shrink Focused Window",
      true},
@@ -514,5 +549,45 @@ inline constexpr HotkeyBinding kHotkeyBindings[] = {
     {HK_DIAGNOSTIC_DUMP, L"hotkeys.DiagnosticDumpKey", &SettingsState::diagnosticDumpKey, L"Write Diagnostic Report",
      false},
 };
+
+// What an arrow-key hotkey does to the focused window.
+enum class ArrowAction { Focus, Move, Resize };
+
+// One arrow-key hotkey: an action toward a direction, using the action's
+// modifiers (none: off). Registered after kHotkeyBindings; holding it repeats.
+struct ArrowHotkeyBinding {
+  HotkeyIds id;
+  ArrowAction action;
+  Direction direction;
+  UINT SettingsState::*modifiers;
+  const wchar_t* name;  // The action, as the settings show it.
+};
+
+inline constexpr ArrowHotkeyBinding kArrowHotkeyBindings[] = {
+    {HK_FOCUS_LEFT, ArrowAction::Focus, Direction::Left, &SettingsState::arrowFocusModifiers, L"Arrow Key Focus"},
+    {HK_FOCUS_RIGHT, ArrowAction::Focus, Direction::Right, &SettingsState::arrowFocusModifiers, L"Arrow Key Focus"},
+    {HK_FOCUS_UP, ArrowAction::Focus, Direction::Up, &SettingsState::arrowFocusModifiers, L"Arrow Key Focus"},
+    {HK_FOCUS_DOWN, ArrowAction::Focus, Direction::Down, &SettingsState::arrowFocusModifiers, L"Arrow Key Focus"},
+    {HK_MOVE_LEFT, ArrowAction::Move, Direction::Left, &SettingsState::arrowMoveModifiers, L"Arrow Key Move"},
+    {HK_MOVE_RIGHT, ArrowAction::Move, Direction::Right, &SettingsState::arrowMoveModifiers, L"Arrow Key Move"},
+    {HK_MOVE_UP, ArrowAction::Move, Direction::Up, &SettingsState::arrowMoveModifiers, L"Arrow Key Move"},
+    {HK_MOVE_DOWN, ArrowAction::Move, Direction::Down, &SettingsState::arrowMoveModifiers, L"Arrow Key Move"},
+    {HK_RESIZE_LEFT, ArrowAction::Resize, Direction::Left, &SettingsState::arrowResizeModifiers, L"Arrow Key Resize"},
+    {HK_RESIZE_RIGHT, ArrowAction::Resize, Direction::Right, &SettingsState::arrowResizeModifiers,
+     L"Arrow Key Resize"},
+    {HK_RESIZE_UP, ArrowAction::Resize, Direction::Up, &SettingsState::arrowResizeModifiers, L"Arrow Key Resize"},
+    {HK_RESIZE_DOWN, ArrowAction::Resize, Direction::Down, &SettingsState::arrowResizeModifiers,
+     L"Arrow Key Resize"},
+};
+
+constexpr UINT DirectionKey(Direction direction) {
+  switch (direction) {
+    case Direction::Left: return VK_LEFT;
+    case Direction::Right: return VK_RIGHT;
+    case Direction::Up: return VK_UP;
+    case Direction::Down: return VK_DOWN;
+  }
+  return 0;
+}
 
 struct MoveSizeGesture;

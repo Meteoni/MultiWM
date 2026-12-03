@@ -68,7 +68,16 @@ Move a tiled window to **float it** or **swap it with the window underneath**. I
 By default, hotkeys are available for tiling (Alt+T), changing layouts (Alt+L), setting the master window (Alt+M),
 moving windows through the logical order (Alt+, / .; in BSP, rotating the focused split counter-clockwise / clockwise), resizing the focused window (Alt+= / - / 0), floating a
 window (Alt+F), and switching between Automatic and Manual management (Alt+R). If another program already uses
-one of these shortcuts, a toast names it; choose a different key or modifier in the hotkey settings.
+one of these shortcuts, a toast names it; choose a different key or modifier in the hotkey settings. Closing the
+focused window, as Alt+F4 does, is off until you choose a key for **Close Focused Window**.
+
+Turn on **Arrow Key Shortcuts** under Hotkeys to focus (Alt+Arrow), move (Alt+Shift+Arrow) and resize
+(Alt+Shift+Win+Arrow) windows by where they are on screen. They work the same on tiled and floating windows.
+Focus goes to the nearest window that way, on any monitor. A tiled window swaps with its neighbor; a floating
+one moves by one step. Right and Down make a window bigger; Left and Up make it smaller. In Monocle, focus and
+move step through the windows in order. They are off by default because Alt+Left and Alt+Right are Back and
+Forward in browsers. To leave them to one app, such as a browser, give a window rule the **Leave Arrow Keys to App**
+property; **Leave Close Key to App** does the same for Close Focused Window.
 
 A small tray indicator shows the active workspace layout and provides quick access to layouts and management mode.
 
