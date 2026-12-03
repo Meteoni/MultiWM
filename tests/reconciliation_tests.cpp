@@ -1797,18 +1797,18 @@ static void RunTileWorkspaceToggleTests() {
   {
     Workspace model;
     model.SetLayout(TileLayout::Dwindle);
-    check(model.ToggleTilingOff() && model.Layout() == TileLayout::Floating &&
-              model.ToggledOffLayout() == TileLayout::Dwindle && model.Validate(f.key, L"toggle", nullptr, false),
+    check(model.Pause() && model.Layout() == TileLayout::Floating &&
+              model.PausedLayout() == TileLayout::Dwindle && model.Validate(f.key, L"toggle", nullptr, false),
           "toggling off switches to Floating and keeps the layout");
-    check(!model.ToggleTilingOff() && model.ToggledOffLayout() == TileLayout::Dwindle,
+    check(!model.Pause() && model.PausedLayout() == TileLayout::Dwindle,
           "toggling off again changes nothing");
     Workspace rolledBack;
     rolledBack.SetLayout(TileLayout::Dwindle);
-    check(rolledBack.RestoreLayoutStateFrom(model) && rolledBack.ToggledOffLayout() == TileLayout::Dwindle &&
+    check(rolledBack.RestoreLayoutStateFrom(model) && rolledBack.PausedLayout() == TileLayout::Dwindle &&
               rolledBack.HasSameLayoutStateAs(model),
           "a rollback restores the toggled-off layout");
     model.SetLayout(TileLayout::Columns);
-    check(!model.ToggledOffLayout() && model.Validate(f.key, L"toggle", nullptr, false),
+    check(!model.PausedLayout() && model.Validate(f.key, L"toggle", nullptr, false),
           "any layout change ends it");
   }
 
@@ -1841,7 +1841,7 @@ static void RunTileWorkspaceToggleTests() {
   Commands::ToggleTilingOff(f.key, monitor, f.Load());
   {
     const Workspace off = f.Load();
-    check(off.Layout() == TileLayout::Floating && off.ToggledOffLayout() == TileLayout::Columns,
+    check(off.Layout() == TileLayout::Floating && off.PausedLayout() == TileLayout::Columns,
           "the second press toggles tiling off and keeps the layout");
   }
   check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstBefore, 1) &&
@@ -1852,7 +1852,7 @@ static void RunTileWorkspaceToggleTests() {
   Commands::CycleCurrentWorkspaceLayout(monitor);
   {
     const Workspace cycled = f.Load();
-    check(cycled.Layout() == TileLayout::Rows && !cycled.ToggledOffLayout(),
+    check(cycled.Layout() == TileLayout::Rows && !cycled.PausedLayout(),
           "Cycle Layout tiles again, in the layout after the toggled-off one");
   }
 
@@ -1864,7 +1864,7 @@ static void RunTileWorkspaceToggleTests() {
   Commands::PrepareToTileAgain(f.key, monitor, f.Load());
   {
     const Workspace again = f.Load();
-    check(again.Layout() == TileLayout::Rows && !again.ToggledOffLayout() &&
+    check(again.Layout() == TileLayout::Rows && !again.PausedLayout() &&
               EqualRect(&again.Find(second)->floatingRect, &moved),
           "the next press tiles again in that layout, remembering where each window is now");
   }
@@ -1909,6 +1909,135 @@ static void RunTileWorkspaceToggleTests() {
 
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u Tile Workspace toggle checks.\n", check.passed);
+}
+
+// Pause Tiling: the first pause leaves every window where it is, and a paused
+// workspace admits no new window in Automatic mode; resuming brings the layout
+// back as it was, and the next pause puts each window back where it was left.
+// Resumes run in Manual mode: an Automatic one discovers every window on the
+// monitor. Real invisible windows, really placed.
+static void RunPauseWorkspaceTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND second = f.CreateTestWindow(nullptr);
+  const HWND arrival = f.CreateTestWindow(nullptr);
+  const HMONITOR monitor = f.key.ResolveMonitor();
+
+  Workspace workspace;
+  workspace.SetLayout(TileLayout::Columns);
+  for (HWND window : {f.hwnd, second}) {
+    workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+    workspace.MarkSettled(window);
+  }
+  check(workspace.StepTiledSize(f.workArea, f.metrics.gap, 0, true, 10), "widen the first column");
+  g_workspaces.Save(f.key, workspace);
+  Placement::ArrangeWorkspace(f.key);
+  const RECT firstTile = FloatingWindowFixture::Frame(f.hwnd);
+  const RECT secondTile = FloatingWindowFixture::Frame(second);
+  const std::vector<double> weights = f.Load().GridWeights();
+
+  Commands::TogglePauseWorkspace(monitor);
+  {
+    const Workspace paused = f.Load();
+    check(paused.Layout() == TileLayout::Floating && paused.PausedLayout() == TileLayout::Columns,
+          "Pause Tiling pauses the workspace, keeping its layout");
+    check(EqualRect(&paused.Find(f.hwnd)->floatingRect, &firstTile) &&
+              EqualRect(&paused.Find(second)->floatingRect, &secondTile),
+          "and remembers where each window is, for a restore while paused");
+    check(paused.WindowsAwaitingFloatingPlacement().empty(), "it moves no window");
+  }
+  bool dimmed = false;
+  check(TrayUi::IconLayoutFor(f.key, &dimmed) == TileLayout::Columns && dimmed,
+        "the tray shows the paused layout, dimmed");
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstTile, 1) &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(second), secondTile, 1),
+        "every window stays where it is");
+
+  // Automatic discovery leaves a new window alone while the workspace is paused.
+  g_wm.managementMode = ManagementMode::Automatic;
+  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {arrival});
+  check(!f.Load().HasRecord(arrival), "a paused workspace admits no new window in Automatic mode");
+  g_wm.managementMode = ManagementMode::Manual;
+
+  // The user moves a window while paused; resuming tiles it again as it was.
+  FloatingWindowFixture::AppMove(second, f.workArea.left + 50, f.workArea.top + 60, 400, 300);
+  const RECT moved = FloatingWindowFixture::Frame(second);
+  Commands::TogglePauseWorkspace(monitor);
+  {
+    const Workspace resumed = f.Load();
+    check(resumed.Layout() == TileLayout::Columns && !resumed.PausedLayout() && resumed.GridWeights() == weights,
+          "pressing it again resumes the layout with its sizes");
+  }
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstTile, 1) &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(second), secondTile, 1),
+        "and puts each window back in its tile");
+  check(TrayUi::IconLayoutFor(f.key, &dimmed) == TileLayout::Columns && !dimmed,
+        "a tiled workspace in Manual mode isn't dimmed");
+
+  // The next pause brings back the user's arrangement; resuming tiles again.
+  Commands::TogglePauseWorkspace(monitor);
+  check(f.Load().PausedLayout() == TileLayout::Columns &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(second), moved, 1) &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstTile, 1),
+        "the next pause puts each window back where it was left");
+  Commands::TogglePauseWorkspace(monitor);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(second), secondTile, 1), "and resuming tiles it again");
+
+  // Choosing the Floating layout for a paused workspace ends the pause.
+  Commands::TogglePauseWorkspace(monitor);
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
+  check(f.Load().Layout() == TileLayout::Floating && !f.Load().PausedLayout(),
+        "choosing Floating for a paused workspace makes it plain Floating");
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Columns, monitor);
+  // Once resumed, discovery admits the window opened meanwhile, keeping where
+  // it was during the pause for the next one.
+  const RECT arrivalWhilePaused = FloatingWindowFixture::Frame(arrival);
+  g_wm.managementMode = ManagementMode::Automatic;
+  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {arrival}, nullptr, true);
+  {
+    const Workspace joined = f.Load();
+    check(joined.IsTiled(arrival) && joined.Find(arrival)->hasFloatingRect &&
+              EqualRect(&joined.Find(arrival)->floatingRect, &arrivalWhilePaused),
+          "once resumed, discovery admits the new window and remembers where it was while paused");
+  }
+  g_wm.managementMode = ManagementMode::Manual;
+
+  // The Floating layout has nothing to pause.
+  Workspace floating = f.Load();
+  floating.SetLayout(TileLayout::Floating);
+  g_workspaces.Save(f.key, floating);
+  Commands::TogglePauseWorkspace(monitor);
+  check(f.Load().Layout() == TileLayout::Floating && !f.Load().PausedLayout(), "the Floating layout isn't paused");
+
+  // A maximized window keeps its tile, so its workspace is still tiling.
+  Workspace maximized;
+  maximized.SetLayout(TileLayout::Dwindle);
+  maximized.AdmitTiled(FloatingWindowFixture::Record(f.hwnd));
+  maximized.Suspend(f.hwnd, SuspensionReason::Maximized);
+  g_workspaces.Save(f.key, maximized);
+  check(TrayUi::IconLayoutFor(f.key, &dimmed) == TileLayout::Dwindle && !dimmed,
+        "a workspace whose only window is maximized isn't dimmed in Manual mode");
+
+  // With nothing tiled, Manual mode dims the icon until Tile Workspace tiles
+  // it, and has nothing to pause. Automatic mode would tile the next window.
+  Workspace empty;
+  empty.SetLayout(TileLayout::Dwindle);
+  g_workspaces.Save(f.key, empty);
+  check(TrayUi::IconLayoutFor(f.key, &dimmed) == TileLayout::Dwindle && dimmed,
+        "an untiled workspace in Manual mode shows its layout dimmed");
+  Commands::TogglePauseWorkspace(monitor);
+  check(!f.Load().PausedLayout(), "and Pause Tiling has nothing to pause there");
+  g_wm.managementMode = ManagementMode::Automatic;
+  check(TrayUi::IconLayoutFor(f.key, &dimmed) == TileLayout::Dwindle && !dimmed,
+        "an empty workspace in Automatic mode isn't dimmed");
+  g_wm.managementMode = ManagementMode::Manual;
+  empty.SetLayout(TileLayout::Floating);
+  g_workspaces.Save(f.key, empty);
+  check(TrayUi::IconLayoutFor(f.key, &dimmed) == TileLayout::Floating && !dimmed,
+        "nor is the Floating layout, whatever the mode");
+
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u pause workspace checks.\n", check.passed);
 }
 
 // An arrangement while the user drags a tiled window (another window opened, a
@@ -4503,7 +4632,7 @@ static void RunDiagnosticReportShapeTest() {
   }
   // Includes the adaptive split settings measured from saved dividers.
   // Intentional report format changes must update this value.
-  if (digest != 0xf3a94c17a19240dfull) {
+  if (digest != 0xb393f3a1649401c8ull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
@@ -5293,6 +5422,7 @@ int main() {
   RunBspDragTests();
   RunTileWorkspaceGeometryTests();
   RunTileWorkspaceToggleTests();
+  RunPauseWorkspaceTests();
   RunDraggedWindowPlacementTests();
   RunOverlaySurfaceReleaseTests();
   RunToastIconTests();

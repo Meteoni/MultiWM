@@ -49,7 +49,7 @@ continuous polling.
 ## Getting Started
 Move a tiled window to **float it** or **swap it with the window underneath**. In BSP, drop near an edge to split the target tile or in the center to swap. Windows sharing a divider swap on center and parallel edge drops, and rotate on perpendicular edge drops. The preview fills the destination of the dragged window and outlines the destination of the other window.
 
-By default, hotkeys are available for tiling (Alt+T), changing layouts (Alt+L), setting the master window (Alt+M),
+By default, hotkeys are available for tiling (Alt+T), pausing a workspace (Alt+P), changing layouts (Alt+L), setting the master window (Alt+M),
 moving windows through the logical order (Alt+, / .; in BSP, rotating the focused split), resizing the focused window (Alt+= / - / 0),
 floating a window (Alt+F), and switching between Automatic and Manual management (Alt+R).
 If another program already uses one of these shortcuts, a toast names it. A hotkey that can't act,
@@ -61,7 +61,7 @@ back where they were and dims the tray icon until you tile again.
 Turn on **Arrow Key Shortcuts** under Hotkeys to focus (Alt+Arrow), move (Alt+Shift+Arrow) and resize (Alt+Shift+Win+Arrow)
 windows by where they are on screen, tiled or floating. They are off by default because Alt+Left and Alt+Right are Back and Forward in browsers.
 
-A small tray indicator shows the active workspace layout and provides quick access to layouts and management mode.
+A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
 
 ## Contributing
 MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)! Pull requests are welcome!
@@ -311,6 +311,9 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
   - TileToggles: false
     $name: Tile Workspace Toggles (Manual Mode Only)
     $description: Pressing it again puts the windows back where they were and dims the tray icon. The next press tiles them again.
+  - PauseKey: "P"
+    $name: Pause Tiling
+    $description: Press again to resume.
   - LayoutKey: "L"
     $name: Cycle Layout
   - SwapMasterKey: "M"

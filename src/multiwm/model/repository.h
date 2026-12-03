@@ -22,10 +22,15 @@ std::optional<TileLayout> WorkspaceRepository::LayoutOf(const DesktopMonitorKey&
   return it->second.Layout();
 }
 
-std::optional<TileLayout> WorkspaceRepository::ToggledOffLayoutOf(const DesktopMonitorKey& key) const {
+bool WorkspaceRepository::HasLayoutMembers(const DesktopMonitorKey& key) const {
+  const auto it = states_.find(key);
+  return it != states_.end() && it->second.HasLayoutMembers();
+}
+
+std::optional<TileLayout> WorkspaceRepository::PausedLayoutOf(const DesktopMonitorKey& key) const {
   const auto it = states_.find(key);
   if (it == states_.end()) return std::nullopt;
-  return it->second.ToggledOffLayout();
+  return it->second.PausedLayout();
 }
 
 void WorkspaceRepository::Save(

@@ -95,6 +95,7 @@ struct Counters {
   uint64_t conformanceLeaseExpiredStale = 0;
 
   uint64_t tileCommands = 0;
+  uint64_t pauseCommands = 0;
   uint64_t layoutCycleCommands = 0;
   uint64_t floatFocusedCommands = 0;
   uint64_t swapMasterCommands = 0;

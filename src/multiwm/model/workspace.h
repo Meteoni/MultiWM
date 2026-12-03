@@ -319,6 +319,9 @@ class Workspace {
   // excluded when choosing the leaf it will split.
   HWND LastFocusedTiledWindow(HWND excluded = nullptr) const;
   bool HasSuspended() const;
+  // True when a window is tiled, or suspended (maximized, say) and keeping its
+  // tile: the workspace is tiling.
+  bool HasLayoutMembers() const { return !windows_.empty() || HasSuspended(); }
   // True when every tiled window appears in `snapshot`.
   bool AllTiledVisible(const std::vector<HWND>& snapshot) const;
 
@@ -341,18 +344,19 @@ class Workspace {
 
   // --- Layout and order ------------------------------------------------------
 
-  // Switches layout. Remembered geometry for the new layout family is reused if
-  // the tiled windows are unchanged since it was saved. No-op if already active.
-  // Leaving the Floating layout drops the floating placements its members wait for.
-  // A change ends ToggledOffLayout.
+  // Switches layout. Remembered geometry for the new layout family is reused,
+  // fitted to windows that left or arrived since (RefitRememberedWeights). No-op
+  // if already active, except that it always ends PausedLayout: choosing the
+  // Floating layout for a paused workspace makes it plain Floating. Leaving the
+  // Floating layout drops the floating placements its members wait for.
   void SetLayout(TileLayout layout);
-  // Switches to the Floating layout, which puts the windows back where they
-  // were, and keeps the current layout as ToggledOffLayout. False in the
-  // Floating layout.
-  bool ToggleTilingOff();
-  // The layout Tile Workspace toggled off (Tile Workspace Toggles), which the
-  // next Tile Workspace tiles in again. Only ever set in the Floating layout.
-  std::optional<TileLayout> ToggledOffLayout() const { return toggledOffLayout_; }
+  // Pauses the workspace: switches to the Floating layout and keeps the current
+  // layout as PausedLayout. Moves no window; the caller decides where they go.
+  // False in the Floating layout.
+  bool Pause();
+  // The layout a paused workspace (see the Vocabulary in CONTRIBUTING.md) tiles
+  // in again. Only ever set in the Floating layout.
+  std::optional<TileLayout> PausedLayout() const { return pausedLayout_; }
   // Moves to the layout after the current one in `cycle` (wrapping; the first
   // entry if the current layout is not listed). False if `cycle` is empty or
   // would not change the layout.
@@ -646,7 +650,7 @@ class Workspace {
   void RelaxDwindlePushes(const RECT& workArea, LONG gap, size_t afterSplit, size_t keepIndex);
 
   TileLayout layout_ = TileLayout::MasterStack;
-  std::optional<TileLayout> toggledOffLayout_;
+  std::optional<TileLayout> pausedLayout_;
   std::vector<HWND> windows_;
   std::unordered_map<HWND, WindowRecord> records_;
   double masterRatio_ = 0.5;
@@ -714,8 +718,10 @@ class WorkspaceRepository {
   bool Contains(const DesktopMonitorKey& key) const;
   // The layout of `key`'s saved workspace, without copying it.
   std::optional<TileLayout> LayoutOf(const DesktopMonitorKey& key) const;
-  // The ToggledOffLayout of `key`'s saved workspace, without copying it.
-  std::optional<TileLayout> ToggledOffLayoutOf(const DesktopMonitorKey& key) const;
+  // Workspace::HasLayoutMembers of `key`'s saved workspace, without copying it.
+  bool HasLayoutMembers(const DesktopMonitorKey& key) const;
+  // The PausedLayout of `key`'s saved workspace, without copying it.
+  std::optional<TileLayout> PausedLayoutOf(const DesktopMonitorKey& key) const;
   // Stores a copy of `workspace` under `key`, replacing any previous one, and
   // updates the HWND -> owner index. Logs (but still saves) invariant violations.
   void Save(const DesktopMonitorKey& key, const Workspace& workspace);

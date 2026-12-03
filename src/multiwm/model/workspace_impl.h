@@ -109,9 +109,9 @@ bool Workspace::Validate(
   if (!std::isfinite(masterRatio_) || masterRatio_ < 0.1 || masterRatio_ > 0.9) {
     fail(L"master ratio is outside the supported range");
   }
-  if (toggledOffLayout_ &&
-      (layout_ != TileLayout::Floating || *toggledOffLayout_ == TileLayout::Floating)) {
-    fail(L"a toggled-off layout outside the Floating layout");
+  if (pausedLayout_ &&
+      (layout_ != TileLayout::Floating || *pausedLayout_ == TileLayout::Floating)) {
+    fail(L"a paused layout outside the Floating layout");
   }
 
   if (IsGridLayout(layout_)) {
@@ -1232,6 +1232,7 @@ void Workspace::ResetSuspendedLayoutHints() {
 
 void Workspace::SetLayout(TileLayout layout) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SetLayout");
+  pausedLayout_.reset();
   if (layout_ == layout) return;
 
   if (layout_ == TileLayout::Floating) {
@@ -1242,7 +1243,6 @@ void Workspace::SetLayout(TileLayout layout) {
   }
   RememberCurrentLayoutGeometry();
   layout_ = layout;
-  toggledOffLayout_.reset();
   inheritedSlotWeights_.clear();
   ResetSuspendedLayoutHints();
   RestoreRememberedLayoutGeometry();
@@ -1266,12 +1266,12 @@ bool Workspace::CycleLayout(const std::vector<TileLayout>& cycle) {
   return true;
 }
 
-bool Workspace::ToggleTilingOff() {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::ToggleTilingOff");
+bool Workspace::Pause() {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::Pause");
   if (layout_ == TileLayout::Floating) return false;
   const TileLayout tiled = layout_;
   SetLayout(TileLayout::Floating);
-  toggledOffLayout_ = tiled;
+  pausedLayout_ = tiled;
   return true;
 }
 
@@ -1312,7 +1312,7 @@ bool Workspace::HasSameLayoutStateAs(const Workspace& other) const {
          record.savedSlot.wasMaster != saved.wasMaster)) return false;
   }
   return windows_ == other.windows_ &&
-      layout_ == other.layout_ && toggledOffLayout_ == other.toggledOffLayout_ &&
+      layout_ == other.layout_ && pausedLayout_ == other.pausedLayout_ &&
       masterRatio_ == other.masterRatio_ &&
       inheritedSlotWeights_ == other.inheritedSlotWeights_ &&
       stackWeights_ == other.stackWeights_ &&
@@ -1329,7 +1329,7 @@ bool Workspace::HasSameLayoutStateAs(const Workspace& other) const {
 void Workspace::CopyLayoutGeometryFrom(const Workspace& source) {
   windows_ = source.windows_;
   layout_ = source.layout_;
-  toggledOffLayout_ = source.toggledOffLayout_;
+  pausedLayout_ = source.pausedLayout_;
   masterRatio_ = source.masterRatio_;
   inheritedSlotWeights_ = source.inheritedSlotWeights_;
   stackWeights_ = source.stackWeights_;

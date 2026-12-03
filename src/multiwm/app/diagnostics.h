@@ -718,6 +718,7 @@ static constexpr DiagnosticCounterRowSpec kRuntimeCounterRows[] = {
     {L"Display/work-area signals", &Counters::displayTopologySignals},
     {L"WinEvent hook install failures", &Counters::winEventHookInstallFailures},
     {L"Tile commands", &Counters::tileCommands},
+    {L"Pause commands", &Counters::pauseCommands},
     {L"Layout cycle commands", &Counters::layoutCycleCommands},
     {L"Float focused commands", &Counters::floatFocusedCommands},
     {L"Swap master commands", &Counters::swapMasterCommands},

@@ -143,7 +143,8 @@ static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
 }
 
 // Adds one entry per current monitor that has a workspace on `desktop`. Monitors
-// without a workspace yet are left out, so the companion gives no hint there.
+// without a workspace yet, or with a paused one (which admits no new window),
+// are left out, so the companion gives no hint there.
 static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody* body) {
   std::vector<HMONITOR> monitors;
   Reconcile::EnumerateCurrentMonitors(monitors);
@@ -157,8 +158,8 @@ static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody
     MONITORINFO monitorInfo{sizeof(monitorInfo)};
     Platform::Monitors::WorkspaceMetrics metrics;
     if (!DesktopMonitorKey::FromHMonitor(desktop, monitor, &key) ||
-        !g_workspaces.Load(key, &workspace) || !GetMonitorInfoW(monitor, &monitorInfo) ||
-        !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) {
+        !g_workspaces.Load(key, &workspace) || workspace.PausedLayout() ||
+        !GetMonitorInfoW(monitor, &monitorInfo) || !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) {
       continue;
     }
 

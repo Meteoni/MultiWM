@@ -413,9 +413,7 @@ static bool TryRollbackPendingLayoutMutation(
   g_workspaces.Save(key, restored);
   *workspace = std::move(restored);
   g_pendingProofs.DiscardLayoutMutation(key);
-  // A rollback can return to a workspace Tile Workspace toggled off.
-  const std::optional<TileLayout> toggledOff = workspace->ToggledOffLayout();
-  TrayUi::UpdateIcon(toggledOff.value_or(workspace->Layout()), monitor, toggledOff.has_value());
+  TrayUi::RefreshForMonitor(monitor);  // A rollback can return to a paused workspace.
   return true;
 }
 

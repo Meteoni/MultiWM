@@ -13,6 +13,7 @@ constexpr UINT kContextTileWorkspace = 41001;
 constexpr UINT kContextToggleMode = 41002;
 constexpr UINT kContextLayoutBase = 41100;
 constexpr UINT kContextConvertOldRules = 41003;  // Old rule format: remove in 1.19.
+constexpr UINT kContextPauseWorkspace = 41004;
 // The tray text's height for an icon kTrayTextDesignSize pixels square; it
 // scales with the icon.
 constexpr int kTrayTextDesignSize = 32;
@@ -46,7 +47,7 @@ struct TraySession {
   bool iconAdded = false;
   bool systemLightTheme = false;
   TileLayout displayedLayout = TileLayout::COUNT;
-  bool displayedDimmed = false;  // The workspace shown is toggled off (IconLayoutFor).
+  bool displayedDimmed = false;  // The workspace shown isn't tiling (IconLayoutFor).
   GUID displayedDesktopId{};
   bool haveDisplayedDesktopId = false;
   HMONITOR displayedMonitor = nullptr;
@@ -80,13 +81,21 @@ static TileLayout LayoutShownFor(const DesktopMonitorKey& key) {
   return Reconcile::ResolveInitialWorkspaceLayout(key);
 }
 
-// The layout the tray icon shows for `key`: LayoutShownFor, except that a
-// workspace Tile Workspace toggled off shows the layout it tiles in again,
-// dimmed (`*dimmed` set).
+// The layout the tray icon shows for `key`, and whether it is dimmed: MultiWM
+// isn't tiling the workspace, and Tile Workspace would tile it in that layout.
+// That is a paused workspace, shown with the layout it was paused from, or in
+// Manual mode one with no layout member (Workspace::HasLayoutMembers: a
+// maximized window keeps its tile). The Floating layout never dims: it
+// doesn't tile by choice. Neither does an empty Automatic workspace, which
+// tiles its next window.
 static TileLayout IconLayoutFor(const DesktopMonitorKey& key, bool* dimmed) {
-  const std::optional<TileLayout> toggledOff = g_workspaces.ToggledOffLayoutOf(key);
-  *dimmed = toggledOff.has_value();
-  return toggledOff ? *toggledOff : LayoutShownFor(key);
+  if (const std::optional<TileLayout> paused = g_workspaces.PausedLayoutOf(key)) {
+    *dimmed = true;
+    return *paused;
+  }
+  const TileLayout layout = LayoutShownFor(key);
+  *dimmed = RuntimeLifecycle::IsManualMode() && layout != TileLayout::Floating && !g_workspaces.HasLayoutMembers(key);
+  return layout;
 }
 
 static void LoadSettings() {
@@ -233,7 +242,7 @@ static HICON CreateTextIcon(TileLayout layout, int size) {
 }
 
 // `source`, a `size`-pixel icon, in grey at kDimmedIconOpacityPercent: the tray
-// icon of a workspace Tile Workspace toggled off. Grey, so a custom colored
+// icon of a paused workspace. Grey, so a custom colored
 // icon dims too. An icon without alpha takes its transparency from its mask.
 // nullptr when the icon's pixels can't be read (a monochrome icon has none).
 static HICON CreateDimmedIcon(HICON source, int size) {
@@ -314,8 +323,8 @@ static std::wstring MonitorTooltipLabel(HMONITOR monitor, size_t fallbackIndex) 
   return fallback;
 }
 
-// A layout as the tooltip names it: marked when Tile Workspace toggled it off.
-static constexpr wchar_t kToggledOffSuffix[] = L" (off)";
+// After a layout's name in the tooltip when its icon is dimmed (IconLayoutFor).
+static constexpr wchar_t kNotTilingSuffix[] = L" (not tiling)";
 
 static void SetTooltip(TileLayout layout, bool dimmed) {
   std::vector<HMONITOR> monitors;
@@ -328,7 +337,7 @@ static void SetTooltip(TileLayout layout, bool dimmed) {
   if (monitors.size() <= 1) {
     tooltip = L"MultiWM - ";
     tooltip += LayoutDisplayName(layout);
-    if (dimmed) tooltip += kToggledOffSuffix;
+    if (dimmed) tooltip += kNotTilingSuffix;
   } else {
     GUID desktopId{};
     bool haveDesktop = RuntimeLifecycle::GetActiveDesktopId(&desktopId);
@@ -340,16 +349,16 @@ static void SetTooltip(TileLayout layout, bool dimmed) {
     if (!haveDesktop) {
       tooltip = L"MultiWM - ";
       tooltip += LayoutDisplayName(layout);
-      if (dimmed) tooltip += kToggledOffSuffix;
+      if (dimmed) tooltip += kNotTilingSuffix;
     } else {
       tooltip = L"MultiWM";
       for (size_t i = 0; i < monitors.size(); ++i) {
         const HMONITOR monitor = monitors[i];
         TileLayout monitorLayout = g_settings.defaultLayout;
-        bool monitorToggledOff = false;
+        bool monitorDimmed = false;
         DesktopMonitorKey key{};
         if (DesktopMonitorKey::FromHMonitor(desktopId, monitor, &key)) {
-          monitorLayout = IconLayoutFor(key, &monitorToggledOff);
+          monitorLayout = IconLayoutFor(key, &monitorDimmed);
         }
 
         tooltip += L"\n";
@@ -359,7 +368,7 @@ static void SetTooltip(TileLayout layout, bool dimmed) {
         tooltip += MonitorTooltipLabel(monitor, i);
         tooltip += L": ";
         tooltip += LayoutToastText(monitorLayout);
-        if (monitorToggledOff) tooltip += kToggledOffSuffix;
+        if (monitorDimmed) tooltip += kNotTilingSuffix;
       }
     }
   }
@@ -396,8 +405,8 @@ static bool AddIconToShell() {
   return true;
 }
 
-// Shows `layout`'s icon for `monitor`, `dimmed` for a workspace Tile Workspace
-// toggled off (IconLayoutFor).
+// Shows `layout`'s icon for `monitor`, `dimmed` for a paused workspace
+// (IconLayoutFor).
 static void UpdateIcon(TileLayout layout, HMONITOR monitor, bool dimmed) {
   if (!g_session.trayWindow || layout == TileLayout::COUNT) return;
 
@@ -550,9 +559,16 @@ static void ShowDesktopSwitchToasts(const GUID& desktopId) {
   Reconcile::EnumerateCurrentMonitors(monitors);
   for (HMONITOR monitor : monitors) {
     TileLayout layout = g_settings.defaultLayout;
+    bool dimmed = false;
     DesktopMonitorKey key{};
-    if (DesktopMonitorKey::FromHMonitor(desktopId, monitor, &key)) layout = LayoutShownFor(key);
-    ShowLayoutToast(layout, monitor);
+    if (DesktopMonitorKey::FromHMonitor(desktopId, monitor, &key)) layout = IconLayoutFor(key, &dimmed);
+    if (!dimmed) {
+      ShowLayoutToast(layout, monitor);
+      continue;
+    }
+    // As the tooltip names it (kNotTilingSuffix).
+    const std::wstring text = std::wstring(LayoutToastText(layout)) + kNotTilingSuffix;
+    ShowStatusToast(text.c_str(), monitor);
   }
 }
 
@@ -599,6 +615,14 @@ static void ShowContextMenu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   }
   AppendMenuW(menu, MF_STRING, kContextTileWorkspace, L"Tile Workspace");
+  // Pause Tiling, named for what it will do; greyed where nothing tiles.
+  DesktopMonitorKey key{};
+  const bool haveKey = Platform::Monitors::GetCurrentWorkspaceKey(monitor, &key);
+  const bool paused = haveKey && g_workspaces.PausedLayoutOf(key).has_value();
+  const bool pausable =
+      paused || (haveKey && !Commands::NothingToPause(LayoutShownFor(key), g_workspaces.HasLayoutMembers(key)));
+  AppendMenuW(menu, MF_STRING | (pausable ? 0 : MF_GRAYED), kContextPauseWorkspace,
+              paused ? L"Resume Tiling" : L"Pause Tiling");
   const ManagementMode targetMode = RuntimeLifecycle::IsAutomaticMode()
                                         ? ManagementMode::Manual
                                         : ManagementMode::Automatic;
@@ -609,7 +633,9 @@ static void ShowContextMenu() {
 
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-  const TileLayout currentLayout = GetMonitorLayoutOrDefault(monitor);
+  // A paused workspace has no active layout: each choice tiles it, or for
+  // Floating ends the pause.
+  const TileLayout currentLayout = paused ? TileLayout::COUNT : GetMonitorLayoutOrDefault(monitor);
   for (size_t i = 0; i < g_settings.layoutCycle.size(); ++i) {
     const TileLayout layout = g_settings.layoutCycle[i];
     const UINT command = kContextLayoutBase + static_cast<UINT>(i);
@@ -654,6 +680,11 @@ static void ShowContextMenu() {
     PostThreadMessageW(
         threadId, WM_APP_TILE_WORKSPACE,
         reinterpret_cast<WPARAM>(monitor), 0);
+    return;
+  }
+
+  if (command == kContextPauseWorkspace) {
+    PostThreadMessageW(threadId, WM_APP_PAUSE_WORKSPACE, reinterpret_cast<WPARAM>(monitor), 0);
     return;
   }
 

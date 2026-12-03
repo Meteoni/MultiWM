@@ -224,6 +224,7 @@ enum HotkeyIds {
   HK_RESIZE_UP = 22,
   HK_RESIZE_DOWN = 23,
   HK_CLOSE_WINDOW = 24,
+  HK_PAUSE_WORKSPACE = 25,
 };
 
 // An arrow key's direction on screen.
@@ -251,6 +252,7 @@ constexpr UINT WM_APP_TILE_WORKSPACE = WM_APP + 9;
 constexpr UINT WM_APP_FOREGROUND_CHANGED = WM_APP + 10;
 constexpr UINT WM_APP_MOVE_SIZE_START = WM_APP + 11;
 constexpr UINT WM_APP_CONVERT_OLD_WINDOW_RULES = WM_APP + 12;  // Old rule format: remove in 1.19.
+constexpr UINT WM_APP_PAUSE_WORKSPACE = WM_APP + 13;  // wParam: the HMONITOR.
 enum class WmMessageDisposition {
   Handled,
   DispatchToWindows,
@@ -443,6 +445,7 @@ struct SettingsState {
 
   UINT tilingModifiers = MOD_ALT;
   UINT tileKey = 'T';
+  UINT pauseWorkspaceKey = 'P';
   UINT layoutKey = 'L';
   UINT swapMasterKey = 'M';
   UINT promoteWindowKey = VK_OEM_COMMA;
@@ -455,8 +458,8 @@ struct SettingsState {
   UINT resetWindowSizeKey = '0';
   LONG resizeStepPercent = 5;  // Of the work area's span, per grow/shrink step.
   UINT diagnosticDumpKey = 0;
-  // In Manual mode, Tile Workspace on a tiled workspace puts its windows back
-  // where they were (Workspace::ToggleTilingOff).
+  // In Manual mode, Tile Workspace on a tiled workspace pauses it and puts its
+  // windows back where they were (Commands::ToggleTilingOff).
   bool tileWorkspaceToggles = false;
   // Held with an arrow key for each arrow action (ArrowHotkeyBinding); 0 is off.
   UINT arrowFocusModifiers = 0;
@@ -535,6 +538,7 @@ struct HotkeyBinding {
 
 inline constexpr HotkeyBinding kHotkeyBindings[] = {
     {HK_TILE, L"hotkeys.TileKey", &SettingsState::tileKey, L"Tile Workspace", false},
+    {HK_PAUSE_WORKSPACE, L"hotkeys.PauseKey", &SettingsState::pauseWorkspaceKey, L"Pause Tiling", false},
     {HK_LAYOUT, L"hotkeys.LayoutKey", &SettingsState::layoutKey, L"Cycle Layout", false},
     {HK_SWAP_MASTER, L"hotkeys.SwapMasterKey", &SettingsState::swapMasterKey, L"Set Master Window", false},
     {HK_PROMOTE_WINDOW, L"hotkeys.PromoteWindowKey", &SettingsState::promoteWindowKey, L"Promote Focused Window",

@@ -273,9 +273,12 @@ static bool TileWorkspaceToggles() {
   return g_settings.tileWorkspaceToggles && RuntimeLifecycle::IsManualMode();
 }
 
-// Tile Workspace Toggles: remembers the current frame, captured at `dpi`, of
-// each tiled window not in `known`, so putting the windows back returns it
-// there. Windows it already knew were remembered when they last left a tile.
+// Tile Workspace in Manual mode, or windows joining a workspace that resumes
+// from a pause: remembers the current frame, captured at `dpi`, of each tiled
+// window not in `known`: where the user left it untiled. Pausing (by either
+// key) or floating it then puts it back there. Windows it already knew were
+// remembered when they last left a tile. Automatic admission otherwise tiles a
+// window as it opens, so where it was before is the app's choice, not the user's.
 static void RememberFramesBeforeTiling(
     Workspace& workspace, const std::unordered_set<HWND>& known, UINT dpi) {
   for (HWND hwnd : workspace.TiledWindows()) {
@@ -435,7 +438,9 @@ static bool EnsureWorkspaceFromSnapshot(
   RestoreSuspendedSnapshot(workspace, snapshot);
   if (adoptCurrentGeometry) ReadoptFloatingSnapshot(workspace, snapshot, metrics.dpi);
   AdmitUntrackedSnapshot(workspace, snapshot, true, false);
-  if (adoptCurrentGeometry && TileWorkspaceToggles()) RememberFramesBeforeTiling(workspace, known, metrics.dpi);
+  if (adoptCurrentGeometry && RuntimeLifecycle::IsManualMode()) {
+    RememberFramesBeforeTiling(workspace, known, metrics.dpi);
+  }
 
   if (adoptCurrentGeometry) {
     Placement::RefreshWorkspaceNativeConstraints(workspace, true, L"Tile Workspace");
@@ -941,10 +946,13 @@ struct WorkspaceDiscovery {
 // DesktopChanged schedules a retry without importing this snapshot. Other outcomes
 // may query native windows and save ownership repairs; nothing is placed here
 // (arrangement places new floating windows). Saved means the requested workspace
-// itself was saved. Input snapshots are never retained.
+// itself was saved. Input snapshots are never retained. With
+// `rememberArrivalFrames` (a workspace resuming from a pause), each window it
+// tiles keeps its current frame, where it was while the workspace was paused,
+// for the next pause to return it to (RememberFramesBeforeTiling).
 static WorkspaceDiscovery DiscoverWorkspaceWindows(
     HMONITOR monitor, const GUID& desktopId, const std::vector<HWND>& snapshot,
-    const std::vector<HWND>* suspendedSnapshot = nullptr) {
+    const std::vector<HWND>* suspendedSnapshot = nullptr, bool rememberArrivalFrames = false) {
   WorkspaceDiscovery result;
   if (!Platform::Monitors::IsLiveMonitorHandle(monitor)) return result;
 
@@ -953,7 +961,9 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
 
   Workspace workspace;
   const bool workspaceExisted = g_workspaces.Load(key, &workspace);
-  const bool admitUntracked = RuntimeLifecycle::IsAutomaticMode();
+  // A paused workspace takes no new windows; they join when it resumes.
+  const bool admitUntracked =
+      RuntimeLifecycle::IsAutomaticMode() && !(workspaceExisted && workspace.PausedLayout());
   const bool initializing = !workspaceExisted && admitUntracked;
   const std::vector<HWND> initialSnapshot = initializing
       ? Platform::Windows::CollectWorkspaceWindowsForInitialization(monitor, desktopId)
@@ -969,6 +979,10 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
 
   bool hasState = g_workspaces.Load(key, &workspace);
   if (!hasState) workspace = MakeDefaultWorkspace(key);
+  std::unordered_set<HWND> known;
+  if (rememberArrivalFrames) {
+    for (const auto& [hwnd, record] : workspace.Records()) known.insert(hwnd);
+  }
 
   if (initializing &&
       SeedInitialSnapshot(workspace, initialSnapshot, true)) {
@@ -989,6 +1003,9 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
           workspace, *suspendedSnapshot, admitUntracked, true)) {
     hasState = true;
     changed = true;
+  }
+  if (rememberArrivalFrames && !newlyAdmittedWindows.empty()) {
+    RememberFramesBeforeTiling(workspace, known, Platform::Monitors::GetMonitorEffectiveDpi(monitor));
   }
 
   // Automatic discovery owns the first floating geometry of a genuinely new
@@ -1021,7 +1038,8 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
 // Runs the normal discovery path for one monitor. The pipeline is always active;
 // DiscoverWorkspaceWindows() alone decides whether unknown HWNDs may be admitted;
 // Manual-mode retention decisions are handled by the reconciliation policy.
-static bool DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor) {
+// `rememberArrivalFrames`: see DiscoverWorkspaceWindows.
+static bool DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArrivalFrames = false) {
   if (!monitor) return false;
 
   GUID currentDesktop{};
@@ -1037,7 +1055,7 @@ static bool DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor) {
     DesktopMonitorKey key{};
     if (!DesktopMonitorKey::FromHMonitor(currentDesktop, monitors[i], &key)) continue;
     const auto discovery =
-        DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i]);
+        DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i], nullptr, rememberArrivalFrames);
     // Before arranging, as in DiscoverAndArrangeMonitors: Make master places a
     // window once.
     if (discovery.status == WorkspaceDiscoveryStatus::Saved) RunDiscoveredWindowRules();

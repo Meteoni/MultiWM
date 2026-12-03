@@ -202,6 +202,8 @@ static void SetWindowManagementMode(ManagementMode mode) {
     RememberManagedForeground(GetForegroundWindow());
     Reconcile::ScheduleLifecycleReconcile(nullptr);
   }
+  // Whether the icon is dimmed depends on the mode (TrayUi::IconLayoutFor).
+  TrayUi::RefreshDisplayedMonitor();
 }
 
 static void ToggleWindowManagementMode() {
@@ -231,6 +233,7 @@ static bool IsUserCommandMessage(const MSG& msg) {
     case WM_APP_LAYOUT_CYCLE:
     case WM_APP_LAYOUT_SET:
     case WM_APP_TILE_WORKSPACE:
+    case WM_APP_PAUSE_WORKSPACE:
     case WM_APP_MANAGEMENT_MODE_SET:
       return true;
     default:
@@ -349,6 +352,10 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       Commands::TileWindows(reinterpret_cast<HMONITOR>(msg.wParam));
       return WmMessageDisposition::Handled;
 
+    case WM_APP_PAUSE_WORKSPACE:
+      Commands::TogglePauseWorkspace(reinterpret_cast<HMONITOR>(msg.wParam));
+      return WmMessageDisposition::Handled;
+
     case WM_APP_LAYOUT_SET:
       Commands::SetCurrentWorkspaceLayout(
           static_cast<TileLayout>(msg.lParam),
@@ -381,6 +388,9 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       switch (static_cast<UINT>(msg.wParam)) {
         case HK_TILE:
           Commands::TileWindows();
+          break;
+        case HK_PAUSE_WORKSPACE:
+          Commands::TogglePauseWorkspace();
           break;
         case HK_LAYOUT:
           Commands::CycleCurrentWorkspaceLayout();
@@ -462,6 +472,9 @@ static WmMessageDisposition HandleWmThreadMessage(const MSG& msg) {
   const WmMessageDisposition disposition = DispatchWmThreadMessage(msg);
   if (msg.message == WM_HOTKEY && IsRepeatingHotkey(msg.wParam)) DropQueuedRepeats(msg.wParam);
   Placement::ShowSpaceFloatToast(releases.Released(), nullptr);
+  // Any command can float or tile the last window, which can change whether
+  // the icon is dimmed (TrayUi::IconLayoutFor).
+  TrayUi::RefreshDisplayedMonitor();
   return disposition;
 }
 

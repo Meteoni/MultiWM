@@ -65,11 +65,17 @@ glossary, and testing.
 ## Getting Started
 Move a tiled window to **float it** or **swap it with the window underneath**. In BSP, drop near an edge to split the target tile in that direction, or in the center to swap. Adaptive dividers can make room as long as the dragged pane overlaps the requested edge of the original tile. The preview fills the destination of the dragged window and outlines the destination of the other window. App icons identify each destination, and App Icon Size controls their size. When a drop would snap the dragged window back, both shapes mark its original tile. Adjust **BSP Split Edge Size** under Window Behavior and customize the hint under **Appearance > Drag Preview** in Windhawk. With edge zones enabled, windows sharing a divider rotate the split on perpendicular edge drops. The rest of the tile swaps them. Each window carries its saved share.
 
-By default, hotkeys are available for tiling (Alt+T), changing layouts (Alt+L), setting the master window (Alt+M),
+By default, hotkeys are available for tiling (Alt+T), pausing a workspace (Alt+P), changing layouts (Alt+L), setting the master window (Alt+M),
 moving windows through the logical order (Alt+, / .; in BSP, rotating the focused split counter-clockwise / clockwise), resizing the focused window (Alt+= / - / 0), floating a
 window (Alt+F), and switching between Automatic and Manual management (Alt+R). If another program already uses
 one of these shortcuts, a toast names it; choose a different key or modifier in the hotkey settings. Closing the
 focused window, as Alt+F4 does, is off until you choose a key for **Close Focused Window**.
+
+Alt+P pauses tiling on the current workspace: you can move windows freely, and new windows wait. The tray icon
+shows the layout dimmed. Alt+P again resumes it with the same order and sizes, and windows opened meanwhile join
+then. The next pause puts each window back where you left it, so Alt+P switches between the tiles and your own
+arrangement. The first time, windows stay where they are; in Manual mode, they go back to where they were before
+Alt+T tiled them.
 
 In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts
 the windows back where they were, and the tray icon shows the layout dimmed. The next Alt+T tiles them again in that
@@ -83,7 +89,7 @@ move step through the windows in order. They are off by default because Alt+Left
 Forward in browsers. To leave them to one app, such as a browser, give a window rule the **Leave Arrow Keys to App**
 property; **Leave Close Key to App** does the same for Close Focused Window.
 
-A small tray indicator shows the active workspace layout and provides quick access to layouts and management mode.
+A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
 
 ## Optional MultiWM Companion
 
