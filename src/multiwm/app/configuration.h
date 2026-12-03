@@ -907,7 +907,7 @@ static void LoadArrowKeySettings() {
     const wchar_t* label;
   };
   static constexpr Setting kSettings[] = {
-      {L"hotkeys.ArrowKeys.FocusModifier", &SettingsState::arrowFocusModifiers, MOD_ALT, L"Focus"},
+      {L"hotkeys.ArrowKeys.FocusModifier", &SettingsState::arrowFocusModifiers, MOD_ALT, L"Switch Focus"},
       {L"hotkeys.ArrowKeys.MoveModifier", &SettingsState::arrowMoveModifiers, MOD_ALT | MOD_SHIFT, L"Move"},
       {L"hotkeys.ArrowKeys.ResizeModifier", &SettingsState::arrowResizeModifiers, MOD_ALT | MOD_SHIFT | MOD_WIN,
        L"Resize"},

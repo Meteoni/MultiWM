@@ -71,7 +71,7 @@ window (Alt+F), and switching between Automatic and Manual management (Alt+R). I
 one of these shortcuts, a toast names it; choose a different key or modifier in the hotkey settings. Closing the
 focused window, as Alt+F4 does, is off until you choose a key for **Close Focused Window**.
 
-In Manual mode, turn on **Tile Workspace Toggles in Manual Mode** to make Alt+T a toggle: pressing it again puts
+In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts
 the windows back where they were, and the tray icon shows the layout dimmed. The next Alt+T tiles them again in that
 layout; changing layout (Alt+L or the tray menu) also tiles them, in the layout you pick.
 
