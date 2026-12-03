@@ -7,34 +7,40 @@
 
 namespace Reconcile {
 
-// Floats `hwnd`, a tiled window of `workspace` (at `key`), placed as `intent`
-// says, and arranges the rest. Float Focused and a rule's Float share it.
-// False when it isn't tiled there.
+// Floats `hwnd`, a layout member of `workspace` (at `key`), and arranges the
+// rest. Float Focused, a rule's Float and a drag that floats share it. In a
+// tiled layout it is placed as `hint` says, by the arrangement (ADR 0005), so a
+// window that can't be placed yet gets it later. In the Floating layout it
+// already floats: it stays where it is, only marked to stay floating when the
+// workspace tiles again. False when it isn't a member there.
 static bool FloatTiledWindow(const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
-                             Placement::FloatingPlacementIntent intent) {
+                             const Placement::FloatingPlacementHint& hint) {
   Placement::CancelConformanceLease(hwnd);
   Placement::DiscardPendingSettlingRecovery(hwnd);
+  const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
   if (!workspace.Float(hwnd)) return false;
-  Placement::PlaceFloatingWindowByHint(key, workspace, hwnd, Placement::FloatingPlacementHint{intent});
+  if (floatingLayout) {
+    Placement::RememberShownFrame(workspace, hwnd, Platform::Monitors::GetMonitorEffectiveDpi(key.ResolveMonitor()));
+  } else {
+    workspace.AwaitFloatingPlacement(hwnd, hint);
+  }
   g_workspaces.Save(key, workspace);
   Placement::ArrangeWorkspace(key);
   return true;
 }
 
-// Tiles `hwnd`, a per-window floating window, as Tile Workspace does: its
-// current frame is remembered first, so it floats back there if it can't fit.
-// False when it isn't floating or must always float.
+// Tiles `hwnd`, a per-window floating window, as Tile Workspace does: where it
+// shows is remembered first, so it floats back there if it can't fit (nothing
+// for a minimized one, whose frame is offscreen). False when it isn't floating
+// or must always float.
 static bool TileFloatingWindow(HWND hwnd) {
   auto owner = Placement::LoadConformanceWorkspace(hwnd);
   if (!owner) return false;
   Workspace& workspace = owner->workspace;
   const WindowRecord* record = workspace.Find(hwnd);
   if (!record || record->state != ManageState::Floating) return false;
-  RECT frame{};
-  if (Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
-    workspace.RememberFloatingGeometry(hwnd, frame,
-                                       Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor()));
-  }
+  Placement::RememberShownFrame(workspace, hwnd,
+                                Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor()));
   if (!workspace.ActivateTiled(hwnd)) return false;
   g_workspaces.Save(owner->key, workspace);
   Placement::ArrangeWorkspace(owner->key, hwnd);
@@ -69,7 +75,8 @@ static void RunRuleCommand(const WindowRule& rule, HWND hwnd, bool admitted) {
     case WindowRuleTreatment::DefaultToFloating:
       if (admitted) return;
       if (auto owner = Placement::LoadConformanceWorkspace(hwnd); owner && owner->workspace.IsTiled(hwnd)) {
-        FloatTiledWindow(owner->key, owner->workspace, hwnd, Placement::FloatingPlacementIntent::RuleFloatedCenter);
+        FloatTiledWindow(owner->key, owner->workspace, hwnd,
+                         Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RuleFloatedCenter});
       }
       return;
     case WindowRuleTreatment::Tile:

@@ -257,10 +257,7 @@ static bool ReadoptFloatingSnapshot(
   for (HWND hwnd : snapshot) {
     const WindowRecord* record = workspace.Find(hwnd);
     if (record && !record->pinned && record->state == ManageState::Floating) {
-      RECT frame{};
-      if (Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
-        workspace.RememberFloatingGeometry(hwnd, frame, dpi);
-      }
+      Placement::RememberShownFrame(workspace, hwnd, dpi);
       changed |= workspace.ActivateTiled(hwnd);
     }
   }

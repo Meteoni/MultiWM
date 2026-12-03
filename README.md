@@ -75,7 +75,8 @@ Alt+P pauses tiling on the current workspace: you can move windows freely, and n
 shows the layout dimmed. Alt+P again resumes it with the same order and sizes, and windows opened meanwhile join
 then. The next pause puts each window back where you left it, so Alt+P switches between the tiles and your own
 arrangement. The first time, windows stay where they are; in Manual mode, they go back to where they were before
-Alt+T tiled them.
+Alt+T tiled them. While paused, or in the Floating layout, Alt+F leaves a window where it is and marks it to stay
+floating when tiling resumes.
 
 In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts
 the windows back where they were, and the tray icon shows the layout dimmed. The next Alt+T tiles them again in that

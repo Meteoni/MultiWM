@@ -2060,6 +2060,82 @@ static void RunPauseWorkspaceTests() {
   std::printf("Passed %u pause workspace checks.\n", check.passed);
 }
 
+// Floating a layout member (Float Focused, a rule's Float, a drag) and tiling a
+// floating window (a rule's Tile). Real invisible windows, really placed.
+static void RunFloatAndTileWindowTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND second = f.CreateTestWindow(nullptr);
+
+  auto seed = [&](TileLayout layout) {
+    Workspace workspace;
+    workspace.SetLayout(layout);
+    for (HWND window : {f.hwnd, second}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+  };
+
+  // In a tiled layout the arrangement places the floated window (ADR 0005).
+  seed(TileLayout::Columns);
+  const RECT tile = FloatingWindowFixture::Frame(second);
+  {
+    Workspace workspace = f.Load();
+    check(Reconcile::FloatTiledWindow(
+              f.key, workspace, second,
+              Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::CenterWithFloatingSize}),
+          "float a tiled window");
+  }
+  {
+    const Workspace floated = f.Load();
+    const WindowRecord* record = floated.Find(second);
+    check(record && record->state == ManageState::Floating && !record->pendingFloatingPlacement &&
+              !Layout::RectsNear(FloatingWindowFixture::Frame(second), tile, 1),
+          "in a tiled layout it floats and the arrangement places it");
+  }
+
+  // In the Floating layout it already floats: it isn't moved, only marked.
+  seed(TileLayout::Floating);
+  const RECT member = FloatingWindowFixture::Frame(second);
+  {
+    Workspace workspace = f.Load();
+    check(Reconcile::FloatTiledWindow(
+              f.key, workspace, second,
+              Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::CenterWithFloatingSize}),
+          "float a member of the Floating layout");
+  }
+  {
+    const Workspace marked = f.Load();
+    const WindowRecord* record = marked.Find(second);
+    check(record && record->state == ManageState::Floating && record->hasFloatingRect &&
+              EqualRect(&record->floatingRect, &member) &&
+              Layout::RectsNear(FloatingWindowFixture::Frame(second), member, 1),
+          "in the Floating layout it stays where it is, marked as floating");
+  }
+
+  // A rule's Tile action on a minimized floating window keeps its floating
+  // frame: the minimized frame is offscreen.
+  const RECT spot{f.workArea.left + 60, f.workArea.top + 50, f.workArea.left + 560, f.workArea.top + 400};
+  {
+    Workspace workspace = f.Load();
+    workspace.RememberFloatingGeometry(second, spot, f.metrics.dpi);
+    g_workspaces.Save(f.key, workspace);
+  }
+  ShowWindow(second, SW_SHOWMINNOACTIVE);
+  Reconcile::TileFloatingWindow(second);
+  {
+    const WindowRecord* record = f.Load().Find(second);
+    check(record && record->state != ManageState::Floating && EqualRect(&record->floatingRect, &spot),
+          "tiling a minimized floating window keeps its floating frame");
+  }
+  ShowWindow(second, SW_SHOWNOACTIVATE);
+
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u float and tile window checks.\n", check.passed);
+}
+
 // An arrangement while the user drags a tiled window (another window opened, a
 // size-limit retry, a lease deadline) leaves the dragged window where it is.
 static void RunDraggedWindowPlacementTests() {
@@ -5443,6 +5519,7 @@ int main() {
   RunTileWorkspaceGeometryTests();
   RunTileWorkspaceToggleTests();
   RunPauseWorkspaceTests();
+  RunFloatAndTileWindowTests();
   RunDraggedWindowPlacementTests();
   RunOverlaySurfaceReleaseTests();
   RunToastIconTests();

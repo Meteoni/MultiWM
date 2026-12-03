@@ -67,7 +67,14 @@ static void ReportNoTargetWindow(const std::optional<ForegroundWorkspace>& curre
   ReportCommandRefused(known ? L"This window isn't tiled" : L"This window isn't managed", current);
 }
 
-static constexpr const wchar_t* kNotInFloatingLayout = L"Not available in the Floating layout";
+// True when `workspace`'s layout keeps no order to change (the Floating
+// layout); `*why` is what the refused command says: a paused workspace is in
+// the Floating layout too, but the user sees its paused layout.
+static bool HasNoTiledOrder(const Workspace& workspace, const wchar_t** why) {
+  if (LayoutPolicyOf(workspace.Layout()).orderKeys != OrderKeys::None) return false;
+  *why = workspace.PausedLayout() ? L"Tiling is paused" : L"Not available in the Floating layout";
+  return true;
+}
 
 // BSP has no master, so Set Master trades places with the largest window as
 // shown. `focused`, a tiled window, is returned when it is the largest or
@@ -100,8 +107,9 @@ void SwapMaster(HWND foreground = GetForegroundWindow()) {
   auto current = LoadForegroundWorkspace(foreground);
   if (!current) return ReportNoTargetWindow(current);
   const Workspace& workspace = current->workspace;
+  const wchar_t* refused = nullptr;
+  if (HasNoTiledOrder(workspace, &refused)) return ReportCommandRefused(refused, current);
   const OrderKeys orderKeys = LayoutPolicyOf(workspace.Layout()).orderKeys;
-  if (orderKeys == OrderKeys::None) return ReportCommandRefused(kNotInFloatingLayout, current);
 
   const HWND focused = Platform::Windows::ResolveToTiledWindow(current->foreground, workspace.TiledWindows());
   if (!focused) return ReportNoTargetWindow(current);
@@ -176,7 +184,8 @@ static bool RotateFocusedSplit(bool clockwise, HWND foreground) {
 static void MoveFocusedWindowOneSlot(bool promote, HWND foreground) {
   auto current = LoadForegroundWorkspace(foreground);
   if (!current) return ReportNoTargetWindow(current);
-  if (current->workspace.Layout() == TileLayout::Floating) return ReportCommandRefused(kNotInFloatingLayout, current);
+  const wchar_t* refused = nullptr;
+  if (HasNoTiledOrder(current->workspace, &refused)) return ReportCommandRefused(refused, current);
   const DesktopMonitorKey& key = current->key;
   const Workspace& workspace = current->workspace;
 
@@ -235,9 +244,15 @@ void FloatFocusedWindow() {
     return ReportNoTargetWindow(current);
   }
 
-  if (!Reconcile::FloatTiledWindow(key, workspace, tiled, Placement::FloatingPlacementIntent::CenterWithFloatingSize)) {
+  // In the Floating layout (a paused workspace too) the window already floats:
+  // it isn't moved, only marked to stay floating when the workspace tiles again.
+  const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
+  if (!Reconcile::FloatTiledWindow(
+          key, workspace, tiled,
+          Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::CenterWithFloatingSize})) {
     return;
   }
+  if (floatingLayout) TrayUi::ShowStatusToast(L"Marked as floating", current->monitor);
   Wh_Log(L"Focused window floated %p", tiled);
   Diagnostics::RecordEvent(L"Float Focused hwnd=%p", tiled);
 }
@@ -800,17 +815,13 @@ static void HandleUserMove(
     const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
     const MoveSizeGesture& gesture, const RECT& workArea) {
   if (g_settings.mouseMoveBehavior == MouseMoveBehavior::Float) {
-    Placement::CancelConformanceLease(hwnd);
-    Placement::DiscardPendingSettlingRecovery(hwnd);
-    if (workspace.Float(hwnd)) {
-      Placement::PlaceFloatingWindowByHint(
-          key, workspace, hwnd, Placement::MakeFloatingPlacementHintFromGesture(gesture));
-      g_workspaces.Save(key, workspace);
+    if (Reconcile::FloatTiledWindow(key, workspace, hwnd, Placement::MakeFloatingPlacementHintFromGesture(gesture))) {
       ++Diagnostics::g_runtime.counters.tiledFloatActions;
       Wh_Log(L"User move floated managed window %p", hwnd);
       Diagnostics::RecordEvent(L"user drag floated hwnd=%p", hwnd);
+    } else {
+      Placement::ArrangeWorkspace(key);  // Not floated: it snaps back to its tile.
     }
-    Placement::ArrangeWorkspace(key);
     return;
   }
 
