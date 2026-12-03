@@ -177,14 +177,48 @@ static void InitializeCurrentDesktopWorkspaces() {
       monitors.size() == 1 ? L"" : L"s");
 }
 
+// Deferred overflow is temporarily Floating while native routing waits. When
+// that routing won't run (a switch to Manual mode, a settings reload), returns
+// each window still waiting to tiling and empties the queue, so none stays an
+// accidental float. Adds the workspaces it changed to `changedKeys` (optional).
+static void ReturnDeferredOverflowToTiling(std::vector<DesktopMonitorKey>* changedKeys = nullptr) {
+  std::vector<PendingWindowOverflow> deferredOverflow;
+  deferredOverflow.swap(g_wm.overflow.queue);
+  for (const PendingWindowOverflow& pending : deferredOverflow) {
+    if (!Platform::Windows::IsSameLiveWindow(pending.hwnd, pending.processId) ||
+        !g_wm.overflow.windows.count(pending.hwnd)) continue;
+    g_workspaces.UpdateEach(
+        g_workspaces.OwnersOf(pending.hwnd),
+        [&](const DesktopMonitorKey&, Workspace& workspace) {
+          if (workspace.Layout() == TileLayout::Floating) return false;
+          const WindowRecord* record = workspace.Find(pending.hwnd);
+          if (!record || record->pid != pending.processId || record->state != ManageState::Floating ||
+              record->alwaysFloating || record->tilingGeneration != pending.tilingGeneration) {
+            return false;
+          }
+          workspace.ActivateTiled(pending.hwnd);
+          const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(pending.hwnd);
+          if (reason != SuspensionReason::None) workspace.Suspend(pending.hwnd, reason);
+          return true;
+        },
+        [&](const DesktopMonitorKey& key) {
+          if (changedKeys) changedKeys->push_back(key);
+        });
+    g_wm.overflow.windows.erase(pending.hwnd);
+  }
+}
+
 static void SetWindowManagementMode(ManagementMode mode) {
   if (g_wm.managementMode == mode) return;
   g_wm.managementMode = mode;
   const bool automatic = IsAutomaticMode();
   if (!automatic) {
-    g_wm.overflow.queue.clear();
+    // Manual mode routes no overflow: windows waiting for it tile again.
+    std::vector<DesktopMonitorKey> changedKeys;
+    ReturnDeferredOverflowToTiling(&changedKeys);
     g_wm.overflow.follow = {};
     CancelActorTimer(g_wm.timers.overflow);
+    for (const DesktopMonitorKey& key : changedKeys) Placement::ArrangeWorkspace(key);
   }
   Wh_Log(L"Window management mode: %s", automatic ? L"Automatic" : L"Manual");
   Diagnostics::RecordEvent(
@@ -508,27 +542,9 @@ static void CleanupWmThread() {
   // Stop companion hints first: from here on the model no longer follows Windows.
   CompanionSnapshot::PublishStopped();
 
-  // Deferred overflow is temporarily Floating while native routing waits. Return
-  // those members to tiling before discarding the actor queue so settings reload
-  // can enforce the new policy instead of retaining an accidental float forever.
-  std::vector<PendingWindowOverflow> deferredOverflow;
-  deferredOverflow.swap(g_wm.overflow.queue);
-  for (const PendingWindowOverflow& pending : deferredOverflow) {
-    if (!Platform::Windows::IsSameLiveWindow(pending.hwnd, pending.processId) ||
-        !g_wm.overflow.windows.count(pending.hwnd)) continue;
-    g_workspaces.UpdateEach(g_workspaces.OwnersOf(pending.hwnd), [&](const DesktopMonitorKey&, Workspace& workspace) {
-      if (workspace.Layout() == TileLayout::Floating) return false;
-      const WindowRecord* record = workspace.Find(pending.hwnd);
-      if (!record || record->pid != pending.processId || record->state != ManageState::Floating ||
-          record->alwaysFloating || record->tilingGeneration != pending.tilingGeneration) {
-        return false;
-      }
-      workspace.ActivateTiled(pending.hwnd);
-      const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(pending.hwnd);
-      if (reason != SuspensionReason::None) workspace.Suspend(pending.hwnd, reason);
-      return true;
-    });
-  }
+  // So settings reload can enforce the new policy instead of retaining an
+  // accidental float forever.
+  ReturnDeferredOverflowToTiling();
   // Unhook WinEvent delivery before clearing transient callback observations so
   // no reentrant delivery can repopulate the next settings-reload session.
   UnregisterConfiguredHotkeys();

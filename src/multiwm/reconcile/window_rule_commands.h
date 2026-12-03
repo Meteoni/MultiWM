@@ -42,6 +42,11 @@ static bool TileFloatingWindow(HWND hwnd) {
   Placement::RememberShownFrame(workspace, hwnd,
                                 Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor()));
   if (!workspace.ActivateTiled(hwnd)) return false;
+  // A minimized or maximized window joins out of the layout with its slot kept,
+  // as discovery admits one (AdmitInitial), so no tile is planned for it until
+  // it is restored.
+  const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(hwnd);
+  if (reason != SuspensionReason::None) workspace.Suspend(hwnd, reason);
   g_workspaces.Save(owner->key, workspace);
   Placement::ArrangeWorkspace(owner->key, hwnd);
   return true;

@@ -1042,11 +1042,14 @@ static bool DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArr
   RouteNewWindows(monitors);
   const auto snapshots = Platform::Windows::CollectTileWindowsForMonitors(monitors, currentDesktop);
   bool arranged = false;
+  std::vector<DesktopMonitorKey> arrangedKeys;
+  std::vector<DesktopMonitorKey> ownershipChanged;
   for (size_t i = 0; i < monitors.size(); ++i) {
     DesktopMonitorKey key{};
     if (!DesktopMonitorKey::FromHMonitor(currentDesktop, monitors[i], &key)) continue;
     const auto discovery =
         DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i], nullptr, rememberArrivalFrames);
+    for (const auto& changed : discovery.ownershipChanges) AddUniqueWorkspaceKey(ownershipChanged, changed);
     // Before arranging, as in DiscoverAndArrangeMonitors: Make master places a
     // window once.
     if (discovery.status == WorkspaceDiscoveryStatus::Saved) RunDiscoveredWindowRules();
@@ -1054,6 +1057,14 @@ static bool DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArr
     // An unchanged workspace may still need its existing layout reinforced.
     if (discovery.status != WorkspaceDiscoveryStatus::Saved && !g_workspaces.Contains(key)) continue;
     Placement::ArrangeWorkspace(key);
+    AddUniqueWorkspaceKey(arrangedKeys, key);
+    arranged = true;
+  }
+  // A workspace ownership repair took a window from would keep its gap until
+  // its next event; the settled pass arranges these too (globallyChanged).
+  for (const DesktopMonitorKey& changed : ownershipChanged) {
+    if (std::find(arrangedKeys.begin(), arrangedKeys.end(), changed) != arrangedKeys.end()) continue;
+    Placement::ArrangeWorkspace(changed);
     arranged = true;
   }
   return arranged;

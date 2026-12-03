@@ -487,6 +487,14 @@ static bool EnterPause(const DesktopMonitorKey& key, HMONITOR monitor, const Wor
   return true;
 }
 
+// True when a workspace that isn't paused, in `layout` and with or without
+// layout members (Workspace::HasLayoutMembers), has nothing to pause: nothing
+// tiles there. Pause Tiling and the Alt+T toggle both ask. An empty Automatic
+// workspace still pauses: it would tile its next window.
+static bool NothingToPause(TileLayout layout, bool hasLayoutMembers) {
+  return layout == TileLayout::Floating || (RuntimeLifecycle::IsManualMode() && !hasLayoutMembers);
+}
+
 // Catch windows that have yet to be discovered when a pause ends. If they tile
 // now, remember their current frames for the next pause.
 static void DiscoverAfterPause(HMONITOR monitor) {
@@ -531,8 +539,7 @@ void TileWindows(HMONITOR monitor = nullptr) {
   if (Platform::Monitors::GetCurrentWorkspaceKey(monitor, &currentKey) && g_workspaces.Load(currentKey, &current)) {
     if (current.PausedLayout()) {
       PrepareToTileAgain(currentKey, monitor, current);
-    } else if (Reconcile::TileWorkspaceToggles() && current.Layout() != TileLayout::Floating &&
-               !current.NoTiledWindows()) {
+    } else if (Reconcile::TileWorkspaceToggles() && !NothingToPause(current.Layout(), current.HasLayoutMembers())) {
       ToggleTilingOff(currentKey, monitor, current);
       return;
     }
@@ -680,14 +687,6 @@ static void ResumeWorkspace(const DesktopMonitorKey& key, HMONITOR monitor, cons
   DiscoverAfterPause(monitor);
   Diagnostics::RecordEvent(L"workspace resumed desktop=%08X monitorId=%ls layout=%d", key.desktopId.Data1,
                            key.monitor.deviceId.c_str(), static_cast<int>(layout));
-}
-
-// True when Pause Tiling has nothing to pause in a workspace that isn't
-// paused, in `layout` and with or without layout members
-// (Workspace::HasLayoutMembers): nothing tiles there. An empty Automatic
-// workspace still pauses: it would tile its next window.
-static bool NothingToPause(TileLayout layout, bool hasLayoutMembers) {
-  return layout == TileLayout::Floating || (RuntimeLifecycle::IsManualMode() && !hasLayoutMembers);
 }
 
 // Pause Tiling: pauses the current workspace, or resumes it if it is

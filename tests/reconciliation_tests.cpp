@@ -2145,11 +2145,35 @@ static void RunFloatAndTileWindowTests() {
   ShowWindow(second, SW_SHOWMINNOACTIVE);
   Reconcile::TileFloatingWindow(second);
   {
-    const WindowRecord* record = f.Load().Find(second);
-    check(record && record->state != ManageState::Floating && EqualRect(&record->floatingRect, &spot),
+    const Workspace tiled = f.Load();
+    const WindowRecord* record = tiled.Find(second);
+    check(record && EqualRect(&record->floatingRect, &spot),
           "tiling a minimized floating window keeps its floating frame");
+    check(record && record->state == ManageState::Suspended &&
+              record->suspensionReason == SuspensionReason::Minimized && record->hasSavedSlot &&
+              !tiled.IsTiled(second),
+          "and it joins minimized, with its slot kept and no tile planned until it is restored");
   }
   ShowWindow(second, SW_SHOWNOACTIVATE);
+
+  // Switching to Manual mode returns a window waiting for overflow routing to
+  // tiling: Manual mode routes no overflow, so it would stay floating.
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(f.hwnd));
+    workspace.MarkSettled(f.hwnd);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(second));
+    workspace.Float(second);
+    g_workspaces.Save(f.key, workspace);
+    g_wm.managementMode = ManagementMode::Automatic;
+    g_wm.overflow.windows.insert(second);
+    g_wm.overflow.queue.push_back({.hwnd = second, .processId = GetCurrentProcessId(),
+                                   .tilingGeneration = workspace.Find(second)->tilingGeneration});
+    RuntimeLifecycle::SetWindowManagementMode(ManagementMode::Manual);
+    check(f.Load().IsTiled(second) && g_wm.overflow.queue.empty() && !g_wm.overflow.windows.count(second),
+          "switching to Manual mode tiles a window that was waiting for overflow routing");
+  }
 
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u float and tile window checks.\n", check.passed);
