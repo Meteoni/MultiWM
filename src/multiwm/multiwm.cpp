@@ -55,6 +55,9 @@ floating a window (Alt+F), and switching between Automatic and Manual management
 If another program already uses one of these shortcuts, a toast names it. A hotkey that can't act,
 such as promoting the first window, says why in a toast.
 
+In Manual mode, turn on **Tile Workspace Toggles in Manual Mode** to make Alt+T a toggle: pressing it again puts the windows
+back where they were and dims the tray icon until you tile again.
+
 Turn on **Arrow Key Shortcuts** under Hotkeys to focus (Alt+Arrow), move (Alt+Shift+Arrow) and resize (Alt+Shift+Win+Arrow)
 windows by where they are on screen, tiled or floating. They are off by default because Alt+Left and Alt+Right are Back and Forward in browsers.
 
@@ -305,6 +308,9 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
   - TileKey: "T"
     $name: Tile Workspace
     $description: Arrange windows on the current monitor. Examples include T, Space, or F5.
+  - TileToggles: false
+    $name: Tile Workspace Toggles in Manual Mode
+    $description: Pressing it again puts the windows back where they were and dims the tray icon. The next press tiles them again.
   - LayoutKey: "L"
     $name: Cycle Layout
   - SwapMasterKey: "M"

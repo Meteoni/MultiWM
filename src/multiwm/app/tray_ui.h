@@ -20,6 +20,8 @@ constexpr int kTrayFontHeight = 26;
 // Each icon pixel averages this many aliased samples per axis (TextCoverage).
 constexpr int kTraySupersample = 8;
 constexpr DWORD kToastHoldMs = 850;
+// The opacity of a dimmed tray icon (CreateDimmedIcon), in percent.
+constexpr int kDimmedIconOpacityPercent = 40;
 constexpr wchar_t kPersonalizeSettings[] = LR"(Software\Microsoft\Windows\CurrentVersion\Themes\Personalize)";
 using LayoutIconSet = std::array<HICON, static_cast<size_t>(TileLayout::COUNT)>;
 
@@ -44,11 +46,13 @@ struct TraySession {
   bool iconAdded = false;
   bool systemLightTheme = false;
   TileLayout displayedLayout = TileLayout::COUNT;
+  bool displayedDimmed = false;  // The workspace shown is toggled off (IconLayoutFor).
   GUID displayedDesktopId{};
   bool haveDisplayedDesktopId = false;
   HMONITOR displayedMonitor = nullptr;
   NOTIFYICONDATAW notifyData{};
   LayoutIconSet icons{};
+  LayoutIconSet dimmedIcons{};  // `icons`, dimmed; null where dimming failed.
   int iconSize = 0;  // The icons' size in pixels (TrayIconSize when built).
 };
 
@@ -74,6 +78,15 @@ static const wchar_t* LayoutToastText(TileLayout layout) {
 static TileLayout LayoutShownFor(const DesktopMonitorKey& key) {
   if (const std::optional<TileLayout> layout = g_workspaces.LayoutOf(key)) return *layout;
   return Reconcile::ResolveInitialWorkspaceLayout(key);
+}
+
+// The layout the tray icon shows for `key`: LayoutShownFor, except that a
+// workspace Tile Workspace toggled off shows the layout it tiles in again,
+// dimmed (`*dimmed` set).
+static TileLayout IconLayoutFor(const DesktopMonitorKey& key, bool* dimmed) {
+  const std::optional<TileLayout> toggledOff = g_workspaces.ToggledOffLayoutOf(key);
+  *dimmed = toggledOff.has_value();
+  return toggledOff ? *toggledOff : LayoutShownFor(key);
 }
 
 static void LoadSettings() {
@@ -184,10 +197,9 @@ static std::vector<BYTE> TextCoverage(const wchar_t* text, int size) {
   return coverage;
 }
 
-// `layout`'s two letters as a `size`-pixel icon in the theme's text color.
-static HICON CreateTextIcon(TileLayout layout, int size) {
-  const std::vector<BYTE> coverage = TextCoverage(LayoutTrayText(layout), size);
-  if (coverage.empty()) return nullptr;
+// A `size`-pixel icon from `pixels`: size * size straight-alpha ARGB values,
+// row by row from the top.
+static HICON CreateIconFromPixels(const std::vector<uint32_t>& pixels, int size) {
   BITMAPINFO bmi{};
   bmi.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
   void* bits = nullptr;
@@ -196,12 +208,7 @@ static HICON CreateTextIcon(TileLayout layout, int size) {
     if (color) DeleteObject(color);
     return nullptr;
   }
-  // Every pixel carries the text color, the transparent ones too, so the shell
-  // can't blend a fringe of another color into the edges.
-  const COLORREF fg = Overlay::CardTextColor(g_session.systemLightTheme);
-  const uint32_t rgb = (GetRValue(fg) << 16) | (GetGValue(fg) << 8) | GetBValue(fg);
-  auto* pixels = static_cast<uint32_t*>(bits);
-  for (size_t i = 0; i < coverage.size(); ++i) pixels[i] = (static_cast<uint32_t>(coverage[i]) << 24) | rgb;
+  std::copy(pixels.begin(), pixels.end(), static_cast<uint32_t*>(bits));
 
   const std::vector<BYTE> maskBits(static_cast<size_t>((size + 15) / 16) * 2 * size);  // Word-aligned rows.
   const HBITMAP mask = CreateBitmap(size, size, 1, 1, maskBits.data());
@@ -210,6 +217,52 @@ static HICON CreateTextIcon(TileLayout layout, int size) {
   if (mask) DeleteObject(mask);
   DeleteObject(color);
   return icon;
+}
+
+// `layout`'s two letters as a `size`-pixel icon in the theme's text color.
+static HICON CreateTextIcon(TileLayout layout, int size) {
+  const std::vector<BYTE> coverage = TextCoverage(LayoutTrayText(layout), size);
+  if (coverage.empty()) return nullptr;
+  // Every pixel carries the text color, the transparent ones too, so the shell
+  // can't blend a fringe of another color into the edges.
+  const COLORREF fg = Overlay::CardTextColor(g_session.systemLightTheme);
+  const uint32_t rgb = (GetRValue(fg) << 16) | (GetGValue(fg) << 8) | GetBValue(fg);
+  std::vector<uint32_t> pixels(coverage.size());
+  for (size_t i = 0; i < coverage.size(); ++i) pixels[i] = (static_cast<uint32_t>(coverage[i]) << 24) | rgb;
+  return CreateIconFromPixels(pixels, size);
+}
+
+// `source`, a `size`-pixel icon, in grey at kDimmedIconOpacityPercent: the tray
+// icon of a workspace Tile Workspace toggled off. Grey, so a custom colored
+// icon dims too. An icon without alpha takes its transparency from its mask.
+// nullptr when the icon's pixels can't be read (a monochrome icon has none).
+static HICON CreateDimmedIcon(HICON source, int size) {
+  ICONINFO info{};
+  if (!source || !GetIconInfo(source, &info)) return nullptr;
+  BITMAPINFO bmi{};
+  bmi.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
+  const size_t count = static_cast<size_t>(size) * size;
+  std::vector<uint32_t> pixels(count);
+  std::vector<uint32_t> mask(count);
+  const HDC dc = GetDC(nullptr);
+  const bool read =
+      dc && info.hbmColor && info.hbmMask &&
+      GetDIBits(dc, info.hbmColor, 0, size, pixels.data(), &bmi, DIB_RGB_COLORS) == size &&
+      GetDIBits(dc, info.hbmMask, 0, size, mask.data(), &bmi, DIB_RGB_COLORS) == size;
+  if (dc) ReleaseDC(nullptr, dc);
+  if (info.hbmColor) DeleteObject(info.hbmColor);
+  if (info.hbmMask) DeleteObject(info.hbmMask);
+  if (!read) return nullptr;
+
+  const bool hasAlpha = std::any_of(pixels.begin(), pixels.end(), [](uint32_t pixel) { return pixel >> 24; });
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t pixel = pixels[i];
+    // A set mask bit (read back as white) is transparent.
+    const uint32_t alpha = hasAlpha ? pixel >> 24 : ((mask[i] & 0xFFFFFF) ? 0 : 255);
+    const uint32_t grey = (((pixel >> 16) & 0xFF) * 77 + ((pixel >> 8) & 0xFF) * 150 + (pixel & 0xFF) * 29) >> 8;
+    pixels[i] = ((alpha * kDimmedIconOpacityPercent / 100) << 24) | (grey << 16) | (grey << 8) | grey;
+  }
+  return CreateIconFromPixels(pixels, size);
 }
 
 // Returns an owned `size`-pixel icon, preferring the configured file (its
@@ -236,8 +289,12 @@ static void DestroyIconSet(LayoutIconSet& icons) {
   }
 }
 
-static HICON GetLayoutIcon(TileLayout layout) {
+// `layout`'s icon, `dimmed` if asked and that could be built.
+static HICON GetLayoutIcon(TileLayout layout, bool dimmed) {
   size_t index = static_cast<size_t>(layout);
+  if (dimmed && index < g_session.dimmedIcons.size() && g_session.dimmedIcons[index]) {
+    return g_session.dimmedIcons[index];
+  }
   if (index < g_session.icons.size() && g_session.icons[index]) return g_session.icons[index];
   return LoadIconW(nullptr, IDI_APPLICATION);
 }
@@ -257,7 +314,10 @@ static std::wstring MonitorTooltipLabel(HMONITOR monitor, size_t fallbackIndex) 
   return fallback;
 }
 
-static void SetTooltip(TileLayout layout) {
+// A layout as the tooltip names it: marked when Tile Workspace toggled it off.
+static constexpr wchar_t kToggledOffSuffix[] = L" (off)";
+
+static void SetTooltip(TileLayout layout, bool dimmed) {
   std::vector<HMONITOR> monitors;
   Reconcile::EnumerateCurrentMonitors(monitors);
 
@@ -268,6 +328,7 @@ static void SetTooltip(TileLayout layout) {
   if (monitors.size() <= 1) {
     tooltip = L"MultiWM - ";
     tooltip += LayoutDisplayName(layout);
+    if (dimmed) tooltip += kToggledOffSuffix;
   } else {
     GUID desktopId{};
     bool haveDesktop = RuntimeLifecycle::GetActiveDesktopId(&desktopId);
@@ -279,13 +340,17 @@ static void SetTooltip(TileLayout layout) {
     if (!haveDesktop) {
       tooltip = L"MultiWM - ";
       tooltip += LayoutDisplayName(layout);
+      if (dimmed) tooltip += kToggledOffSuffix;
     } else {
       tooltip = L"MultiWM";
       for (size_t i = 0; i < monitors.size(); ++i) {
         const HMONITOR monitor = monitors[i];
         TileLayout monitorLayout = g_settings.defaultLayout;
+        bool monitorToggledOff = false;
         DesktopMonitorKey key{};
-        if (DesktopMonitorKey::FromHMonitor(desktopId, monitor, &key)) monitorLayout = LayoutShownFor(key);
+        if (DesktopMonitorKey::FromHMonitor(desktopId, monitor, &key)) {
+          monitorLayout = IconLayoutFor(key, &monitorToggledOff);
+        }
 
         tooltip += L"\n";
         // Reserve the same visual marker column for every row. A figure space
@@ -294,6 +359,7 @@ static void SetTooltip(TileLayout layout) {
         tooltip += MonitorTooltipLabel(monitor, i);
         tooltip += L": ";
         tooltip += LayoutToastText(monitorLayout);
+        if (monitorToggledOff) tooltip += kToggledOffSuffix;
       }
     }
   }
@@ -314,8 +380,8 @@ static bool AddIconToShell() {
   g_session.notifyData.uID = kIconId;
   g_session.notifyData.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
   g_session.notifyData.uCallbackMessage = kTrayCallbackMessage;
-  g_session.notifyData.hIcon = GetLayoutIcon(g_session.displayedLayout);
-  SetTooltip(g_session.displayedLayout);
+  g_session.notifyData.hIcon = GetLayoutIcon(g_session.displayedLayout, g_session.displayedDimmed);
+  SetTooltip(g_session.displayedLayout, g_session.displayedDimmed);
   if (!Shell_NotifyIconW(NIM_ADD, &g_session.notifyData)) {
     g_session.iconAdded = false;
     Wh_Log(L"Tray icon NIM_ADD failed");
@@ -330,7 +396,9 @@ static bool AddIconToShell() {
   return true;
 }
 
-static void UpdateIcon(TileLayout layout, HMONITOR monitor) {
+// Shows `layout`'s icon for `monitor`, `dimmed` for a workspace Tile Workspace
+// toggled off (IconLayoutFor).
+static void UpdateIcon(TileLayout layout, HMONITOR monitor, bool dimmed) {
   if (!g_session.trayWindow || layout == TileLayout::COUNT) return;
 
   const TileLayout previousLayout = g_session.displayedLayout;
@@ -339,6 +407,7 @@ static void UpdateIcon(TileLayout layout, HMONITOR monitor) {
   const std::wstring previousTooltip = g_session.notifyData.szTip;
 
   g_session.displayedLayout = layout;
+  g_session.displayedDimmed = dimmed;
   if (monitor) g_session.displayedMonitor = monitor;
 
   if (!g_session.iconAdded) {
@@ -348,8 +417,8 @@ static void UpdateIcon(TileLayout layout, HMONITOR monitor) {
     // entry. In that state NIM_ADD fails because the icon already exists, so try
     // updating that surviving entry instead of permanently wedging on NIM_ADD.
     g_session.notifyData.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-    g_session.notifyData.hIcon = GetLayoutIcon(layout);
-    SetTooltip(layout);
+    g_session.notifyData.hIcon = GetLayoutIcon(layout, dimmed);
+    SetTooltip(layout, dimmed);
     if (Shell_NotifyIconW(NIM_MODIFY, &g_session.notifyData)) {
       g_session.iconAdded = true;
       g_session.notifyData.uVersion = NOTIFYICON_VERSION_4;
@@ -365,8 +434,8 @@ static void UpdateIcon(TileLayout layout, HMONITOR monitor) {
   }
 
   g_session.notifyData.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-  g_session.notifyData.hIcon = GetLayoutIcon(layout);
-  SetTooltip(layout);
+  g_session.notifyData.hIcon = GetLayoutIcon(layout, dimmed);
+  SetTooltip(layout, dimmed);
   if (previousLayout == g_session.displayedLayout &&
       previousMonitor == g_session.displayedMonitor &&
       previousIcon == g_session.notifyData.hIcon &&
@@ -400,7 +469,7 @@ static void RecreateIconInShell() {
   if (g_session.displayedLayout == TileLayout::COUNT) {
     g_session.displayedLayout = g_settings.defaultLayout;
   }
-  UpdateIcon(g_session.displayedLayout, g_session.displayedMonitor);
+  UpdateIcon(g_session.displayedLayout, g_session.displayedMonitor, g_session.displayedDimmed);
 }
 
 // Repoints the live tray entry to a complete new icon set before destroying the
@@ -409,16 +478,21 @@ static void RecreateIconInShell() {
 static void RebuildIcons() {
   const int size = TrayIconSize();
   LayoutIconSet icons{};
+  LayoutIconSet dimmed{};
   for (size_t i = 0; i < icons.size(); ++i) {
     icons[i] = CreateLayoutIcon(static_cast<TileLayout>(i), size);
+    dimmed[i] = CreateDimmedIcon(icons[i], size);
   }
   auto old = g_session.icons;
+  auto oldDimmed = g_session.dimmedIcons;
   g_session.icons = icons;
+  g_session.dimmedIcons = dimmed;
   g_session.iconSize = size;
   if (g_session.displayedLayout != TileLayout::COUNT) {
-    UpdateIcon(g_session.displayedLayout, g_session.displayedMonitor);
+    UpdateIcon(g_session.displayedLayout, g_session.displayedMonitor, g_session.displayedDimmed);
   }
   DestroyIconSet(old);
+  DestroyIconSet(oldDimmed);
 }
 
 // After a display, DPI or taskbar change: rebuilds the icons if the tray's
@@ -429,7 +503,7 @@ static void RebuildIconsIfResized() {
 
 // Shows `text` on `monitor` (else the command monitor), with the icons of
 // `apps`, the windows of the apps it names, one each, before it.
-static void ShowStatusToast(const wchar_t* text, HMONITOR monitor, const std::vector<HWND>& apps = {}) {
+static void ShowStatusToast(const wchar_t* text, HMONITOR monitor, const std::vector<HWND>& apps) {
   if ((!g_session.trayWindowClass && !g_session.trayWindow) || !g_preferences.showToasts || !text || !*text) return;
   if (!monitor) monitor = Platform::Monitors::GetWorkspaceCommandMonitor();
   if (!monitor) return;
@@ -613,13 +687,14 @@ static void RefreshForMonitor(HMONITOR monitor) {
   if (!monitor) return;
 
   TileLayout layout = g_settings.defaultLayout;
+  bool dimmed = false;
   DesktopMonitorKey key{};
   if (Platform::Monitors::GetCurrentWorkspaceKey(monitor, &key)) {
-    layout = LayoutShownFor(key);
+    layout = IconLayoutFor(key, &dimmed);
     g_session.displayedDesktopId = key.desktopId;
     g_session.haveDisplayedDesktopId = true;
   }
-  UpdateIcon(layout, monitor);
+  UpdateIcon(layout, monitor, dimmed);
 }
 
 static void RefreshDisplayedMonitor() {
@@ -739,6 +814,7 @@ static void Shutdown() {
     g_session.trayWindow = nullptr;
   }
   DestroyIconSet(g_session.icons);
+  DestroyIconSet(g_session.dimmedIcons);
 
   HINSTANCE instance = GetModuleHandleW(nullptr);
   // Unregister by name even after recovering from ERROR_CLASS_ALREADY_EXISTS,

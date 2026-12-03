@@ -79,7 +79,9 @@ namespace TrayUi {
 static void LoadSettings();
 static bool Initialize();
 static void Shutdown();
-static void UpdateIcon(TileLayout layout, HMONITOR monitor = nullptr);
+static void UpdateIcon(TileLayout layout, HMONITOR monitor = nullptr, bool dimmed = false);
+// Shows `text` on `monitor` (else the command monitor), after the icons of `apps`.
+static void ShowStatusToast(const wchar_t* text, HMONITOR monitor = nullptr, const std::vector<HWND>& apps = {});
 static void ShowLayoutToast(TileLayout layout, HMONITOR monitor = nullptr);
 static void ShowCommandFailureToast(const wchar_t* text, HMONITOR monitor = nullptr);
 static void ShowAppToast(const std::wstring& text, const std::vector<HWND>& apps, HMONITOR monitor = nullptr);

@@ -344,7 +344,15 @@ class Workspace {
   // Switches layout. Remembered geometry for the new layout family is reused if
   // the tiled windows are unchanged since it was saved. No-op if already active.
   // Leaving the Floating layout drops the floating placements its members wait for.
+  // A change ends ToggledOffLayout.
   void SetLayout(TileLayout layout);
+  // Switches to the Floating layout, which puts the windows back where they
+  // were, and keeps the current layout as ToggledOffLayout. False in the
+  // Floating layout.
+  bool ToggleTilingOff();
+  // The layout Tile Workspace toggled off (Tile Workspace Toggles), which the
+  // next Tile Workspace tiles in again. Only ever set in the Floating layout.
+  std::optional<TileLayout> ToggledOffLayout() const { return toggledOffLayout_; }
   // Moves to the layout after the current one in `cycle` (wrapping; the first
   // entry if the current layout is not listed). False if `cycle` is empty or
   // would not change the layout.
@@ -638,6 +646,7 @@ class Workspace {
   void RelaxDwindlePushes(const RECT& workArea, LONG gap, size_t afterSplit, size_t keepIndex);
 
   TileLayout layout_ = TileLayout::MasterStack;
+  std::optional<TileLayout> toggledOffLayout_;
   std::vector<HWND> windows_;
   std::unordered_map<HWND, WindowRecord> records_;
   double masterRatio_ = 0.5;
@@ -698,6 +707,8 @@ class WorkspaceRepository {
   bool Contains(const DesktopMonitorKey& key) const;
   // The layout of `key`'s saved workspace, without copying it.
   std::optional<TileLayout> LayoutOf(const DesktopMonitorKey& key) const;
+  // The ToggledOffLayout of `key`'s saved workspace, without copying it.
+  std::optional<TileLayout> ToggledOffLayoutOf(const DesktopMonitorKey& key) const;
   // Stores a copy of `workspace` under `key`, replacing any previous one, and
   // updates the HWND -> owner index. Logs (but still saves) invariant violations.
   void Save(const DesktopMonitorKey& key, const Workspace& workspace);

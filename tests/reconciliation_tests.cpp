@@ -1760,6 +1760,157 @@ static void RunTileWorkspaceGeometryTests() {
   std::printf("Passed %u Tile Workspace geometry checks.\n", check.passed);
 }
 
+// The straight-alpha ARGB pixels of a `size`-pixel icon, row by row from the top.
+static std::vector<uint32_t> IconPixels(HICON icon, int size) {
+  std::vector<uint32_t> pixels(static_cast<size_t>(size) * size);
+  ICONINFO info{};
+  if (!icon || !GetIconInfo(icon, &info)) return {};
+  BITMAPINFO bmi{};
+  bmi.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
+  const HDC dc = GetDC(nullptr);
+  const bool read = info.hbmColor && GetDIBits(dc, info.hbmColor, 0, size, pixels.data(), &bmi, DIB_RGB_COLORS) == size;
+  ReleaseDC(nullptr, dc);
+  if (info.hbmColor) DeleteObject(info.hbmColor);
+  if (info.hbmMask) DeleteObject(info.hbmMask);
+  return read ? pixels : std::vector<uint32_t>{};
+}
+
+// Tile Workspace Toggles (Manual mode): a second Tile Workspace puts the windows
+// back where they were, and the next tiles them again. Tile Workspace itself
+// collects every window on the monitor, so its steps are run one by one. Real
+// invisible windows, really placed.
+static void RunTileWorkspaceToggleTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND second = f.CreateTestWindow(nullptr);
+  const HMONITOR monitor = f.key.ResolveMonitor();
+  g_settings.layoutCycle = {TileLayout::Columns, TileLayout::Rows};
+
+  check(!Reconcile::TileWorkspaceToggles(), "Tile Workspace toggles only with the setting on");
+  g_settings.tileWorkspaceToggles = true;
+  check(Reconcile::TileWorkspaceToggles(), "with it on, it toggles in Manual mode");
+  g_wm.managementMode = ManagementMode::Automatic;
+  check(!Reconcile::TileWorkspaceToggles(), "but never in Automatic mode");
+  g_wm.managementMode = ManagementMode::Manual;
+
+  // The model: the toggled-off layout lives only in the Floating layout.
+  {
+    Workspace model;
+    model.SetLayout(TileLayout::Dwindle);
+    check(model.ToggleTilingOff() && model.Layout() == TileLayout::Floating &&
+              model.ToggledOffLayout() == TileLayout::Dwindle && model.Validate(f.key, L"toggle", nullptr, false),
+          "toggling off switches to Floating and keeps the layout");
+    check(!model.ToggleTilingOff() && model.ToggledOffLayout() == TileLayout::Dwindle,
+          "toggling off again changes nothing");
+    Workspace rolledBack;
+    rolledBack.SetLayout(TileLayout::Dwindle);
+    check(rolledBack.RestoreLayoutStateFrom(model) && rolledBack.ToggledOffLayout() == TileLayout::Dwindle &&
+              rolledBack.HasSameLayoutStateAs(model),
+          "a rollback restores the toggled-off layout");
+    model.SetLayout(TileLayout::Columns);
+    check(!model.ToggledOffLayout() && model.Validate(f.key, L"toggle", nullptr, false),
+          "any layout change ends it");
+  }
+
+  // Where the windows are before the first Tile Workspace.
+  FloatingWindowFixture::AppMove(f.hwnd, f.workArea.left + 40, f.workArea.top + 30, 500, 350);
+  FloatingWindowFixture::AppMove(second, f.workArea.left + 300, f.workArea.top + 200, 450, 320);
+  const RECT firstBefore = FloatingWindowFixture::Frame(f.hwnd);
+  const RECT secondBefore = FloatingWindowFixture::Frame(second);
+
+  // The first Tile Workspace remembers those frames for the windows it admits.
+  Workspace workspace;
+  workspace.SetLayout(TileLayout::Columns);
+  for (HWND window : {f.hwnd, second}) workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+  {
+    Workspace partly = workspace;
+    Reconcile::RememberFramesBeforeTiling(partly, {f.hwnd}, f.metrics.dpi);
+    check(!partly.Find(f.hwnd)->hasFloatingRect && partly.Find(second)->hasFloatingRect,
+          "only windows Tile Workspace didn't know have their frames remembered");
+  }
+  Reconcile::RememberFramesBeforeTiling(workspace, {}, f.metrics.dpi);
+  check(EqualRect(&workspace.Find(f.hwnd)->floatingRect, &firstBefore) &&
+            EqualRect(&workspace.Find(second)->floatingRect, &secondBefore),
+        "Tile Workspace remembers where each new window was");
+  for (HWND window : {f.hwnd, second}) workspace.MarkSettled(window);
+  g_workspaces.Save(f.key, workspace);
+  Placement::ArrangeWorkspace(f.key);
+  check(!Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstBefore, 1), "the windows are tiled");
+
+  // The second press puts them back.
+  Commands::ToggleTilingOff(f.key, monitor, f.Load());
+  {
+    const Workspace off = f.Load();
+    check(off.Layout() == TileLayout::Floating && off.ToggledOffLayout() == TileLayout::Columns,
+          "the second press toggles tiling off and keeps the layout");
+  }
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstBefore, 1) &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(second), secondBefore, 1),
+        "and puts the windows back where they were");
+
+  // Cycle Layout while toggled off tiles again, in the next layout.
+  Commands::CycleCurrentWorkspaceLayout(monitor);
+  {
+    const Workspace cycled = f.Load();
+    check(cycled.Layout() == TileLayout::Rows && !cycled.ToggledOffLayout(),
+          "Cycle Layout tiles again, in the layout after the toggled-off one");
+  }
+
+  // The next press tiles again in the toggled-off layout. A window the user
+  // moved meanwhile goes back to its new place on the press after.
+  Commands::ToggleTilingOff(f.key, monitor, f.Load());
+  FloatingWindowFixture::AppMove(second, f.workArea.left + 100, f.workArea.top + 120, 420, 300);
+  const RECT moved = FloatingWindowFixture::Frame(second);
+  Commands::PrepareToTileAgain(f.key, monitor, f.Load());
+  {
+    const Workspace again = f.Load();
+    check(again.Layout() == TileLayout::Rows && !again.ToggledOffLayout() &&
+              EqualRect(&again.Find(second)->floatingRect, &moved),
+          "the next press tiles again in that layout, remembering where each window is now");
+  }
+
+  // The tray dims its icon to grey at reduced opacity, colored ones too.
+  constexpr int kSize = 16;
+  constexpr uint32_t kGrey = (255 * 77) >> 8;  // Pure red's luminance.
+  constexpr uint32_t kDimmedRed =
+      ((255u * TrayUi::kDimmedIconOpacityPercent / 100) << 24) | (kGrey << 16) | (kGrey << 8) | kGrey;
+  std::vector<uint32_t> red(kSize * kSize, 0xFFFF0000);
+  red[0] = 0;
+  const HICON source = TrayUi::CreateIconFromPixels(red, kSize);
+  const HICON dimmed = TrayUi::CreateDimmedIcon(source, kSize);
+  const std::vector<uint32_t> dimmedPixels = IconPixels(dimmed, kSize);
+  check(dimmedPixels.size() == red.size() && dimmedPixels[1] == kDimmedRed && (dimmedPixels[0] >> 24) == 0,
+        "a dimmed icon is grey at reduced opacity, and stays transparent where it was");
+  DestroyIcon(dimmed);
+  DestroyIcon(source);
+
+  // An icon without alpha takes its transparency from its mask.
+  {
+    std::vector<uint32_t> opaque(kSize * kSize, 0x00FF0000);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader = {sizeof(BITMAPINFOHEADER), kSize, -kSize, 1, 32, BI_RGB};
+    void* bits = nullptr;
+    const HBITMAP color = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    std::copy(opaque.begin(), opaque.end(), static_cast<uint32_t*>(bits));
+    std::vector<BYTE> maskBits(static_cast<size_t>((kSize + 15) / 16) * 2 * kSize);
+    maskBits[0] = 0x80;  // The first pixel is transparent.
+    const HBITMAP mask = CreateBitmap(kSize, kSize, 1, 1, maskBits.data());
+    ICONINFO info{TRUE, 0, 0, mask, color};
+    const HICON masked = CreateIconIndirect(&info);
+    DeleteObject(mask);
+    DeleteObject(color);
+    const HICON maskedDimmed = TrayUi::CreateDimmedIcon(masked, kSize);
+    const std::vector<uint32_t> pixels = IconPixels(maskedDimmed, kSize);
+    check(pixels.size() == opaque.size() && pixels[1] == kDimmedRed && (pixels[0] >> 24) == 0,
+          "an icon without alpha dims where its mask shows it");
+    DestroyIcon(maskedDimmed);
+    DestroyIcon(masked);
+  }
+
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u Tile Workspace toggle checks.\n", check.passed);
+}
+
 // An arrangement while the user drags a tiled window (another window opened, a
 // size-limit retry, a lease deadline) leaves the dragged window where it is.
 static void RunDraggedWindowPlacementTests() {
@@ -5141,6 +5292,7 @@ int main() {
   RunUnresponsivePlacementTest();
   RunBspDragTests();
   RunTileWorkspaceGeometryTests();
+  RunTileWorkspaceToggleTests();
   RunDraggedWindowPlacementTests();
   RunOverlaySurfaceReleaseTests();
   RunToastIconTests();

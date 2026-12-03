@@ -935,6 +935,7 @@ void LoadSettings() {
   g_settings.problems.clear();
 
   g_settings.tilingModifiers = ReadModifierSetting(L"hotkeys.TilingModifier", MOD_ALT);
+  g_settings.tileWorkspaceToggles = Wh_GetIntSetting(L"hotkeys.TileToggles") != 0;
 
   // Geometry (DIP values; converted to physical pixels per monitor).
   auto insets = StringSetting::make(L"workspace.WorkspaceInsets");

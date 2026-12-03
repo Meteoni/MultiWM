@@ -451,14 +451,62 @@ class CommandReleaseScope {
   std::vector<SpaceFloat> released_;
 };
 
+// Tile Workspace Toggles: puts the windows of `workspace`, tiled at `key`, back
+// where they were. The Floating layout returns each to its remembered frame.
+static void ToggleTilingOff(const DesktopMonitorKey& key, HMONITOR monitor, const Workspace& workspace) {
+  Workspace candidate = workspace;
+  if (!candidate.ToggleTilingOff()) return;
+  const TileLayout layout = *candidate.ToggledOffLayout();
+  if (!Placement::CommitUserLayoutMutation(
+          {key, monitor, workspace, nullptr, Placement::UserLayoutMutationKind::LayoutChange, L"Restore windows"},
+          std::move(candidate))) {
+    return;
+  }
+  TrayUi::UpdateIcon(layout, monitor, true);
+  TrayUi::ShowStatusToast(L"Windows restored", monitor);
+  Diagnostics::RecordEvent(L"Tile Workspace toggled off desktop=%08X monitorId=%ls layout=%d", key.desktopId.Data1,
+                           key.monitor.deviceId.c_str(), static_cast<int>(layout));
+}
+
+// Leaves the Floating layout of `workspace`, toggled off at `key`, for the
+// layout it was toggled off from, and saves it. Each window's current frame is
+// remembered first, so the next toggle puts it back there. Tile Workspace then
+// tiles it as usual; the toggle that turned it off can no longer roll back.
+static void PrepareToTileAgain(const DesktopMonitorKey& key, HMONITOR monitor, Workspace workspace) {
+  const std::optional<TileLayout> layout = workspace.ToggledOffLayout();
+  if (!layout) return;
+  Placement::g_pendingProofs.DiscardLayoutMutation(key);
+  Placement::RememberFloatingLayoutFrames(workspace, Platform::Monitors::GetMonitorEffectiveDpi(monitor));
+  for (HWND hwnd : workspace.TiledWindows()) Placement::CancelConformanceLease(hwnd);
+  workspace.SetLayout(*layout);
+  g_workspaces.Save(key, workspace);
+  TrayUi::ShowLayoutToast(*layout, monitor);
+}
+
 // Tile Workspace (hotkey or tray): reconcile membership and explicitly adopt the
 // user's current geometry. Automatic events never call this with
 // adoptCurrentGeometry=true. Like every user command, the WM thread reports any
 // window it tried to tile but had to float.
+//
+// With Tile Workspace Toggles in Manual mode, a workspace with tiled windows is
+// toggled off instead (ToggleTilingOff). A workspace toggled off is tiled again
+// in its earlier layout, whatever the mode or setting, so it never stays off.
 void TileWindows(HMONITOR monitor = nullptr) {
   ++Diagnostics::g_runtime.counters.tileCommands;
   if (!monitor) monitor = Platform::Monitors::GetWorkspaceCommandMonitor();
   if (!monitor) return;
+
+  DesktopMonitorKey currentKey{};
+  Workspace current;
+  if (Platform::Monitors::GetCurrentWorkspaceKey(monitor, &currentKey) && g_workspaces.Load(currentKey, &current)) {
+    if (current.ToggledOffLayout()) {
+      PrepareToTileAgain(currentKey, monitor, current);
+    } else if (Reconcile::TileWorkspaceToggles() && current.Layout() != TileLayout::Floating &&
+               !current.NoTiledWindows()) {
+      ToggleTilingOff(currentKey, monitor, current);
+      return;
+    }
+  }
 
   std::vector<DesktopMonitorKey> changedKeys;
   Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::All, &changedKeys);
@@ -519,7 +567,11 @@ void CycleCurrentWorkspaceLayout(HMONITOR monitor = nullptr) {
 
   const TileLayout previousLayout = state.Layout();
   Workspace candidate = state;
-  if (!candidate.CycleLayout(g_settings.layoutCycle)) return;
+  // Toggled off by Tile Workspace: tiles again, in the layout after the one it
+  // was toggled off from.
+  const std::optional<TileLayout> toggledOff = state.ToggledOffLayout();
+  if (toggledOff) candidate.SetLayout(*toggledOff);
+  if (!candidate.CycleLayout(g_settings.layoutCycle) && !toggledOff) return;
   const TileLayout layout = candidate.Layout();
   if (!CommitWorkspaceLayoutChange(key, monitor, state, std::move(candidate))) return;
   Wh_Log(L"Workspace layout changed to %d", static_cast<int>(layout));

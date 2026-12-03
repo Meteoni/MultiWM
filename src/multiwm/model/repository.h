@@ -22,6 +22,12 @@ std::optional<TileLayout> WorkspaceRepository::LayoutOf(const DesktopMonitorKey&
   return it->second.Layout();
 }
 
+std::optional<TileLayout> WorkspaceRepository::ToggledOffLayoutOf(const DesktopMonitorKey& key) const {
+  const auto it = states_.find(key);
+  if (it == states_.end()) return std::nullopt;
+  return it->second.ToggledOffLayout();
+}
+
 void WorkspaceRepository::Save(
     const DesktopMonitorKey& key, const Workspace& workspace) {
   RuntimeLifecycle::AssertWmThread(L"WorkspaceRepository::Save");

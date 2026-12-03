@@ -267,6 +267,27 @@ static bool ReadoptFloatingSnapshot(
   return changed;
 }
 
+// True when Tile Workspace on a tiled workspace puts its windows back where they
+// were (Tile Workspace Toggles, Manual mode only).
+static bool TileWorkspaceToggles() {
+  return g_settings.tileWorkspaceToggles && RuntimeLifecycle::IsManualMode();
+}
+
+// Tile Workspace Toggles: remembers the current frame, captured at `dpi`, of
+// each tiled window not in `known`, so putting the windows back returns it
+// there. Windows it already knew were remembered when they last left a tile.
+static void RememberFramesBeforeTiling(
+    Workspace& workspace, const std::unordered_set<HWND>& known, UINT dpi) {
+  for (HWND hwnd : workspace.TiledWindows()) {
+    RECT frame{};
+    if (known.count(hwnd) || Platform::Windows::IsSuspendedOrCloaked(hwnd) ||
+        !Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &frame)) {
+      continue;
+    }
+    workspace.RememberFloatingGeometry(hwnd, frame, dpi);
+  }
+}
+
 static bool AdmitUntrackedSnapshot(
     Workspace& workspace, const std::vector<HWND>& snapshot, bool allowAdmission,
     bool useAutomaticAdmissionPolicy = false,
@@ -399,6 +420,8 @@ static bool EnsureWorkspaceFromSnapshot(
       key, workspaceExisted ? snapshot : initialSnapshot, ownershipChangedKeys);
 
   if (!g_workspaces.Load(key, &workspace)) workspace = MakeDefaultWorkspace(key);
+  std::unordered_set<HWND> known;
+  for (const auto& [hwnd, record] : workspace.Records()) known.insert(hwnd);
   if (!workspaceExisted) {
     SeedInitialSnapshot(
         workspace, initialSnapshot,
@@ -412,6 +435,7 @@ static bool EnsureWorkspaceFromSnapshot(
   RestoreSuspendedSnapshot(workspace, snapshot);
   if (adoptCurrentGeometry) ReadoptFloatingSnapshot(workspace, snapshot, metrics.dpi);
   AdmitUntrackedSnapshot(workspace, snapshot, true, false);
+  if (adoptCurrentGeometry && TileWorkspaceToggles()) RememberFramesBeforeTiling(workspace, known, metrics.dpi);
 
   if (adoptCurrentGeometry) {
     Placement::RefreshWorkspaceNativeConstraints(workspace, true, L"Tile Workspace");
