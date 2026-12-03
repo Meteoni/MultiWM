@@ -85,7 +85,7 @@ These practices draw on the [C++ Core Guidelines](https://isocpp.github.io/CppCo
 | --- | --- | --- |
 | Workspace | One virtual desktop and physical monitor's logical state. | Desktop 2 on the left monitor has its own Dwindle order. |
 | Record | A known window's membership, preferences, and cached observations. | Floating a window keeps its record and remembered floating frame. |
-| Tiled participant | A record currently consuming a slot in the active layout. | Three participants produce three rectangles in Columns. |
+| Tiled participant | A record in the Tiled state: a member of the layout, listed in `TiledWindows()`. It consumes a slot, except in the Floating layout, whose members have none and float freely. | Three participants produce three rectangles in Columns; in the Floating layout, the same three get none. |
 | Suspended window | A retained member temporarily absent from the active layout, with its slot saved. | A maximized tiled editor returns to its saved slot when restored. |
 | Pin | A window Windows shows on all virtual desktops, either individually or because its app is pinned. | Pinning a tiled editor suspends it in its home workspace and frees its tile for the other windows. |
 | Preferred geometry | Durable user intent, expressed by ratios or weights. | A divider prefers 50% even while a large minimum temporarily requires 65%. |

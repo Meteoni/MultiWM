@@ -244,6 +244,19 @@ anything. When you see a check repeated after a native call, that is why.
   top of [`core/shared_types.h`](../src/multiwm/core/shared_types.h). If a change can't
   be explained by those invariants, it probably belongs in `reconcile/`.
 
+### What a workspace remembers
+
+Several memories survive changes, each with its own rule for when it goes:
+
+| Memory | Kept by | Used | Dropped |
+| --- | --- | --- | --- |
+| A window's floating frame | `WindowRecord::floatingRect` | Floating it, entering or pausing the Floating layout, a restore while floating | Replaced when the window is next seen untiled: leaving or entering the Floating layout, a drag, Manual Tile Workspace, joining after a pause. Never cleared. |
+| Each layout's sizes | `RememberedGeometry` per family, `RememberedBsp` | Switching back to that layout | Fitted to windows that left or arrived (`RefitRememberedWeights`, `SyncBspTree`); dropped when the windows both have were reordered |
+| A suspended window's slot | `WindowRecord::savedSlot` | `Restore` | Its weight and master flag reset on a layout change |
+| An overflow desktop's slot sizes | `inheritedSlotWeights_` | New slots there | Any layout change |
+| Pushed Dwindle dividers | `dwindlePushes_` | Springing back after a size step | Lapses once the divider's window leaves its slot |
+| The layout a pause came from | `pausedLayout_` | Resuming, tiling again, the dimmed tray icon | Any `SetLayout`, including choosing Floating |
+
 ## Where to start for common changes
 
 | You want to… | Start in |
@@ -253,7 +266,7 @@ anything. When you see a check repeated after a native call, that is why.
 | Change the BSP layout | `model/bsp_tree.h` (the stored split tree: insertion, removal), `layout/bsp_layout.h` (its rectangles), `Workspace::SyncBspTree` (keeping it in step with membership; the tree owns BSP's tiled order, and `Workspace::SyncLayoutState` reorders the tiled windows to match) |
 | Change what happens when a window appears | `reconcile/reconcile.h` (admission helpers near the top) |
 | Change a window rule's effect | `shared/window_rules.h` (commands, events and matching, shared with the companion), `app/configuration.h` (`LoadWindowRules`), `platform/native_windows.h` (`FindMatchingWindowRule`, for properties) and `reconcile/window_rule_commands.h` (actions on their events) |
-| Add a hotkey or tray command | `core/shared_types.h` (IDs), `app/wm_thread.h`, `commands/commands.h` |
+| Add a hotkey or tray command | `core/shared_types.h` (the `HK_` ID, the key in `SettingsState`, its `kHotkeyBindings` entry; a `WM_APP_` message for a tray command), `src/multiwm/multiwm.cpp` (the setting), `commands/commands.h` (the command), `app/wm_thread.h` (dispatch; a tray message also goes in `IsUserCommandMessage`), `app/tray_ui.h` (a menu item), and a `Counters` field in `core/runtime_state.h` with its row in `app/diagnostics.h` (update the report shape digest in `tests/reconciliation_tests.cpp`) |
 | Investigate a bug report | `app/diagnostics.h`: the report lists counters, workspaces and recent events |
 
 ## Tests

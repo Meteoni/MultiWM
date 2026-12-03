@@ -560,6 +560,23 @@ static bool CommitWorkspaceLayoutChange(
   return true;
 }
 
+// Loads `key`, the current workspace on `monitor`, for a workspace command. One
+// not saved yet is made: in Automatic mode by discovering its windows, which
+// saves it; in Manual mode as an empty default, which only `*created`
+// (optional) marks, for the caller to save if it keeps it. False when Automatic
+// discovery can't make it.
+static bool LoadCommandWorkspace(HMONITOR monitor, const DesktopMonitorKey& key, Workspace* state,
+                                 bool* created = nullptr) {
+  if (created) *created = false;
+  if (g_workspaces.Load(key, state)) return true;
+  if (RuntimeLifecycle::IsAutomaticMode()) {
+    return Reconcile::EnsureWorkspaceFromSnapshot(monitor, false) && g_workspaces.Load(key, state);
+  }
+  *state = Reconcile::MakeDefaultWorkspace(key);
+  if (created) *created = true;
+  return true;
+}
+
 // Advances the current workspace layout and invalidates layout-specific hints in
 // suspended slots before persisting, arranging, and updating UI feedback.
 void CycleCurrentWorkspaceLayout(HMONITOR monitor = nullptr) {
@@ -570,16 +587,7 @@ void CycleCurrentWorkspaceLayout(HMONITOR monitor = nullptr) {
   if (!Platform::Monitors::GetCurrentWorkspaceKey(monitor, &key)) return;
 
   Workspace state;
-  if (!g_workspaces.Load(key, &state)) {
-    if (RuntimeLifecycle::IsAutomaticMode()) {
-      if (!Reconcile::EnsureWorkspaceFromSnapshot(monitor, false) ||
-          !g_workspaces.Load(key, &state)) {
-        return;
-      }
-    } else {
-      state = Reconcile::MakeDefaultWorkspace(key);
-    }
-  }
+  if (!LoadCommandWorkspace(monitor, key, &state)) return;
 
   const TileLayout previousLayout = state.Layout();
   Workspace candidate = state;
@@ -610,17 +618,7 @@ void SetCurrentWorkspaceLayout(TileLayout layout, HMONITOR monitor = nullptr) {
 
   Workspace state;
   bool workspaceCreated = false;
-  if (!g_workspaces.Load(key, &state)) {
-    if (RuntimeLifecycle::IsAutomaticMode()) {
-      if (!Reconcile::EnsureWorkspaceFromSnapshot(monitor, false) ||
-          !g_workspaces.Load(key, &state)) {
-        return;
-      }
-    } else {
-      state = Reconcile::MakeDefaultWorkspace(key);
-      workspaceCreated = true;
-    }
-  }
+  if (!LoadCommandWorkspace(monitor, key, &state, &workspaceCreated)) return;
 
   const TileLayout previousLayout = state.Layout();
   // A paused workspace is in the Floating layout already; choosing Floating
@@ -689,13 +687,7 @@ void TogglePauseWorkspace(HMONITOR monitor = nullptr) {
   if (!Platform::Monitors::GetCurrentWorkspaceKey(monitor, &key)) return;
 
   Workspace state;
-  if (!g_workspaces.Load(key, &state)) {
-    if (RuntimeLifecycle::IsAutomaticMode()) {
-      if (!Reconcile::EnsureWorkspaceFromSnapshot(monitor, false) || !g_workspaces.Load(key, &state)) return;
-    } else {
-      state = Reconcile::MakeDefaultWorkspace(key);
-    }
-  }
+  if (!LoadCommandWorkspace(monitor, key, &state)) return;
   if (const std::optional<TileLayout> layout = state.PausedLayout()) {
     ResumeWorkspace(key, monitor, state, *layout);
   } else if (NothingToPause(state.Layout(), state.HasLayoutMembers())) {

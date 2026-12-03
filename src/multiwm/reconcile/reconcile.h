@@ -267,6 +267,11 @@ static bool ReadoptFloatingSnapshot(
   return changed;
 }
 
+// True when Automatic discovery may add a new window to `workspace`: not while
+// it is paused, whose new windows wait for the resume. Discovery and the
+// companion snapshot both ask here, so they can't disagree.
+static bool TakesNewWindows(const Workspace& workspace) { return !workspace.PausedLayout(); }
+
 // True when Tile Workspace on a tiled workspace puts its windows back where they
 // were (Tile Workspace Toggles, Manual mode only).
 static bool TileWorkspaceToggles() {
@@ -956,9 +961,8 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
 
   Workspace workspace;
   const bool workspaceExisted = g_workspaces.Load(key, &workspace);
-  // A paused workspace takes no new windows; they join when it resumes.
   const bool admitUntracked =
-      RuntimeLifecycle::IsAutomaticMode() && !(workspaceExisted && workspace.PausedLayout());
+      RuntimeLifecycle::IsAutomaticMode() && (!workspaceExisted || TakesNewWindows(workspace));
   const bool initializing = !workspaceExisted && admitUntracked;
   const std::vector<HWND> initialSnapshot = initializing
       ? Platform::Windows::CollectWorkspaceWindowsForInitialization(monitor, desktopId)

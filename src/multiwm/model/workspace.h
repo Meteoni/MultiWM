@@ -97,7 +97,9 @@ struct SuspendedSlot {
 
 // How a known window participates in its workspace. See the glossary in CONTRIBUTING.md.
 enum class ManageState {
-  Tiled,      // Occupies a slot in the active layout (listed in TiledWindows()).
+  // A member of the layout (listed in TiledWindows()). It occupies a slot,
+  // except in the Floating layout, whose members have none and float freely.
+  Tiled,
   Floating,   // Known, but placed freely; never occupies a slot.
   Suspended,  // Tiled member temporarily out of the layout; keeps a SuspendedSlot.
 };
