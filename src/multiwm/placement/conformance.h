@@ -403,9 +403,12 @@ static std::optional<ConformanceWorkspace> LoadConformanceWorkspace(HWND hwnd) {
 // The probe executes application code, so recheck identity and physical state
 // afterward. Stale leaves workspace unchanged; other outcomes refresh its cache.
 // Changed means a valid native report changed geometry and requires replanning.
+// `reply` receives the report itself, for a placement right after
+// (PlaceWindowChecked's `limitsQuery`).
 static ConformanceConstraintRefresh RefreshConformanceConstraints(
-    HWND hwnd, Workspace& workspace, const WindowRecord& record) {
+    HWND hwnd, Workspace& workspace, const WindowRecord& record, WindowConstraints* reply = nullptr) {
   const ConstraintProbeRefresh refresh = ProbeConstraintsAgainstCache(hwnd, record.constraints);
+  if (reply) *reply = refresh.fresh;
   if (!ConformanceWindowMatchesRecordIdentity(hwnd, record) ||
       Platform::Windows::IsSuspendedOrCloaked(hwnd)) {
     return ConformanceConstraintRefresh::Stale;
@@ -636,12 +639,10 @@ static bool ReinforceConformanceTile(
   // SetWindowPos, in case that contract changed dynamically.
   // WM_GETMINMAXINFO executes target window code. Revalidate physical state
   // after that bounded call before either learning policy or reinforcing a tile.
-  // A window that didn't answer the last placement skips it: the placement's own
-  // responsiveness check comes first, and once that answers the next repair
-  // re-probes. Otherwise a busy app costs two timeouts per repair.
-  const auto constraintRefresh = record->lastPlacementResult == PlacementResult::Unresponsive
-      ? ConformanceConstraintRefresh::Unchanged
-      : RefreshConformanceConstraints(hwnd, workspace, *record);
+  // The report stands in for the placement's responsiveness check, so a busy
+  // app costs one timeout per repair.
+  WindowConstraints limitsReply;
+  const auto constraintRefresh = RefreshConformanceConstraints(hwnd, workspace, *record, &limitsReply);
   if (constraintRefresh == ConformanceConstraintRefresh::Stale) {
     CancelConformanceLease(hwnd, lease.generation);
     return false;
@@ -659,7 +660,7 @@ static bool ReinforceConformanceTile(
   }
 
   PlacementObservation placement =
-      Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, observed.authoritative);
+      Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, observed.authoritative, false, &limitsReply);
 
   // Count every issued reinforcement attempt, not only successful ones. A failed
   // checked placement is still part of the lease's cadence and must not look like
@@ -800,8 +801,24 @@ static bool HandleFloatingLeaseLocationChange(HWND hwnd, const ConformanceLease&
   }
 
   Workspace& workspace = owner->workspace;
-  const PlacementObservation placement =
-      Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, lease.expectedRect);
+  // Putting it back resizes it: check the frame against the limits the app
+  // reports now (PlacementResizes). One it has outgrown isn't held: the app's
+  // own frame stands.
+  WindowConstraints limitsReply;
+  const bool resizes = PlacementResizes(hwnd, lease.expectedRect);
+  if (resizes) {
+    const auto limits = AskFloatingSizeLimits(
+        workspace, hwnd, Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor()), &limitsReply);
+    if (limitsReply.valid && limits && !FrameWithinLimits(lease.expectedRect, *limits)) {
+      CancelConformanceLease(hwnd, lease.generation);
+      RememberCurrentFloatingGeometry(owner->key, workspace, hwnd);
+      g_workspaces.Save(owner->key, workspace);
+      Diagnostics::RecordEvent(L"floating lease ended; its frame is outside the window's size limits hwnd=%p", hwnd);
+      return true;
+    }
+  }
+  const PlacementObservation placement = Platform::Windows::PlaceWindowChecked(
+      hwnd, record->canMove, lease.expectedRect, false, resizes ? &limitsReply : nullptr);
   unsigned attemptNumber = lease.attempts + 1;
   const bool leaseRetained =
       RecordConformanceLeaseAttempt(hwnd, lease.generation, &attemptNumber);
@@ -855,7 +872,9 @@ static void FinalizeExpiredFloatingLease(HWND hwnd, const ConformanceLease& leas
     return;
   }
   if (record->lastPlacementResult == PlacementResult::Unresponsive) {
-    if (RefreshConformanceConstraints(hwnd, workspace, *record) == ConformanceConstraintRefresh::Stale) {
+    WindowConstraints limitsReply;
+    if (RefreshConformanceConstraints(hwnd, workspace, *record, &limitsReply) ==
+        ConformanceConstraintRefresh::Stale) {
       stale();
       return;
     }
@@ -866,16 +885,22 @@ static void FinalizeExpiredFloatingLease(HWND hwnd, const ConformanceLease& leas
       stale();
       return;
     }
-    // The window answered again. Give it a placement before judging its frame.
+    // The window answered again. Give it a placement before judging its frame,
+    // unless the frame it waits for is outside the limits it reports now: then
+    // it keeps the app's frame, as below.
     if (waiting) {
       const FloatingPlacementHint hint = *record->pendingFloatingPlacement;
       if (PlaceFloatingWindowByHint(owner->key, workspace, hwnd, hint)) workspace.ClearPendingFloatingPlacement(hwnd);
-    } else {
-      PlaceFloatingWindow(workspace, hwnd, Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor()),
-                          lease.expectedRect, false);
+      g_workspaces.Save(owner->key, workspace);
+      return;
     }
-    g_workspaces.Save(owner->key, workspace);
-    return;
+    const UINT dpi = Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor());
+    const auto limits = FloatingFrameLimits(record->constraints, dpi);
+    if (!limits || FrameWithinLimits(lease.expectedRect, *limits)) {
+      PlaceFloatingWindow(workspace, hwnd, dpi, lease.expectedRect, false, nullptr, &limitsReply);
+      g_workspaces.Save(owner->key, workspace);
+      return;
+    }
   }
   // A placement refused at every retry is given up, as a tile that never
   // conforms is. Any other placement the window waits for is still to come.

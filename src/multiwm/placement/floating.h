@@ -36,10 +36,11 @@ static bool IsFloatingPlacementMember(const Workspace& workspace, const WindowRe
 // (placement/conformance.h). The frame it ends up with is remembered, captured
 // at `dpi`. False when it wasn't placed, and nothing is remembered; `outResult`
 // then says why, if a placement was tried. A window MultiWM may not move stops
-// waiting for one.
+// waiting for one. `limitsQuery`: its size limits, asked just before for a
+// placement that resizes it (Platform::Windows::PlaceWindowChecked).
 static bool PlaceFloatingWindow(
     Workspace& workspace, HWND hwnd, UINT dpi, const RECT& target, bool positionOnly,
-    PlacementResult* outResult = nullptr) {
+    PlacementResult* outResult = nullptr, const WindowConstraints* limitsQuery = nullptr) {
   const WindowRecord* record = workspace.Find(hwnd);
   // A pin is placed only once, as it leaves its tile; a floating one never.
   if (!record || (record->pinned && record->state != ManageState::Suspended)) return false;
@@ -48,7 +49,7 @@ static bool PlaceFloatingWindow(
   if (Gestures::IsMoveSizeGestureInProgress(hwnd)) return false;
   const bool member = IsFloatingPlacementMember(workspace, *record);
   const PlacementObservation observation =
-      Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, target, positionOnly);
+      Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, target, positionOnly, limitsQuery);
   workspace.ApplyPlacementObservation(hwnd, observation);
   if (outResult) *outResult = observation.result;
   if (observation.result == PlacementResult::AccessDenied) {
@@ -82,20 +83,37 @@ static std::optional<SharedGeometry::FrameLimits> FloatingFrameLimits(
       constraints.minWidth, constraints.minHeight, constraints.maxWidth, constraints.maxHeight};
 }
 
-// `hwnd`'s size limits as visible-frame sizes at `dpi`: its cached report, or a
-// fresh one (stored in `workspace`) when none was taken at that DPI. The probe
-// runs application code.
-static std::optional<SharedGeometry::FrameLimits> FloatingSizeLimits(
-    Workspace& workspace, HWND hwnd, UINT dpi) {
+// True when placing `hwnd` at `target` changes its size. Such a placement asks
+// the window for its size limits first: an app can raise its minimum at any
+// time, and SWP_NOSENDCHANGING skips Windows' own clamp, so a cached report
+// would let MultiWM force the window below it.
+static bool PlacementResizes(HWND hwnd, const RECT& target) {
+  RECT current{};
+  if (!Platform::Windows::GetWindowFrameRect(hwnd, &current)) return true;
+  return std::abs(Layout::RectWidth(current) - Layout::RectWidth(target)) > Model::kPlacementTolerancePx ||
+         std::abs(Layout::RectHeight(current) - Layout::RectHeight(target)) > Model::kPlacementTolerancePx;
+}
+
+// Asks `hwnd` for its size limits before a placement that resizes it, and
+// stores the answer in `workspace`. Returns them as visible-frame sizes at
+// `dpi`: the last ones it gave when it doesn't answer now. `reply` receives
+// the answer itself, which the placement takes as its responsiveness check
+// (PlaceFloatingWindow's `limitsQuery`). The query runs application code.
+static std::optional<SharedGeometry::FrameLimits> AskFloatingSizeLimits(
+    Workspace& workspace, HWND hwnd, UINT dpi, WindowConstraints* reply) {
+  *reply = Platform::Windows::ProbeWindowConstraints(hwnd);
   const WindowRecord* record = workspace.Find(hwnd);
   if (!record) return std::nullopt;
-  WindowConstraints constraints = record->constraints;
-  if (!constraints.valid || constraints.dpi != dpi) {
-    constraints = Model::MergeConstraintProbeWithCache(
-        constraints, Platform::Windows::ProbeWindowConstraints(hwnd));
-    workspace.UpdateConstraints(hwnd, constraints);
-  }
+  const WindowConstraints constraints = Model::MergeConstraintProbeWithCache(record->constraints, *reply);
+  workspace.UpdateConstraints(hwnd, constraints);
   return FloatingFrameLimits(constraints, dpi);
+}
+
+// True when `frame`'s size is within `limits`.
+static bool FrameWithinLimits(const RECT& frame, const SharedGeometry::FrameLimits& limits) {
+  const SIZE size{Layout::RectWidth(frame), Layout::RectHeight(frame)};
+  const SIZE fitted = SharedGeometry::ClampSizeToLimits(size, limits);
+  return fitted.cx == size.cx && fitted.cy == size.cy;
 }
 
 static SIZE FloatingDefaultSizeAtDpi(UINT dpi) {
@@ -181,11 +199,15 @@ static bool PlaceFloatingWindowByHint(
   const std::optional<SharedGeometry::FloatingPlacement> placement =
       SharedGeometry::PlanFloatingPlacement(request);
   if (!placement) return false;
-  // Fit the app's size limits: SWP_NOSENDCHANGING skips Windows' own clamp, so
-  // without this the window is forced past them. Only probed when they apply.
+  // Fit the app's size limits, asked now (PlacementResizes): SWP_NOSENDCHANGING
+  // skips Windows' own clamp, so without this the window is forced past them.
+  // Only asked when they apply.
   RECT target = placement->frame;
+  WindowConstraints limitsReply;
+  const WindowConstraints* limitsQuery = nullptr;
   if (placement->appliesLimits) {
-    if (const auto limits = FloatingSizeLimits(workspace, hwnd, targetDpi)) {
+    limitsQuery = &limitsReply;
+    if (const auto limits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limitsReply)) {
       target = SharedGeometry::FitFloatingPlacementToLimits(*placement, *limits);
     }
   }
@@ -195,7 +217,7 @@ static bool PlaceFloatingWindowByHint(
     return false;
   }
   PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target, placement->moveOnly, &result)) return true;
+  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target, placement->moveOnly, &result, limitsQuery)) return true;
   // As for a tile, an app that didn't answer or refused is tried again at the
   // lease's cadence; the window waits for this placement meanwhile.
   const WindowRecord* placed = workspace.Find(hwnd);
@@ -306,11 +328,15 @@ static StepResult StepFloatingWindow(
     return StepResult::Failed;
   }
 
-  const auto limits = resizes ? FloatingSizeLimits(workspace, hwnd, metrics.dpi) : std::nullopt;
+  WindowConstraints limitsReply;
+  const auto limits = resizes ? AskFloatingSizeLimits(workspace, hwnd, metrics.dpi, &limitsReply) : std::nullopt;
   const auto target = plan(current, metrics, limits);
   if (!target) return StepResult::Unchanged;
   PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, !resizes, &result)) return StepResult::Done;
+  if (PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, !resizes, &result,
+                          resizes ? &limitsReply : nullptr)) {
+    return StepResult::Done;
+  }
   const WindowRecord* placed = workspace.Find(hwnd);
   if ((result != PlacementResult::Unresponsive && result != PlacementResult::Refused) || !placed ||
       !IsFloatingPlacementMember(workspace, *placed)) {
@@ -351,13 +377,14 @@ static StepResult StepWindowDirectly(HWND hwnd, HMONITOR monitor, bool resizes, 
     return StepResult::Failed;
   }
 
-  const auto limits =
-      resizes ? FloatingFrameLimits(Platform::Windows::ProbeWindowConstraints(hwnd), metrics.dpi) : std::nullopt;
+  const WindowConstraints limitsReply = resizes ? Platform::Windows::ProbeWindowConstraints(hwnd) : WindowConstraints{};
+  const auto limits = resizes ? FloatingFrameLimits(limitsReply, metrics.dpi) : std::nullopt;
   const std::optional<RECT> target = plan(current, metrics, limits);
   if (!target) return StepResult::Unchanged;
   if (!Platform::Windows::IsSameLiveWindow(hwnd, window.pid)) return StepResult::Failed;
 
-  const auto result = Platform::Windows::PlaceWindowChecked(hwnd, window.canMove, *target, !resizes).result;
+  const auto result = Platform::Windows::PlaceWindowChecked(hwnd, window.canMove, *target, !resizes,
+                                                             resizes ? &limitsReply : nullptr).result;
   return result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow ? StepResult::Done
                                                                                             : StepResult::Failed;
 }

@@ -637,6 +637,40 @@ struct CheckCounter {
 // never activated, tool windows that a live MultiWM ignores) on the primary
 // monitor, owned by one fake virtual desktop. Floating placement tests use it;
 // everything it changes is put back when it goes out of scope.
+// Size limits a test window reports from WM_GETMINMAXINFO, as an app does. A
+// zero size leaves that limit at Windows' default. Physical pixels: the tests
+// run per-monitor aware, and the test windows have no frame.
+struct ReportedLimits {
+  WNDPROC original = nullptr;
+  SIZE minimum{};
+  SIZE maximum{};
+};
+static std::unordered_map<HWND, ReportedLimits>& TestReportedLimits() {
+  static std::unordered_map<HWND, ReportedLimits> limits;
+  return limits;
+}
+static LRESULT CALLBACK ReportLimitsProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  const ReportedLimits limits = TestReportedLimits().at(hwnd);
+  if (message == WM_NCDESTROY) TestReportedLimits().erase(hwnd);
+  const LRESULT result = CallWindowProcW(limits.original, hwnd, message, wparam, lparam);
+  if (message == WM_GETMINMAXINFO) {
+    auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+    if (limits.minimum.cx) info->ptMinTrackSize = {limits.minimum.cx, limits.minimum.cy};
+    if (limits.maximum.cx) info->ptMaxTrackSize = {limits.maximum.cx, limits.maximum.cy};
+  }
+  return result;
+}
+// Makes `window`, created on this thread, report `minimum` and `maximum` from now on.
+static void ReportLimits(HWND window, SIZE minimum, SIZE maximum = {}) {
+  ReportedLimits& limits = TestReportedLimits()[window];
+  limits.minimum = minimum;
+  limits.maximum = maximum;
+  if (!limits.original) {
+    limits.original = reinterpret_cast<WNDPROC>(
+        SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ReportLimitsProc)));
+  }
+}
+
 class FloatingWindowFixture {
  public:
   explicit FloatingWindowFixture(CheckCounter& check)
@@ -1592,18 +1626,9 @@ static void RunFirstFloatingSizeTests() {
   check(placed && placed->constraints.valid && placed->constraints.dpi == f.metrics.dpi,
         "the window's size limits are probed when none are cached at the target DPI");
 
-  // Cached limits, as the window reported them at this DPI.
+  // Limits the window reports from now on.
   auto withLimits = [&](LONG minWidth, LONG minHeight, LONG maxWidth, LONG maxHeight) {
-    Workspace current = f.Load();
-    WindowConstraints limits;
-    limits.valid = true;
-    limits.dpi = f.metrics.dpi;
-    limits.minWidth = minWidth;
-    limits.minHeight = minHeight;
-    limits.maxWidth = maxWidth;
-    limits.maxHeight = maxHeight;
-    current.UpdateConstraints(hwnd, limits);
-    g_workspaces.Save(f.key, current);
+    ReportLimits(hwnd, {minWidth, minHeight}, {maxWidth, maxHeight});
   };
   auto centeredAt = [&](LONG width, LONG height) {
     return SharedGeometry::CenteredClampedIn(f.metrics.workArea, width, height);
@@ -1701,6 +1726,97 @@ static void RunFirstFloatingSizeTests() {
   }
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u first floating size checks.\n", check.passed);
+}
+
+// An app can raise its minimum at any time, and MultiWM's placements skip
+// Windows' own clamp (SWP_NOSENDCHANGING). So every placement that resizes a
+// window asks for its limits first, instead of trusting the ones it saved.
+static void RunFreshSizeLimitTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  const HWND other = f.CreateTestWindow(nullptr);
+  auto frame = [&] { return FloatingWindowFixture::Frame(hwnd); };
+  auto record = [&] {
+    const Workspace workspace = f.Load();
+    const WindowRecord* found = workspace.Find(hwnd);
+    return found ? *found : WindowRecord{};
+  };
+  auto offCenter = [&] { FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 10, f.workArea.top + 10, 300, 200); };
+  ReportLimits(hwnd, {1, 1});
+
+  // Tiled: the saved minimum is from before the app raised it.
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    for (HWND window : {hwnd, other}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+  }
+  Placement::ArrangeWorkspace(f.key);
+  const LONG column = Layout::RectWidth(frame());
+  check(record().constraints.valid && record().constraints.minWidth < column, "the tile fits the saved minimum");
+  const LONG raised = column + 200;
+  ReportLimits(hwnd, {raised, 1});
+  offCenter();
+  Placement::ArrangeWorkspace(f.key);
+  check(Layout::RectWidth(frame()) >= raised && record().constraints.minWidth == raised,
+        "a tile that resizes the window is planned with the minimum it reports now");
+  FloatingWindowFixture::ClearLeases();
+
+  // Floating centering, then a keyboard shrink step.
+  ReportLimits(hwnd, {1, 1});
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+    workspace.Float(hwnd);
+    g_workspaces.Save(f.key, workspace);
+  }
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::CenterWithFloatingSize), "center the floating window");
+  const LONG centeredWidth = Layout::RectWidth(frame());
+  const LONG larger = centeredWidth + 100;
+  ReportLimits(hwnd, {larger, 1});
+  offCenter();
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::CenterWithFloatingSize) &&
+            Layout::RectWidth(frame()) >= larger,
+        "centering a floating window fits the minimum it reports now");
+  ReportLimits(hwnd, {1, 1});
+  check(f.Step(hwnd, -1), "a shrink step that saves the window's limits");
+  const LONG stepped = Layout::RectWidth(frame());
+  ReportLimits(hwnd, {stepped, 1});
+  f.Step(hwnd, -1);
+  check(Layout::RectWidth(frame()) >= stepped, "a shrink step stops at the minimum the window reports now");
+  FloatingWindowFixture::ClearLeases();
+
+  // The hold: the app grows its window to a minimum it raised after the
+  // placement. The frame it is held to is too small now, so the app's stands.
+  ReportLimits(hwnd, {1, 1});
+  f.Seed(TileLayout::Floating);
+  offCenter();
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::NewWindowCenter) && FloatingWindowFixture::Lease(hwnd),
+        "center and hold a Floating-layout window");
+  const RECT held = frame();
+  const LONG outgrown = Layout::RectWidth(held) + 120;
+  ReportLimits(hwnd, {outgrown, 1});
+  FloatingWindowFixture::AppMove(hwnd, held.left, held.top, outgrown, Layout::RectHeight(held));
+  const RECT appFrame = frame();
+  if (auto* lease = FloatingWindowFixture::Lease(hwnd)) {
+    lease->repairDueTickMs = 1;
+    lease->lastRepairTickMs = 0;
+  }
+  MSG pending;  // Keeps Windows from reporting this thread's windows hung.
+  PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
+  Placement::ProcessConformanceTimer();
+  const RECT afterRepair = frame();
+  check(EqualRect(&appFrame, &afterRepair) && !FloatingWindowFixture::Lease(hwnd) &&
+            Layout::RectsNear(record().floatingRect, appFrame),
+        "a window grown to its raised minimum isn't squeezed back; its frame is remembered");
+
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u fresh size limit checks.\n", check.passed);
 }
 
 // Tile Workspace learns Master + Stack and grid geometry from where the windows
@@ -2643,6 +2759,10 @@ static void RunBspDragTests() {
   SetWindowLongPtrW(target, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(originalProcedure));
 
   g_settings.adaptiveDwindleSlots = 2;
+  // The dragged window reports the raised minimum: placements ask for it.
+  originalProcedure = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(source, GWLP_WNDPROC,
+                                                                  reinterpret_cast<LONG_PTR>(reportMinimum)));
+  check(originalProcedure != nullptr, "report the dragged window's raised minimum");
   Placement::RefreshWorkspaceNativeConstraints(weightedSwap, true, L"BSP drag test");
   weightedSwap.UpdateConstraints(source, increasedMinimum);
   g_workspaces.Save(fixture.key, weightedSwap);
@@ -2650,9 +2770,6 @@ static void RunBspDragTests() {
   const LONG adaptedSourceSpan = splitSpan(FloatingWindowFixture::Frame(source));
   const LONG adaptedTargetSpan = splitSpan(FloatingWindowFixture::Frame(target));
   check(adaptedSourceSpan > splitSpan(narrowTile), "show an adaptively shifted divider");
-  originalProcedure = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(source, GWLP_WNDPROC,
-                                                                  reinterpret_cast<LONG_PTR>(reportMinimum)));
-  check(originalProcedure != nullptr, "keep reporting the dragged window's minimum during the swap");
   const Workspace adaptedSwap = dropOnto(source, target);
   check(adaptedSwap.TiledWindows() == uneven.TiledWindows() &&
             std::abs(adaptedSwap.Bsp().Nodes().front().ratio - originalRatio) < 1e-9 &&
@@ -5709,6 +5826,7 @@ int main() {
   RunCloseWindowCommandTests();
   RunRuleFloatedSizeTests();
   RunFirstFloatingSizeTests();
+  RunFreshSizeLimitTests();
   RunHiddenArrivalTests();
   RunFloatingArrivalTests();
   RunPinnedWindowTests();

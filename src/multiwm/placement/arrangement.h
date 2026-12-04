@@ -42,6 +42,7 @@ static void ObserveAndRepairWorkspaceForArrangement(Workspace& workspace) {
 
 // A fresh native size-limit report merged with the cached one.
 struct ConstraintProbeRefresh {
+  WindowConstraints fresh;     // The reply itself: invalid when the app didn't answer.
   WindowConstraints merged;    // What the record should hold now.
   bool reportChanged = false;  // A valid fresh report changed the cached limits.
 };
@@ -51,10 +52,10 @@ struct ConstraintProbeRefresh {
 // application code, so callers recheck identity/physical state when that matters.
 // Changes nothing; callers store `merged` with Workspace::UpdateConstraints.
 static ConstraintProbeRefresh ProbeConstraintsAgainstCache(HWND hwnd, WindowConstraints cached) {
-  const WindowConstraints fresh = Platform::Windows::ProbeWindowConstraints(hwnd);
   ConstraintProbeRefresh refresh;
-  refresh.merged = Model::MergeConstraintProbeWithCache(cached, fresh);
-  refresh.reportChanged = fresh.valid && !Model::SameConstraintGeometry(cached, refresh.merged);
+  refresh.fresh = Platform::Windows::ProbeWindowConstraints(hwnd);
+  refresh.merged = Model::MergeConstraintProbeWithCache(cached, refresh.fresh);
+  refresh.reportChanged = refresh.fresh.valid && !Model::SameConstraintGeometry(cached, refresh.merged);
   return refresh;
 }
 
@@ -1000,8 +1001,23 @@ static TiledPlacementOutcome PlaceTiledWindow(
     return {};
   }
 
-  const PlacementObservation observation =
-      Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, target);
+  // A tile that resizes the window is checked against the limits it reports
+  // now (PlacementResizes); limits that changed since planning plan again.
+  ConstraintProbeRefresh limits;
+  const bool resizes = PlacementResizes(hwnd, target);
+  if (resizes) {
+    limits = ProbeConstraintsAgainstCache(hwnd, record->constraints);
+    workspace.UpdateConstraints(hwnd, limits.merged);
+    if (limits.reportChanged) {
+      CancelConformanceLease(hwnd);
+      Diagnostics::RecordEvent(
+          L"placement asked native constraints; changed hwnd=%p min=%ldx%ld dpi=%u",
+          hwnd, limits.merged.minWidth, limits.merged.minHeight, limits.merged.dpi);
+      return {Workspace::PlacementAction::None, Stop::NativeConstraints};
+    }
+  }
+  const PlacementObservation observation = Platform::Windows::PlaceWindowChecked(
+      hwnd, record->canMove, target, false, resizes ? &limits.fresh : nullptr);
   TiledPlacementOutcome outcome{workspace.ApplyPlacementObservation(hwnd, observation)};
   if (observation.result == PlacementResult::AdjustedByWindow) {
     const ConstraintProbeRefresh refresh = ProbeConstraintsAgainstCache(hwnd, record->constraints);

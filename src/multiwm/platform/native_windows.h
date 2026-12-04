@@ -91,7 +91,8 @@ static WindowConstraints ProbeWindowConstraints(HWND hwnd) {
     ++Diagnostics::g_runtime.counters.constraintProbeFailures;
     return constraints;
   }
-  if (IsHungAppWindow(hwnd)) {
+  // A window of this thread gets the query as a direct call, which can't hang.
+  if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() && IsHungAppWindow(hwnd)) {
     constraints.lastProbeError = ERROR_TIMEOUT;
     ++Diagnostics::g_runtime.counters.constraintProbeTimeouts;
     return constraints;
@@ -645,9 +646,13 @@ static HMONITOR GetCurrentManagedWindowMonitor(
 // WM thread only. Input/output frames are physical screen pixels. A non-success
 // result can follow an issued native placement; inspect placementIssued and the
 // observed frame rather than assuming failure left the HWND untouched.
+// `limitsQuery`: the window's size-limit report (ProbeWindowConstraints) asked
+// just before, for this placement. It stands in for the responsiveness check, so
+// a resize costs one message to the app: a report that came back proves the app
+// answers, and one that timed out makes the placement Unresponsive.
 static PlacementObservation PlaceWindowChecked(
     HWND hwnd, bool canMove, const RECT& targetRect,
-    bool positionOnly = false) {
+    bool positionOnly = false, const WindowConstraints* limitsQuery = nullptr) {
   ++Diagnostics::g_runtime.counters.placementChecks;
   PlacementObservation observation;
   observation.requested = targetRect;
@@ -724,14 +729,21 @@ static PlacementObservation PlaceWindowChecked(
     return finish(PlacementResult::Dead);
   }
   if (windowThread != GetCurrentThreadId()) {
-    const bool hung = IsHungAppWindow(hwnd);
-    DWORD_PTR ignored = 0;
-    SetLastError(ERROR_SUCCESS);
-    const bool responds = !hung &&
-        SendMessageTimeoutW(hwnd, WM_NULL, 0, 0,
-                            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-                            kAppResponseTimeoutMs, &ignored);
-    const DWORD probeError = GetLastError();
+    bool responds = false;
+    DWORD probeError = ERROR_SUCCESS;
+    if (limitsQuery) {
+      responds = limitsQuery->valid;
+      probeError = limitsQuery->lastProbeError;
+    } else {
+      const bool hung = IsHungAppWindow(hwnd);
+      DWORD_PTR ignored = 0;
+      SetLastError(ERROR_SUCCESS);
+      responds = !hung &&
+          SendMessageTimeoutW(hwnd, WM_NULL, 0, 0,
+                              SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                              kAppResponseTimeoutMs, &ignored);
+      probeError = GetLastError();
+    }
     const bool sameWindow = IsSameLiveWindow(hwnd, processId);
     if (!sameWindow || !responds) {
       ++Diagnostics::g_runtime.counters.placementPreflightStops;
