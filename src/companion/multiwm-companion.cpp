@@ -82,7 +82,6 @@ Enable logging for this mod in Windhawk to see each placement decision.
             $description: Required. Enter an executable name, such as notepad.exe.
           - Class: ""
             $name: Window Class
-            #! $hideIf: {Process: ""}
             $description: Leave blank to match any class in the app.
         $name: Match
   $name: Window List
