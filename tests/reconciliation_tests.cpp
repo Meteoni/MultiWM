@@ -1231,6 +1231,34 @@ static void RunFloatingLeaseTests() {
   f.Seed(TileLayout::Columns);
   check(!Placement::HandleTiledWindowLocationChange(hwnd) && !lease(),
         "outside the Floating layout a floating lease is dropped");
+
+  // An app that moves its window to another monitor inside the lease snapped
+  // it back to where it was (only a drag is the user's, and a drag ends the
+  // lease): the lease puts it back, instead of the window changing owner.
+  std::vector<HMONITOR> monitors;
+  EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+    reinterpret_cast<std::vector<HMONITOR>*>(data)->push_back(monitor);
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&monitors));
+  const auto otherMonitor = std::find_if(monitors.begin(), monitors.end(),
+                                         [&](HMONITOR monitor) { return monitor != f.key.ResolveMonitor(); });
+  MONITORINFO otherInfo{sizeof(otherInfo)};
+  const RECT* other = otherMonitor != monitors.end() && GetMonitorInfoW(*otherMonitor, &otherInfo)
+      ? &otherInfo.rcWork : nullptr;
+  if (other) {
+    f.Seed(TileLayout::Floating);
+    FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 20, f.workArea.top + 20, 400, 300);
+    check(f.Place(hwnd, Placement::FloatingPlacementIntent::NewWindowCenter) && lease(), "hold a window again");
+    const RECT home = FloatingWindowFixture::Frame(hwnd);
+    FloatingWindowFixture::AppMove(hwnd, other->left + 30, other->top + 30, 400, 300);
+    Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd);
+    check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), home) && g_workspaces.OwnersOf(hwnd).size() == 1 &&
+              g_workspaces.OwnersOf(hwnd).front() == f.key,
+          "an app's move to another monitor inside the lease is put back; the window keeps its owner");
+  } else {
+    std::printf("Skipped the other-monitor lease checks: one monitor.\n");
+  }
+  FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u floating lease checks.\n", check.passed);
 }
 
@@ -2253,6 +2281,43 @@ static void RunFloatAndTileWindowTests() {
           "in the Floating layout it stays where it is, marked as floating");
   }
 
+  // A Floating-layout member MultiWM has just placed doesn't move when floated,
+  // so the hold on that placement stays: the app's snap-back is still undone.
+  // (A fresh lease: one left from the placement above keeps its deadline.)
+  seed(TileLayout::Floating);
+  FloatingWindowFixture::ClearLeases();
+  FloatingWindowFixture::AppMove(second, f.workArea.left + 20, f.workArea.top + 20, 400, 300);
+  {
+    Workspace workspace = f.Load();
+    check(Placement::PlaceFloatingWindowByHint(
+              f.key, workspace, second,
+              Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::NewWindowCenter}) &&
+              FloatingWindowFixture::Lease(second),
+          "a Floating-layout member is placed and held");
+    g_workspaces.Save(f.key, workspace);
+    check(Reconcile::FloatTiledWindow(
+              f.key, workspace, second,
+              Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::CenterWithFloatingSize}),
+          "float the member just placed");
+  }
+  {
+    const RECT held = FloatingWindowFixture::Frame(second);
+    check(FloatingWindowFixture::Lease(second) != nullptr, "floating it keeps the hold on that placement");
+    FloatingWindowFixture::AppMove(second, held.left + 40, held.top + 30, Layout::RectWidth(held),
+                                   Layout::RectHeight(held));
+    if (auto* lease = FloatingWindowFixture::Lease(second)) {
+      lease->repairDueTickMs = 1;
+      lease->lastRepairTickMs = 0;
+    }
+    // The test windows belong to this thread: checking its queue keeps Windows
+    // from reporting them hung, which a repair waits out.
+    MSG pending;
+    PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
+    Placement::ProcessConformanceTimer();
+    check(Layout::RectsNear(FloatingWindowFixture::Frame(second), held), "and the app's snap-back is put back");
+  }
+  FloatingWindowFixture::ClearLeases();
+
   // A rule's Tile action on a minimized floating window keeps its floating
   // frame: the minimized frame is offscreen.
   const RECT spot{f.workArea.left + 60, f.workArea.top + 50, f.workArea.left + 560, f.workArea.top + 400};
@@ -2296,6 +2361,49 @@ static void RunFloatAndTileWindowTests() {
 
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u float and tile window checks.\n", check.passed);
+}
+
+// A window taken off its tile gets a floating spot, also when the overflow move
+// that took it off fails and the window is returned to its desktop: it isn't
+// left at its old tile, over the windows that close the gap.
+static void RunOverflowRollbackSpotTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND second = f.CreateTestWindow(nullptr);
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    for (HWND window : {f.hwnd, second}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+  }
+  Placement::ArrangeWorkspace(f.key);
+  const RECT tile = FloatingWindowFixture::Frame(second);
+  // Overflow floats it in place before routing it (FloatAutomaticOverflowWindow).
+  {
+    Workspace workspace = f.Load();
+    check(workspace.Float(second), "overflow floats the window in place");
+    g_workspaces.Save(f.key, workspace);
+  }
+  Placement::ArrangeWorkspace(f.key);
+  g_wm.overflow.windows.insert(second);
+  const std::optional<DWORD> inputTick = Platform::Input::LastInputTick();
+  check(inputTick.has_value(), "read the last input time");
+  // The move failed; the window is still on its source desktop. No target
+  // desktop was created, so there is none to clean up.
+  Reconcile::RollbackOverflowMove(
+      {second, GetCurrentProcessId(), f.key.desktopId, GUID{}, tile, 0, inputTick.value_or(0)});
+  const Workspace after = f.Load();
+  const WindowRecord* record = after.Find(second);
+  check(record && record->state == ManageState::Floating && !record->pendingFloatingPlacement &&
+            IsCenteredIn(FloatingWindowFixture::Frame(second), f.center) && FloatingWindowFixture::Lease(second),
+        "a failed overflow move centers the window it returns, and holds it there");
+
+  g_wm.overflow.windows.erase(second);
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u overflow rollback spot checks.\n", check.passed);
 }
 
 // An arrangement while the user drags a tiled window (another window opened, a
@@ -4597,6 +4705,8 @@ static void RunFloatingPlacementTests() {
 
   fresh(TileLayout::Columns);
   settledPass({hwnd}, {});
+  // Off center, as a tile next to others would be: leaving the tile, it is centered.
+  offCenter();
   WindowRule alwaysFloat;
   alwaysFloat.treatment = WindowRuleTreatment::AlwaysFloating;
   alwaysFloat.matchGroups = {StaticClassGroup()};
@@ -4604,6 +4714,9 @@ static void RunFloatingPlacementTests() {
   Reconcile::ReconcileManagedWindowStateNow(hwnd);
   check(record() && record()->alwaysFloating && record()->state == ManageState::Floating,
         "Always Float floats a matching window");
+  check(IsCenteredIn(frame(), f.center) && settled() && FloatingWindowFixture::Lease(hwnd),
+        "a tiled window Always Float starts matching leaves its tile for a floating spot, and is held there");
+  FloatingWindowFixture::ClearLeases();
   const RECT alwaysFloatingFrame = frame();
   g_settings.windowRules.clear();
   Reconcile::ReconcileManagedWindowStateNow(hwnd);
@@ -5973,6 +6086,7 @@ int main() {
   RunTileWorkspaceToggleTests();
   RunPauseWorkspaceTests();
   RunFloatAndTileWindowTests();
+  RunOverflowRollbackSpotTests();
   RunDraggedWindowPlacementTests();
   RunOverlaySurfaceReleaseTests();
   RunToastIconTests();

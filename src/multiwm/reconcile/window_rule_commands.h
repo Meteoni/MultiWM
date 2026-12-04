@@ -12,15 +12,30 @@ namespace Reconcile {
 // tiled layout it is placed as `hint` says, by the arrangement (ADR 0005), so a
 // window that can't be placed yet gets it later. In the Floating layout it
 // already floats: it stays where it is, only marked to stay floating when the
-// workspace tiles again. False when it isn't a member there.
+// workspace tiles again. There a placement MultiWM just gave it keeps its
+// floating lease, and one it still waits for stays to come. False when it
+// isn't a member there.
 static bool FloatTiledWindow(const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
                              const Placement::FloatingPlacementHint& hint) {
-  Placement::CancelConformanceLease(hwnd);
-  Placement::DiscardPendingSettlingRecovery(hwnd);
   const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
+  const WindowRecord* member = workspace.Find(hwnd);
+  const std::optional<Placement::FloatingPlacementHint> waiting =
+      member ? member->pendingFloatingPlacement : std::nullopt;
+  if (floatingLayout) {
+    Placement::CancelTiledConformanceLease(hwnd);
+  } else {
+    Placement::CancelConformanceLease(hwnd);
+  }
+  Placement::DiscardPendingSettlingRecovery(hwnd);
   if (!workspace.Float(hwnd)) return false;
   if (floatingLayout) {
-    Placement::RememberShownFrame(workspace, hwnd, Platform::Monitors::GetMonitorEffectiveDpi(key.ResolveMonitor()));
+    if (waiting) {
+      workspace.AwaitFloatingPlacement(hwnd, *waiting);
+    } else if (!Placement::IsHeldByFloatingLease(*workspace.Find(hwnd))) {
+      // A held window remembers its lease's frame already, which stays its
+      // frame if the app has just moved it.
+      Placement::RememberShownFrame(workspace, hwnd, Platform::Monitors::GetMonitorEffectiveDpi(key.ResolveMonitor()));
+    }
   } else {
     workspace.AwaitFloatingPlacement(hwnd, hint);
   }

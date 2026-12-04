@@ -407,10 +407,18 @@ static void RollbackOverflowMove(const PendingDesktopFollow& pending) {
   }
   ReconcileOverflowWindowOwnership(pending.hwnd);
   // A failed native follow uses the configured floating fallback, including
-  // when rollback cannot return the window home.
+  // when rollback cannot return the window home: it floats, centered as a window
+  // that failed its tile is. Overflow floated it in place before routing it, so
+  // it may float already, still at its old tile.
   g_workspaces.UpdateEach(
       g_workspaces.OwnersOf(pending.hwnd),
-      [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.Float(pending.hwnd); },
+      [&](const DesktopMonitorKey&, Workspace& workspace) {
+        const WindowRecord* record = workspace.Find(pending.hwnd);
+        if (!record || record->pinned) return false;
+        workspace.Float(pending.hwnd);
+        return workspace.AwaitFloatingPlacement(
+            pending.hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::FailureCenter});
+      },
       [](const DesktopMonitorKey& key) { Placement::ArrangeWorkspace(key); });
   Platform::VirtualDesktop::RemoveEmptyOverflowDesktop(pending.targetDesktop, pending.sourceDesktop);
   Diagnostics::RecordEvent(L"overflow rollback hwnd=%p returned=%d", pending.hwnd, returned ? 1 : 0);

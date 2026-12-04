@@ -839,7 +839,20 @@ static void ReconcileKnownWindow(
             hwnd, [](const WindowRecord& record) {
               return !record.pinned && (!record.alwaysFloating || record.state != ManageState::Floating);
             }),
-        [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.EnforceAlwaysFloating(hwnd); },
+        [&](const DesktopMonitorKey&, Workspace& workspace) {
+          // A tile it leaves gets the floating spot a match at admission would
+          // (MakeFloatingAdmissionRecord). In the Floating layout it floats
+          // where it is already.
+          const WindowRecord* record = workspace.Find(hwnd);
+          const bool leavesTile = record && record->state != ManageState::Floating &&
+                                  workspace.Layout() != TileLayout::Floating;
+          if (!workspace.EnforceAlwaysFloating(hwnd)) return false;
+          if (leavesTile) {
+            workspace.AwaitFloatingPlacement(
+                hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RuleFloatedCenter});
+          }
+          return true;
+        },
         [&](const DesktopMonitorKey& ownerKey) {
           policyChanged = true;
           if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
@@ -1684,13 +1697,17 @@ static void ProcessWindowLifecycleEvent(DWORD event, HWND hwnd) {
       break;
 
     case EVENT_OBJECT_LOCATIONCHANGE:
-      // Cross-monitor movement remains ownership migration, not conformance drift.
-      // Otherwise a tiled HWND that leaves its authoritative rectangle opens or
-      // reuses one bounded lease; expected SetWindowPos echoes are consumed there.
+      // Cross-monitor movement remains ownership migration, not conformance
+      // drift, unless a lease holds the window: a move other than the user's
+      // drag (which cancels the lease) is then the app's, which the lease puts
+      // back, as on its own monitor. Otherwise a tiled HWND that leaves its
+      // authoritative rectangle opens or reuses one bounded lease; expected
+      // SetWindowPos echoes are consumed there.
       // A native drag remains authoritative until MOVESIZEEND reconciles monitor
       // ownership for this HWND. Never probe or migrate underneath the user.
       if (Gestures::IsMoveSizeGestureInProgress(hwnd)) break;
-      if (!Platform::WindowEvents::HasTrackedMonitorOwnershipMismatch(hwnd) &&
+      if ((!Platform::WindowEvents::HasTrackedMonitorOwnershipMismatch(hwnd) ||
+           Placement::HasActiveConformanceLease(hwnd)) &&
           Placement::HandleTiledWindowLocationChange(hwnd)) {
         break;
       }

@@ -740,6 +740,13 @@ static bool RemembersLeaseFrame(const WindowRecord& record, const ConformanceLea
   return record.hasFloatingRect && Layout::RectsNear(record.floatingRect, lease.expectedRect);
 }
 
+// True when an active floating lease holds `record`'s window to its frame.
+static bool IsHeldByFloatingLease(const WindowRecord& record) {
+  ConformanceLease lease;
+  return ReadConformanceLease(record.hwnd, &lease) == ConformanceLeaseReadResult::Active &&
+         lease.kind == ConformanceLeaseKind::Floating && RemembersLeaseFrame(record, lease);
+}
+
 // Loads the workspace a floating lease still applies to: the sole owner on the
 // active desktop, which places the window as a floating window, where it still
 // waits for its placement (a retry) or remembers the lease's target as its
