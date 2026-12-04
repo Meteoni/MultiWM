@@ -464,7 +464,10 @@ static void FinalizeExpiredConformanceLease(
     return;
   }
   if (record->lastPlacementResult == PlacementResult::Unresponsive) {
-    // The window answered again. Give it a placement before judging its frame.
+    // The window answered again. Give it a placement before judging its frame,
+    // keeping the size limits it just reported: arrangement reloads the saved
+    // workspace.
+    g_workspaces.Save(key, workspace);
     ArrangeWorkspace(key, lease.preferredTiledWindow);
     return;
   }
