@@ -471,8 +471,6 @@ static void AddUniqueWorkspaceKey(
 static bool MigrateManagedWindow(
     HWND hwnd, const DesktopMonitorKey& sourceKey, const DesktopMonitorKey& targetKey) {
   if (!hwnd || sourceKey == targetKey) return false;
-  Placement::CancelConformanceLease(hwnd);
-  Placement::DiscardPendingSettlingRecovery(hwnd);
 
   Workspace source;
   if (!g_workspaces.Load(sourceKey, &source)) return false;
@@ -586,8 +584,6 @@ static bool EnsureUniqueWindowOwnership(
 static void ForgetWindowFromOwners(
     HWND hwnd, const std::vector<DesktopMonitorKey>& ownerKeys,
     std::vector<DesktopMonitorKey>* changedKeys) {
-  Placement::CancelConformanceLease(hwnd);
-  Placement::DiscardPendingSettlingRecovery(hwnd);
   g_workspaces.UpdateEach(
       ownerKeys,
       [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.Forget(hwnd); },
@@ -616,10 +612,7 @@ static std::vector<DesktopMonitorKey> ReconcileWindowOwnership(
     const bool pinned = Platform::VirtualDesktop::IsPinnedDesktopId(desktopId);
     const auto changedOwners = g_workspaces.OwnersWhereRecord(
         hwnd, [&](const WindowRecord& record) { return record.pinned != pinned; });
-    if (pinned && !changedOwners.empty()) {
-      Placement::CancelConformanceLease(hwnd);
-      Gestures::ClearMoveSizeSamples(hwnd);
-    }
+    if (pinned && !changedOwners.empty()) Gestures::ClearMoveSizeSamples(hwnd);
     g_workspaces.UpdateEach(
         changedOwners,
         [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.SetPinned(hwnd, pinned); },
@@ -735,7 +728,6 @@ static void ReconcileWindowParticipation(
 
     if (record->state == ManageState::Tiled &&
         reason != SuspensionReason::None) {
-      Placement::CancelConformanceLease(hwnd);
       Gestures::ClearMoveSizeSamples(hwnd);
       const bool suspended = workspace.Suspend(hwnd, reason);
       changed |= suspended;
@@ -833,7 +825,6 @@ static void ReconcileKnownWindow(
   // updated: this runs for every known window on a desktop switch, and
   // updating means copying the workspace.
   if (Platform::Windows::ShouldWindowAlwaysFloat(hwnd)) {
-    bool policyChanged = false;
     g_workspaces.UpdateEach(
         g_workspaces.OwnersWhereRecord(
             hwnd, [](const WindowRecord& record) {
@@ -854,10 +845,8 @@ static void ReconcileKnownWindow(
           return true;
         },
         [&](const DesktopMonitorKey& ownerKey) {
-          policyChanged = true;
           if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
         });
-    if (policyChanged) Placement::CancelConformanceLease(hwnd);
   } else {
     g_workspaces.UpdateEach(
         g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.alwaysFloating; }),

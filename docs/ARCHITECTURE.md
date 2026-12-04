@@ -252,6 +252,9 @@ anything. When you see a check repeated after a native call, that is why.
 
 - `g_workspaces.Load(key, &workspace)` returns a **copy**. Change the copy, then
   `g_workspaces.Save(key, workspace)` to commit it. Nothing changes until you save.
+  Saving also ends the conformance lease and settling recovery of a window that
+  left its tile or floating place (`Placement::DiscardProofsOfDepartures`), so
+  code that floats, suspends or forgets a window doesn't end them itself.
 - A workspace is keyed by `DesktopMonitorKey` (virtual desktop GUID + monitor ID).
 - Change membership only through `Workspace` methods (`AdmitTiled`, `Float`,
   `Suspend`, `Restore`, `Forget`, …). They maintain the invariants listed at the

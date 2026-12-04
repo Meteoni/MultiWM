@@ -12,7 +12,9 @@
 //     desktop, changed state, or was dragged; its
 //     layout or its tile changed, and it is placed again; the displays or the
 //     shell changed, or settings reloaded; MultiWM may not move it; or the
-//     frame it is held to is outside the limits it reports now (3).
+//     frame it is held to is outside the limits it reports now (3). Leaving
+//     its tile or floating place ends it when the workspace is saved
+//     (DiscardProofsOfDepartures), however the window left.
 //  3. A frame that resizes a window is within the size limits the window
 //     reports just before (Placement::PlacementResizes): its placements skip
 //     Windows' own clamp, and an app can raise its minimum at any time.
@@ -246,15 +248,36 @@ static bool CancelConformanceLease(HWND hwnd, uint64_t generation) {
   return g_pendingProofs.CancelLease(hwnd, generation);
 }
 
-// Cancels a tiled lease and leaves a floating one alone. Arranging the Floating
-// layout uses this: that layout has no tiles, but its floating leases outlive it.
-static bool CancelTiledConformanceLease(HWND hwnd) {
-  ConformanceLease lease;
-  if (ReadConformanceLease(hwnd, &lease) == ConformanceLeaseReadResult::Missing ||
-      lease.kind != ConformanceLeaseKind::Tiled) {
-    return false;
+// The kind of lease that can hold `hwnd` where `workspace` places it: Tiled on
+// a tile, Floating as a floating member, none when the workspace doesn't place
+// it (no record, suspended, or a pin).
+static std::optional<ConformanceLeaseKind> PlacementLeaseKind(const Workspace& workspace, HWND hwnd) {
+  const WindowRecord* record = workspace.Find(hwnd);
+  if (!record) return std::nullopt;
+  if (IsFloatingPlacementMember(workspace, *record)) return ConformanceLeaseKind::Floating;
+  if (record->state == ManageState::Tiled && !record->pinned) return ConformanceLeaseKind::Tiled;
+  return std::nullopt;
+}
+
+// Called by WorkspaceRepository::Save, after it saved `after` over `before`.
+// A window that left its place there (its tile, its floating place, or the
+// workspace) loses the proofs tied to that place: a lease of another kind than
+// its new place takes (rule 2), and, off a tile, its settling recovery. A
+// window that left this workspace but another still owns keeps them: that
+// owner's saves decide.
+static void DiscardProofsOfDepartures(
+    const Workspace& before, const Workspace& after, const WorkspaceRepository& repository) {
+  for (const auto& [hwnd, record] : before.Records()) {
+    const std::optional<ConformanceLeaseKind> was = PlacementLeaseKind(before, hwnd);
+    const std::optional<ConformanceLeaseKind> now = PlacementLeaseKind(after, hwnd);
+    if (!was || was == now) continue;
+    if (!after.HasRecord(hwnd) && repository.IsTracked(hwnd)) continue;
+    ConformanceLease lease;
+    if (ReadConformanceLease(hwnd, &lease) != ConformanceLeaseReadResult::Missing && lease.kind != now) {
+      CancelConformanceLease(hwnd, lease.generation);
+    }
+    if (was == ConformanceLeaseKind::Tiled) DiscardPendingSettlingRecovery(hwnd);
   }
-  return CancelConformanceLease(hwnd, lease.generation);
 }
 
 // Forgets every unproven placement change (conformance leases, pending layout
@@ -702,14 +725,12 @@ static bool ReinforceConformanceTile(
       hwnd, attemptNumber, static_cast<int>(placement.result));
 
   if (action == Workspace::PlacementAction::Forget) {
-    CancelConformanceLease(hwnd, lease.generation);
     workspace.Forget(hwnd);
     g_workspaces.Save(key, workspace);
     ArrangeWorkspace(key, lease.preferredTiledWindow);
     return true;
   }
   if (action == Workspace::PlacementAction::Float) {
-    CancelConformanceLease(hwnd, lease.generation);
     FloatWindowAfterFailure(key, workspace, hwnd);
     g_workspaces.Save(key, workspace);
     ArrangeWorkspace(key, lease.preferredTiledWindow);
@@ -861,7 +882,6 @@ static bool HandleFloatingLeaseLocationChange(HWND hwnd, const ConformanceLease&
       hwnd, attemptNumber, static_cast<int>(placement.result));
 
   if (action == Workspace::PlacementAction::Forget) {
-    CancelConformanceLease(hwnd, lease.generation);
     workspace.Forget(hwnd);
   } else if (placement.result == PlacementResult::AdjustedByWindow) {
     // The app's answer to this placement is its own frame. Keep it.

@@ -469,8 +469,6 @@ static bool FloatAutomaticOverflowWindow(
   const uint64_t generation = record->tilingGeneration;
   const bool route = AutomaticOverflowRoutes();
   const bool announce = LayoutPolicyOf(workspace.Layout()).announcesSpaceFloats && reason != SpaceFloatReason::CountLimit;
-  CancelConformanceLease(hwnd);
-  DiscardPendingSettlingRecovery(hwnd);
   if (!(route ? workspace.Float(hwnd) : FloatWindowAfterFailure(key, workspace, hwnd))) return false;
   if (route) {
     g_wm.overflow.windows.insert(hwnd);
@@ -844,10 +842,8 @@ static ArrangementStep ReleaseConstraintVictim(
   const auto& key = context.key;
   RecordConstraintRemoval(workspace, rects, activeConstraints, victimRecord, victim.hwnd,
                           victim.reason, context.preferredTiledWindow);
-  CancelConformanceLease(victim.hwnd);
   const bool useOverflow = RuntimeLifecycle::IsAutomaticMode();
   const ShortSide shortSide = FindShortSide(workspace, victim.hwnd, context.metrics.workArea, context.metrics.gap);
-  DiscardPendingSettlingRecovery(victim.hwnd);
   const bool floated = useOverflow
       ? FloatAutomaticOverflowWindow(key, workspace, victim.hwnd, SpaceFloatReason::CannotFit, context.localFloats,
                                      shortSide)
@@ -1082,10 +1078,7 @@ static ArrangementStep ApplyWorkspacePlacements(
   }
 
   bool participationChanged = false;
-  for (HWND hwnd : toForget) {
-    CancelConformanceLease(hwnd);
-    participationChanged |= workspace.Forget(hwnd);
-  }
+  for (HWND hwnd : toForget) participationChanged |= workspace.Forget(hwnd);
   for (HWND hwnd : toFloat) {
     const WindowRecord* record = workspace.Find(hwnd);
     if (!record || record->state != ManageState::Tiled) continue;
@@ -1095,7 +1088,6 @@ static ArrangementStep ApplyWorkspacePlacements(
     Diagnostics::RecordEvent(
         L"placement failure forced hwnd=%p to per-window Floating (result=%d)",
         hwnd, static_cast<int>(record->lastPlacementResult));
-    CancelConformanceLease(hwnd);
     participationChanged |= FloatWindowAfterFailure(key, workspace, hwnd);
   }
 
@@ -1146,10 +1138,7 @@ static void ArrangeWorkspace(
     ++Diagnostics::g_runtime.counters.arrangePasses;
     if (workspace.Layout() == TileLayout::Floating || workspace.NoTiledWindows()) {
       if (workspace.Layout() == TileLayout::Floating) {
-        for (HWND hwnd : workspace.TiledWindows()) {
-          CancelTiledConformanceLease(hwnd);
-          workspace.MarkSettled(hwnd);
-        }
+        for (HWND hwnd : workspace.TiledWindows()) workspace.MarkSettled(hwnd);
       }
       g_workspaces.Save(key, workspace);
       ClearSettledLayoutMutation(key, workspace);

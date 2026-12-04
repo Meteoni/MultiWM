@@ -55,6 +55,8 @@ void WorkspaceRepository::Save(
       if (owners.empty()) ownersByWindow_.erase(ownersIt);
     }
   }
+  std::optional<Workspace> before;
+  if (oldStateIt != states_.end()) before = std::move(oldStateIt->second);
 
   states_[key] = workspace;
   ++revision_;
@@ -71,6 +73,7 @@ void WorkspaceRepository::Save(
       owners.push_back(key);
     }
   }
+  if (before) Placement::DiscardProofsOfDepartures(*before, workspace, *this);
 }
 
 bool WorkspaceRepository::IsTracked(HWND hwnd) const {

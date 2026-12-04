@@ -1229,8 +1229,7 @@ static void RunFloatingLeaseTests() {
   check(f.Step(hwnd, 1) && lease() && Layout::RectsNear(lease()->expectedRect, FloatingWindowFixture::Frame(hwnd)),
         "a size step opens a floating lease too");
   f.Seed(TileLayout::Columns);
-  check(!Placement::HandleTiledWindowLocationChange(hwnd) && !lease(),
-        "outside the Floating layout a floating lease is dropped");
+  check(!lease(), "leaving the Floating layout ends a floating lease when the workspace is saved");
 
   // An app that moves its window to another monitor inside the lease snapped
   // it back to where it was (only a drag is the user's, and a drag ends the
@@ -2404,6 +2403,85 @@ static void RunOverflowRollbackSpotTests() {
   g_wm.overflow.windows.erase(second);
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u overflow rollback spot checks.\n", check.passed);
+}
+
+// A window that leaves its place in a workspace, whatever moved it, loses the
+// lease and settling recovery tied to that place when the workspace is saved
+// (Placement::DiscardProofsOfDepartures). Any other save keeps them.
+static void RunDepartureProofTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  const RECT frame = FloatingWindowFixture::Frame(hwnd);
+  auto save = [&](auto&& change) {
+    Workspace workspace = f.Load();
+    change(workspace);
+    g_workspaces.Save(f.key, workspace);
+  };
+  auto hold = [&](TileLayout layout) {
+    f.Seed(layout);
+    FloatingWindowFixture::ClearLeases();
+    Placement::g_pendingProofs.DiscardSettlingRecovery(hwnd);
+    const auto kind = layout == TileLayout::Floating ? Placement::ConformanceLeaseKind::Floating
+                                                     : Placement::ConformanceLeaseKind::Tiled;
+    Placement::BeginConformanceLease(hwnd, frame, false, nullptr, kind);
+    Placement::g_pendingProofs.RememberSettlingRecovery(hwnd, Placement::SettlingRecovery{f.key, f.Load(), 0});
+  };
+  auto lease = [&] { return FloatingWindowFixture::Lease(hwnd) != nullptr; };
+  auto recovery = [&] { return Placement::g_pendingProofs.FindSettlingRecovery(hwnd) != nullptr; };
+
+  hold(TileLayout::Columns);
+  save([&](Workspace& workspace) { workspace.RememberFocusedWindow(hwnd); });
+  check(lease() && recovery(), "a save that leaves the window on its tile keeps its proofs");
+
+  hold(TileLayout::Columns);
+  save([&](Workspace& workspace) { workspace.Float(hwnd); });
+  check(!lease() && !recovery(), "floating a tiled window ends its lease and its settling recovery");
+
+  hold(TileLayout::Columns);
+  save([&](Workspace& workspace) { workspace.EnforceAlwaysFloating(hwnd); });
+  check(!lease() && !recovery(), "Always Float taking a window off its tile ends them too");
+
+  hold(TileLayout::Columns);
+  save([&](Workspace& workspace) { workspace.Suspend(hwnd, SuspensionReason::Minimized); });
+  check(!lease() && !recovery(), "a suspended window loses its tile's lease");
+
+  hold(TileLayout::Columns);
+  save([&](Workspace& workspace) { workspace.SetLayout(TileLayout::Floating); });
+  check(!lease(), "switching to the Floating layout ends the tile's lease");
+
+  hold(TileLayout::Floating);
+  save([&](Workspace& workspace) { workspace.Float(hwnd); });
+  check(lease(), "in the Floating layout, Float keeps the floating lease: the window keeps its place");
+
+  hold(TileLayout::Columns);
+  save([&](Workspace& workspace) { workspace.Forget(hwnd); });
+  check(!lease() && !recovery(), "a forgotten window loses its proofs");
+
+  // The window left this workspace, but another still owns it (a migration
+  // half done, or a duplicate being repaired): that owner's saves decide.
+  hold(TileLayout::Columns);
+  DesktopMonitorKey other = f.key;
+  other.desktopId.Data1 ^= 0x5A5A5A5Au;
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+    g_workspaces.Save(other, workspace);
+  }
+  save([&](Workspace& workspace) { workspace.Forget(hwnd); });
+  check(lease(), "a window another workspace still owns keeps its lease");
+  {
+    Workspace workspace;
+    g_workspaces.Load(other, &workspace);
+    workspace.Forget(hwnd);
+    g_workspaces.Save(other, workspace);
+  }
+  check(!lease(), "its last owner letting it go ends it");
+
+  Placement::g_pendingProofs.DiscardSettlingRecovery(hwnd);
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u departure proof checks.\n", check.passed);
 }
 
 // An arrangement while the user drags a tiled window (another window opened, a
@@ -6087,6 +6165,7 @@ int main() {
   RunPauseWorkspaceTests();
   RunFloatAndTileWindowTests();
   RunOverflowRollbackSpotTests();
+  RunDepartureProofTests();
   RunDraggedWindowPlacementTests();
   RunOverlaySurfaceReleaseTests();
   RunToastIconTests();

@@ -21,12 +21,6 @@ static bool FloatTiledWindow(const DesktopMonitorKey& key, Workspace& workspace,
   const WindowRecord* member = workspace.Find(hwnd);
   const std::optional<Placement::FloatingPlacementHint> waiting =
       member ? member->pendingFloatingPlacement : std::nullopt;
-  if (floatingLayout) {
-    Placement::CancelTiledConformanceLease(hwnd);
-  } else {
-    Placement::CancelConformanceLease(hwnd);
-  }
-  Placement::DiscardPendingSettlingRecovery(hwnd);
   if (!workspace.Float(hwnd)) return false;
   if (floatingLayout) {
     if (waiting) {

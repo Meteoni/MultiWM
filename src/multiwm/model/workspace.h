@@ -728,6 +728,9 @@ class WorkspaceRepository {
   std::optional<TileLayout> PausedLayoutOf(const DesktopMonitorKey& key) const;
   // Stores a copy of `workspace` under `key`, replacing any previous one, and
   // updates the HWND -> owner index. Logs (but still saves) invariant violations.
+  // A window that left its tile or floating place here loses the lease and
+  // settling recovery tied to it (Placement::DiscardProofsOfDepartures), so
+  // the code that moves it needn't end them.
   void Save(const DesktopMonitorKey& key, const Workspace& workspace);
   // For each of `keys` with a saved workspace, in order: loads a copy, passes it
   // to `change(key, workspace)`, and when that returns true saves the copy and
