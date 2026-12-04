@@ -40,25 +40,6 @@ static void ObserveAndRepairWorkspaceForArrangement(Workspace& workspace) {
   workspace.RepairForArrangement(invalidWindows, missingActiveRecords);
 }
 
-// A fresh native size-limit report merged with the cached one.
-struct ConstraintProbeRefresh {
-  WindowConstraints fresh;     // The reply itself: invalid when the app didn't answer.
-  WindowConstraints merged;    // What the record should hold now.
-  bool reportChanged = false;  // A valid fresh report changed the cached limits.
-};
-
-// Probes `hwnd`'s native size limits and merges the reply with `cached`: a failed
-// probe keeps the last valid report. The probe sends WM_GETMINMAXINFO, which runs
-// application code, so callers recheck identity/physical state when that matters.
-// Changes nothing; callers store `merged` with Workspace::UpdateConstraints.
-static ConstraintProbeRefresh ProbeConstraintsAgainstCache(HWND hwnd, WindowConstraints cached) {
-  ConstraintProbeRefresh refresh;
-  refresh.fresh = Platform::Windows::ProbeWindowConstraints(hwnd);
-  refresh.merged = Model::MergeConstraintProbeWithCache(cached, refresh.fresh);
-  refresh.reportChanged = refresh.fresh.valid && !Model::SameConstraintGeometry(cached, refresh.merged);
-  return refresh;
-}
-
 // --- Retrying size limits a window didn't report ------------------------------
 //
 // A busy app (often one that has just appeared) may not answer the size-limit
@@ -1002,8 +983,7 @@ static TiledPlacementOutcome PlaceTiledWindow(
   ConstraintProbeRefresh limits;
   const bool resizes = PlacementResizes(hwnd, target);
   if (resizes) {
-    limits = ProbeConstraintsAgainstCache(hwnd, record->constraints);
-    workspace.UpdateConstraints(hwnd, limits.merged);
+    limits = AskSizeLimits(workspace, hwnd);
     if (limits.reportChanged) {
       CancelConformanceLease(hwnd);
       Diagnostics::RecordEvent(
@@ -1012,12 +992,16 @@ static TiledPlacementOutcome PlaceTiledWindow(
       return {Workspace::PlacementAction::None, Stop::NativeConstraints};
     }
   }
-  const PlacementObservation observation = Platform::Windows::PlaceWindowChecked(
-      hwnd, record->canMove, target, false, resizes ? &limits.fresh : nullptr);
-  TiledPlacementOutcome outcome{workspace.ApplyPlacementObservation(hwnd, observation)};
-  if (observation.result == PlacementResult::AdjustedByWindow) {
-    const ConstraintProbeRefresh refresh = ProbeConstraintsAgainstCache(hwnd, record->constraints);
-    workspace.UpdateConstraints(hwnd, refresh.merged);
+  const LeasedPlacementOutcome placed =
+      PlaceUnderLease(workspace, hwnd,
+                      {.target = target,
+                       .lease = ConformanceLeaseKind::Tiled,
+                       .limits = resizes ? &limits : nullptr,
+                       .preferredTiledWindow = context.preferredTiledWindow});
+  const PlacementResult result = placed.observation.result;
+  TiledPlacementOutcome outcome{placed.action};
+  if (result == PlacementResult::AdjustedByWindow) {
+    const ConstraintProbeRefresh refresh = AskSizeLimits(workspace, hwnd);
     if (refresh.reportChanged) {
       CancelConformanceLease(hwnd);
       Diagnostics::RecordEvent(
@@ -1027,29 +1011,13 @@ static TiledPlacementOutcome PlaceTiledWindow(
     }
   }
 
-  if (outcome.action != Workspace::PlacementAction::None) {
-    CancelConformanceLease(hwnd);
-    return outcome;
-  }
-  switch (observation.result) {
-    case PlacementResult::Success:
-      if (observation.placementIssued) BeginConformanceLease(hwnd, target, false, context.preferredTiledWindow);
-      break;
-    case PlacementResult::Unresponsive:
-      BeginConformanceLease(hwnd, target, true, context.preferredTiledWindow);
-      break;
-    case PlacementResult::AdjustedByWindow:
-    case PlacementResult::Refused:
-      BeginConformanceLease(hwnd, target, true, context.preferredTiledWindow);
-      if (g_settings.conformanceLeaseMs == 0 &&
-          TryRollbackPendingLayoutMutation(context.key, context.monitor, &workspace, rects, hwnd)) {
-        outcome.stop = Stop::LayoutRollback;
-      }
-      break;
-    case PlacementResult::SuppressedByPhysicalState:
-    case PlacementResult::AccessDenied:
-    case PlacementResult::Dead:
-      break;
+  // With leases disabled nothing retries a refused tile: roll back the layout
+  // change that asked for it, if any.
+  if (outcome.action == Workspace::PlacementAction::None &&
+      (result == PlacementResult::AdjustedByWindow || result == PlacementResult::Refused) &&
+      g_settings.conformanceLeaseMs == 0 &&
+      TryRollbackPendingLayoutMutation(context.key, context.monitor, &workspace, rects, hwnd)) {
+    outcome.stop = Stop::LayoutRollback;
   }
   return outcome;
 }

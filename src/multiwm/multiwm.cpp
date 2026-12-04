@@ -669,6 +669,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 #include "platform/monitors.h"
 #include "model/workspace_impl.h"
 #include "platform/native_windows.h"
+#include "placement/leased_placement.h"
 #include "placement/floating.h"
 #include "model/repository.h"
 

@@ -236,9 +236,11 @@ WM thread message loop        app/wm_thread.h            HandleWmThreadMessage d
           ▼  model changed: save the Workspace, then
 placement/arrangement.h       ArrangeWorkspace
   │  Layout::BuildWorkspaceLayoutPlan    rectangles from saved ratios + minimum sizes
-  │  Platform::Windows::PlaceWindowChecked   SetWindowPos, then observe the result
   ▼
-placement/conformance.h       BeginConformanceLease  keep the window on its tile for a while
+placement/leased_placement.h  PlaceUnderLease  place each window (PlaceWindowChecked: SetWindowPos,
+  │                                            then observe), record the result, start its lease
+  ▼
+placement/conformance.h       the lease keeps the window on its tile for a while
 ```
 
 The rule that keeps this safe: **observe, decide, re-check, commit.** Native

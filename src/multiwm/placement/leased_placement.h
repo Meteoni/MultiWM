@@ -1,0 +1,297 @@
+// Leased placements: every frame MultiWM gives a workspace's window, tiled or
+// floating, goes through PlaceUnderLease. It places the window, folds the result
+// into its record, and starts, retries or ends the conformance lease that holds
+// it there (the rules are at the top of placement/conformance.h). A window that
+// leaves its place loses that lease when its workspace is saved
+// (DiscardProofsOfDepartures).
+// Part of MultiWM's single source file; see the include order in src/multiwm/multiwm.cpp.
+
+namespace Placement {
+
+// --- The lease store ---------------------------------------------------------
+
+// Reads lease state without consuming expiry. Expired leases stay present until
+// the WM actor performs the final passive conformance verdict; WinEvent
+// observations must never silently erase the evidence needed for that action.
+static ConformanceLeaseReadResult ReadConformanceLease(
+    HWND hwnd, ConformanceLease* outLease) {
+  RuntimeLifecycle::AssertWmThread(L"ReadConformanceLease");
+  if (!hwnd) return ConformanceLeaseReadResult::Missing;
+  return g_pendingProofs.ReadLease(hwnd, GetTickCount64(), outLease);
+}
+
+// generation==0 means an unconditional cancellation (explicit user intent,
+// topology/lifecycle teardown, migration, etc.). A nonzero generation lets a
+// stale WM-thread observation avoid deleting a newer lease.
+static bool CancelConformanceLease(HWND hwnd, uint64_t generation = 0) {
+  RuntimeLifecycle::AssertWmThread(L"CancelConformanceLease");
+  if (!hwnd) return false;
+  return g_pendingProofs.CancelLease(hwnd, generation);
+}
+
+static void ScheduleNextConformanceTimer() {
+  RuntimeLifecycle::AssertWmThread(L"ScheduleNextConformanceTimer");
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.conformance);
+
+  const ULONGLONG now = GetTickCount64();
+  const ULONGLONG earliestDue = g_pendingProofs.NextLeaseDeadline();
+  if (!earliestDue) return;
+  const ULONGLONG remaining = earliestDue > now ? earliestDue - now : 1;
+  const UINT delayMs = static_cast<UINT>(std::min<ULONGLONG>(remaining, 0x7FFFFFFFULL));
+  g_wm.timers.conformance = SetTimer(nullptr, 0, std::max<UINT>(1, delayMs), nullptr);
+  if (!g_wm.timers.conformance) {
+    Wh_Log(L"Failed to schedule conformance repair/deadline timer");
+  }
+}
+
+static bool DeferConformanceLeaseRepair(
+    HWND hwnd, uint64_t generation, ULONGLONG dueTickMs) {
+  RuntimeLifecycle::AssertWmThread(L"DeferConformanceLeaseRepair");
+  if (!hwnd) return false;
+  const bool retained = g_pendingProofs.DeferLeaseRepair(
+      hwnd, generation, dueTickMs, GetTickCount64());
+  if (retained) ScheduleNextConformanceTimer();
+  return retained;
+}
+
+static void BeginConformanceLease(
+    HWND hwnd, const RECT& expectedRect, bool scheduleRepair = false,
+    HWND preferredTiledWindow = nullptr, ConformanceLeaseKind kind = ConformanceLeaseKind::Tiled) {
+  RuntimeLifecycle::AssertWmThread(L"BeginConformanceLease");
+  if (!hwnd || g_settings.conformanceLeaseMs == 0 ||
+      expectedRect.right <= expectedRect.left ||
+      expectedRect.bottom <= expectedRect.top) {
+    CancelConformanceLease(hwnd);
+    return;
+  }
+
+  const ConformanceLeaseTiming timing{g_settings.conformanceLeaseMs,
+                                      g_settings.conformanceRepairIntervalMs};
+  if (g_pendingProofs.BeginLease(hwnd, kind, expectedRect, preferredTiledWindow,
+                                 scheduleRepair, GetTickCount64(), timing)) {
+    ++Diagnostics::g_runtime.counters.conformanceLeasesStarted;
+  }
+  ScheduleNextConformanceTimer();
+}
+
+static bool RecordConformanceLeaseAttempt(
+    HWND hwnd, uint64_t generation, unsigned* outAttemptNumber = nullptr) {
+  RuntimeLifecycle::AssertWmThread(L"RecordConformanceLeaseAttempt");
+  if (!hwnd) return false;
+  return g_pendingProofs.RecordLeaseAttempt(
+      hwnd, generation, GetTickCount64(), outAttemptNumber);
+}
+
+// How long until a lease's next repair after attempt `attemptNumber` gave
+// `result`: the repair interval, doubled after each attempt the window didn't
+// answer (up to 16 times the interval), since each costs a response timeout.
+static ULONGLONG ConformanceRetryDelayMs(PlacementResult result, unsigned attemptNumber) {
+  const ULONGLONG interval = g_settings.conformanceRepairIntervalMs;
+  if (result != PlacementResult::Unresponsive) return interval;
+  return interval << std::min(attemptNumber, 4u);
+}
+
+// A placement at `target` didn't land: the app didn't answer, refused, or (a
+// tile) adjusted it. A lease of `kind` retries it at the repair cadence,
+// backing off while the app doesn't answer: the lease already holding the
+// window there, or a new one. A retry that fails again keeps the deadline.
+static void ScheduleLeaseRetry(
+    HWND hwnd, ConformanceLeaseKind kind, const RECT& target, PlacementResult result, HWND preferredTiledWindow) {
+  ConformanceLease lease;
+  if (ReadConformanceLease(hwnd, &lease) == ConformanceLeaseReadResult::Active && lease.kind == kind &&
+      EqualRect(&lease.expectedRect, &target)) {
+    DeferConformanceLeaseRepair(
+        hwnd, lease.generation,
+        std::min(lease.expiresAtTickMs, GetTickCount64() + ConformanceRetryDelayMs(result, lease.attempts)));
+    return;
+  }
+  BeginConformanceLease(hwnd, target, true, preferredTiledWindow, kind);
+}
+
+// --- Where a workspace places a window ---------------------------------------
+
+// True when `workspace` places `record` as a floating window: a per-window float
+// or a member of the Floating layout. Not a pin, which is placed only once, as
+// it leaves its tile.
+static bool IsFloatingPlacementMember(const Workspace& workspace, const WindowRecord& record) {
+  if (record.pinned) return false;
+  return record.state == ManageState::Floating ||
+         (record.state == ManageState::Tiled && workspace.Layout() == TileLayout::Floating);
+}
+
+// The kind of lease that can hold `hwnd` where `workspace` places it: Tiled on
+// a tile, Floating as a floating member, none when the workspace doesn't place
+// it (no record, suspended, or a pin).
+static std::optional<ConformanceLeaseKind> PlacementLeaseKind(const Workspace& workspace, HWND hwnd) {
+  const WindowRecord* record = workspace.Find(hwnd);
+  if (!record) return std::nullopt;
+  if (IsFloatingPlacementMember(workspace, *record)) return ConformanceLeaseKind::Floating;
+  if (record->state == ManageState::Tiled && !record->pinned) return ConformanceLeaseKind::Tiled;
+  return std::nullopt;
+}
+
+// Called by WorkspaceRepository::Save, after it saved `after` over `before`.
+// A window that left its place there (its tile, its floating place, or the
+// workspace) loses the proofs tied to that place: a lease of another kind than
+// its new place takes (rule 2), and, off a tile, its settling recovery. A
+// window that left this workspace but another still owns keeps them: that
+// owner's saves decide.
+static void DiscardProofsOfDepartures(
+    const Workspace& before, const Workspace& after, const WorkspaceRepository& repository) {
+  for (const auto& [hwnd, record] : before.Records()) {
+    const std::optional<ConformanceLeaseKind> was = PlacementLeaseKind(before, hwnd);
+    const std::optional<ConformanceLeaseKind> now = PlacementLeaseKind(after, hwnd);
+    if (!was || was == now) continue;
+    if (!after.HasRecord(hwnd) && repository.IsTracked(hwnd)) continue;
+    ConformanceLease lease;
+    if (ReadConformanceLease(hwnd, &lease) != ConformanceLeaseReadResult::Missing && lease.kind != now) {
+      CancelConformanceLease(hwnd, lease.generation);
+    }
+    if (was == ConformanceLeaseKind::Tiled) g_pendingProofs.DiscardSettlingRecovery(hwnd);
+  }
+}
+
+// --- Size limits -------------------------------------------------------------
+
+// A window's answer to a size-limit query, merged with what its record held.
+struct ConstraintProbeRefresh {
+  WindowConstraints fresh;     // The reply itself: invalid when the app didn't answer.
+  WindowConstraints merged;    // What the record should hold now.
+  bool reportChanged = false;  // A valid fresh report changed the cached limits.
+};
+
+// Probes `hwnd`'s native size limits and merges the reply with `cached`: a failed
+// probe keeps the last valid report. The probe sends WM_GETMINMAXINFO, which runs
+// application code, so callers recheck identity/physical state when that matters.
+// Changes nothing; callers store `merged` with Workspace::UpdateConstraints.
+static ConstraintProbeRefresh ProbeConstraintsAgainstCache(HWND hwnd, WindowConstraints cached) {
+  ConstraintProbeRefresh refresh;
+  refresh.fresh = Platform::Windows::ProbeWindowConstraints(hwnd);
+  refresh.merged = Model::MergeConstraintProbeWithCache(cached, refresh.fresh);
+  refresh.reportChanged = refresh.fresh.valid && !Model::SameConstraintGeometry(cached, refresh.merged);
+  return refresh;
+}
+
+// Asks `hwnd`, a member of `workspace`, for its size limits and stores the
+// answer in its record. Pass the result to a placement right after
+// (LeasedPlacementRequest::limits). The query runs application code.
+static ConstraintProbeRefresh AskSizeLimits(Workspace& workspace, HWND hwnd) {
+  const WindowRecord* record = workspace.Find(hwnd);
+  ConstraintProbeRefresh answer = ProbeConstraintsAgainstCache(hwnd, record ? record->constraints : WindowConstraints{});
+  if (record) workspace.UpdateConstraints(hwnd, answer.merged);
+  return answer;
+}
+
+// True when placing `hwnd` at `target` changes its size. Such a placement asks
+// the window for its size limits first: an app can raise its minimum at any
+// time, and SWP_NOSENDCHANGING skips Windows' own clamp, so a cached report
+// would let MultiWM force the window below it.
+static bool PlacementResizes(HWND hwnd, const RECT& target) {
+  RECT current{};
+  if (!Platform::Windows::GetWindowFrameRect(hwnd, &current)) return true;
+  return std::abs(Layout::RectWidth(current) - Layout::RectWidth(target)) > Model::kPlacementTolerancePx ||
+         std::abs(Layout::RectHeight(current) - Layout::RectHeight(target)) > Model::kPlacementTolerancePx;
+}
+
+// --- Placing a window under a lease ------------------------------------------
+
+struct LeasedPlacementRequest {
+  RECT target{};
+  // The lease that holds the window at `target`. None places it unheld: a pin,
+  // placed once as it leaves its tile (ADR 0006).
+  std::optional<ConformanceLeaseKind> lease;
+  bool positionOnly = false;
+  // The window's size limits, asked just before (AskSizeLimits). Required when
+  // the placement resizes it (PlacementResizes); also taken as the check that
+  // the app answers.
+  const ConstraintProbeRefresh* limits = nullptr;
+  HWND preferredTiledWindow = nullptr;  // Tiled: whom the deadline's arrangement prefers.
+  // The lease this placement repairs, which counts the attempt. None for a new
+  // placement.
+  const ConformanceLease* repairing = nullptr;
+};
+
+struct LeasedPlacementOutcome {
+  PlacementObservation observation;
+  // What the caller does with the window: Float or Forget it when MultiWM may
+  // not move it or it is gone. Its lease has ended then.
+  Workspace::PlacementAction action = Workspace::PlacementAction::None;
+};
+
+// Places `hwnd`, a member of `workspace`, as `request` asks, records the result
+// on its record and settles its lease:
+//  - placed where asked: a new placement starts a lease, which holds it there;
+//  - not answered, refused, or (a tile) adjusted by the app: the lease retries
+//    it at the repair cadence, backing off while the app doesn't answer;
+//  - a floating window the app adjusted keeps the app's frame: no lease;
+//  - may not be moved, or gone: the lease ends.
+// A window being dragged must not be passed: the caller leaves it alone.
+// WM thread only; physical screen pixels. Doesn't save `workspace`.
+static LeasedPlacementOutcome PlaceUnderLease(
+    Workspace& workspace, HWND hwnd, const LeasedPlacementRequest& request) {
+  const WindowRecord* record = workspace.Find(hwnd);
+  if (!record) return {{}, Workspace::PlacementAction::Forget};
+  LeasedPlacementOutcome outcome;
+  outcome.observation = Platform::Windows::PlaceWindowChecked(
+      hwnd, record->canMove, request.target, request.positionOnly,
+      request.limits ? &request.limits->fresh : nullptr);
+  const PlacementResult result = outcome.observation.result;
+
+  unsigned attemptNumber = 0;
+  bool leaseRetained = false;
+  if (request.repairing) {
+    // Every issued repair counts, not only one that lands. It doesn't extend
+    // the deadline.
+    attemptNumber = request.repairing->attempts + 1;
+    leaseRetained = RecordConformanceLeaseAttempt(hwnd, request.repairing->generation, &attemptNumber);
+  }
+  outcome.action = workspace.ApplyPlacementObservation(hwnd, outcome.observation);
+  if (request.repairing) {
+    ++Diagnostics::g_runtime.counters.conformanceLeaseRepairs;
+    Diagnostics::RecordEvent(
+        request.lease == ConformanceLeaseKind::Floating ? L"floating lease reinforced hwnd=%p attempt=%u result=%d"
+                                                        : L"conformance lease reinforced hwnd=%p attempt=%u result=%d",
+        hwnd, attemptNumber, static_cast<int>(result));
+  }
+
+  if (outcome.action != Workspace::PlacementAction::None) {
+    CancelConformanceLease(hwnd);
+    return outcome;
+  }
+  if (!request.lease) return outcome;
+  const ConformanceLeaseKind kind = *request.lease;
+  switch (result) {
+    case PlacementResult::Success:
+      if (!request.repairing && outcome.observation.placementIssued) {
+        BeginConformanceLease(hwnd, request.target, false, request.preferredTiledWindow, kind);
+      }
+      break;
+    case PlacementResult::AdjustedByWindow:
+      // A floating window's answer to its placement is the app's own frame.
+      if (kind == ConformanceLeaseKind::Floating) {
+        CancelConformanceLease(hwnd);
+        break;
+      }
+      [[fallthrough]];
+    case PlacementResult::Refused:
+    case PlacementResult::Unresponsive:
+      // The app may already sit at the frame it chose, so no later move of its
+      // own will prompt another try: schedule one.
+      if (!request.repairing) {
+        ScheduleLeaseRetry(hwnd, kind, request.target, result, request.preferredTiledWindow);
+      } else if (leaseRetained) {
+        DeferConformanceLeaseRepair(
+            hwnd, request.repairing->generation,
+            std::min(request.repairing->expiresAtTickMs,
+                     GetTickCount64() + ConformanceRetryDelayMs(result, attemptNumber)));
+      }
+      break;
+    case PlacementResult::SuppressedByPhysicalState:
+    case PlacementResult::AccessDenied:
+    case PlacementResult::Dead:
+      break;
+  }
+  return outcome;
+}
+
+} // namespace Placement

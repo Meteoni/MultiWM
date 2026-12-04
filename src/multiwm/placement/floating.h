@@ -20,27 +20,15 @@ static FloatingPlacementHint MakeFloatingPlacementHintFromGesture(
   return hint;
 }
 
-// True when `workspace` places `record` as a floating window: a per-window float
-// or a member of the Floating layout. Not a pin, which is placed only once, as
-// it leaves its tile.
-static bool IsFloatingPlacementMember(const Workspace& workspace, const WindowRecord& record) {
-  if (record.pinned) return false;
-  return record.state == ManageState::Floating ||
-         (record.state == ManageState::Tiled && workspace.Layout() == TileLayout::Floating);
-}
-
-// Places a floating window at `target` and handles the result as a tile's is
-// (PlaceTiledWindow): the record keeps it, and a window being dragged isn't
-// placed. A window placed exactly where asked gets a floating lease, as a tile
-// does, so an app that snaps back right afterwards is put back
-// (placement/conformance.h). The frame it ends up with is remembered, captured
-// at `dpi`. False when it wasn't placed, and nothing is remembered; `outResult`
-// then says why, if a placement was tried. A window MultiWM may not move stops
-// waiting for one. `limitsQuery`: its size limits, asked just before for a
-// placement that resizes it (Platform::Windows::PlaceWindowChecked).
+// Places a floating window at `target` under a floating lease, as a tile is
+// placed (PlaceUnderLease); a window being dragged isn't placed. The frame it
+// ends up with is remembered, captured at `dpi`. False when it wasn't placed,
+// and nothing is remembered; `outResult` then says why, if a placement was
+// tried. A window MultiWM may not move stops waiting for one. `limits`: its
+// size limits, asked just before for a placement that resizes it.
 static bool PlaceFloatingWindow(
     Workspace& workspace, HWND hwnd, UINT dpi, const RECT& target, bool positionOnly,
-    PlacementResult* outResult = nullptr, const WindowConstraints* limitsQuery = nullptr) {
+    PlacementResult* outResult = nullptr, const ConstraintProbeRefresh* limits = nullptr) {
   const WindowRecord* record = workspace.Find(hwnd);
   // A pin is placed only once, as it leaves its tile; a floating one never.
   if (!record || (record->pinned && record->state != ManageState::Suspended)) return false;
@@ -49,11 +37,14 @@ static bool PlaceFloatingWindow(
   if (Gestures::IsMoveSizeGestureInProgress(hwnd)) return false;
   const bool member = IsFloatingPlacementMember(workspace, *record);
   const PlacementObservation observation =
-      Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, target, positionOnly, limitsQuery);
-  workspace.ApplyPlacementObservation(hwnd, observation);
+      PlaceUnderLease(workspace, hwnd,
+                      {.target = target,
+                       .lease = member ? std::optional{ConformanceLeaseKind::Floating} : std::nullopt,
+                       .positionOnly = positionOnly,
+                       .limits = limits})
+          .observation;
   if (outResult) *outResult = observation.result;
   if (observation.result == PlacementResult::AccessDenied) {
-    CancelConformanceLease(hwnd);
     workspace.ClearPendingFloatingPlacement(hwnd);
     return false;
   }
@@ -69,9 +60,6 @@ static bool PlaceFloatingWindow(
           : target;
   workspace.RememberFloatingGeometry(hwnd, remembered, dpi);
   ++Diagnostics::g_runtime.counters.floatingGeometryRepairs;
-  if (member && observation.result == PlacementResult::Success && observation.placementIssued) {
-    BeginConformanceLease(hwnd, remembered, false, nullptr, ConformanceLeaseKind::Floating);
-  }
   return true;
 }
 
@@ -83,30 +71,15 @@ static std::optional<SharedGeometry::FrameLimits> FloatingFrameLimits(
       constraints.minWidth, constraints.minHeight, constraints.maxWidth, constraints.maxHeight};
 }
 
-// True when placing `hwnd` at `target` changes its size. Such a placement asks
-// the window for its size limits first: an app can raise its minimum at any
-// time, and SWP_NOSENDCHANGING skips Windows' own clamp, so a cached report
-// would let MultiWM force the window below it.
-static bool PlacementResizes(HWND hwnd, const RECT& target) {
-  RECT current{};
-  if (!Platform::Windows::GetWindowFrameRect(hwnd, &current)) return true;
-  return std::abs(Layout::RectWidth(current) - Layout::RectWidth(target)) > Model::kPlacementTolerancePx ||
-         std::abs(Layout::RectHeight(current) - Layout::RectHeight(target)) > Model::kPlacementTolerancePx;
-}
-
-// Asks `hwnd` for its size limits before a placement that resizes it, and
-// stores the answer in `workspace`. Returns them as visible-frame sizes at
-// `dpi`: the last ones it gave when it doesn't answer now. `reply` receives
-// the answer itself, which the placement takes as its responsiveness check
-// (PlaceFloatingWindow's `limitsQuery`). The query runs application code.
+// Asks `hwnd` for its size limits before a placement that resizes it
+// (AskSizeLimits), and returns them as visible-frame sizes at `dpi`: the last
+// ones it gave when it doesn't answer now. Pass `answer` to the placement
+// (PlaceFloatingWindow's `limits`). The query runs application code.
 static std::optional<SharedGeometry::FrameLimits> AskFloatingSizeLimits(
-    Workspace& workspace, HWND hwnd, UINT dpi, WindowConstraints* reply) {
-  *reply = Platform::Windows::ProbeWindowConstraints(hwnd);
-  const WindowRecord* record = workspace.Find(hwnd);
-  if (!record) return std::nullopt;
-  const WindowConstraints constraints = Model::MergeConstraintProbeWithCache(record->constraints, *reply);
-  workspace.UpdateConstraints(hwnd, constraints);
-  return FloatingFrameLimits(constraints, dpi);
+    Workspace& workspace, HWND hwnd, UINT dpi, ConstraintProbeRefresh* answer) {
+  *answer = AskSizeLimits(workspace, hwnd);
+  if (!workspace.Find(hwnd)) return std::nullopt;
+  return FloatingFrameLimits(answer->merged, dpi);
 }
 
 // True when `frame`'s size is within `limits`.
@@ -203,12 +176,12 @@ static bool PlaceFloatingWindowByHint(
   // skips Windows' own clamp, so without this the window is forced past them.
   // Only asked when they apply.
   RECT target = placement->frame;
-  WindowConstraints limitsReply;
-  const WindowConstraints* limitsQuery = nullptr;
+  ConstraintProbeRefresh limits;
+  const ConstraintProbeRefresh* asked = nullptr;
   if (placement->appliesLimits) {
-    limitsQuery = &limitsReply;
-    if (const auto limits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limitsReply)) {
-      target = SharedGeometry::FitFloatingPlacementToLimits(*placement, *limits);
+    asked = &limits;
+    if (const auto frameLimits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits)) {
+      target = SharedGeometry::FitFloatingPlacementToLimits(*placement, *frameLimits);
     }
   }
   // The window can enter a non-participating physical state while the placement
@@ -217,13 +190,13 @@ static bool PlaceFloatingWindowByHint(
     return false;
   }
   PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target, placement->moveOnly, &result, limitsQuery)) return true;
-  // As for a tile, an app that didn't answer or refused is tried again at the
-  // lease's cadence; the window waits for this placement meanwhile.
+  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target, placement->moveOnly, &result, asked)) return true;
+  // As for a tile, an app that didn't answer or refused is tried again by the
+  // lease (PlaceUnderLease); the window waits for this placement meanwhile.
   const WindowRecord* placed = workspace.Find(hwnd);
   if ((result == PlacementResult::Unresponsive || result == PlacementResult::Refused) && placed &&
-      IsFloatingPlacementMember(workspace, *placed) && workspace.AwaitFloatingPlacement(hwnd, hint)) {
-    ScheduleFloatingPlacementRetry(hwnd, target, result);
+      IsFloatingPlacementMember(workspace, *placed)) {
+    workspace.AwaitFloatingPlacement(hwnd, hint);
   }
   return false;
 }
@@ -328,13 +301,12 @@ static StepResult StepFloatingWindow(
     return StepResult::Failed;
   }
 
-  WindowConstraints limitsReply;
-  const auto limits = resizes ? AskFloatingSizeLimits(workspace, hwnd, metrics.dpi, &limitsReply) : std::nullopt;
+  ConstraintProbeRefresh asked;
+  const auto limits = resizes ? AskFloatingSizeLimits(workspace, hwnd, metrics.dpi, &asked) : std::nullopt;
   const auto target = plan(current, metrics, limits);
   if (!target) return StepResult::Unchanged;
   PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, !resizes, &result,
-                          resizes ? &limitsReply : nullptr)) {
+  if (PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, !resizes, &result, resizes ? &asked : nullptr)) {
     return StepResult::Done;
   }
   const WindowRecord* placed = workspace.Find(hwnd);
@@ -342,8 +314,8 @@ static StepResult StepFloatingWindow(
       !IsFloatingPlacementMember(workspace, *placed)) {
     return StepResult::Failed;
   }
+  // The lease retries it (PlaceUnderLease), to the frame remembered here.
   workspace.RememberFloatingGeometry(hwnd, *target, metrics.dpi);
-  ScheduleFloatingPlacementRetry(hwnd, *target, result);
   return StepResult::Done;
 }
 
@@ -453,8 +425,8 @@ static void RememberFloatingLayoutFrames(Workspace& workspace, UINT dpi) {
 // placement (WindowRecord::pendingFloatingPlacement) and can be placed now,
 // clears what it placed and saves the workspace if it tried any. One that
 // can't be placed yet (minimized, cloaked or hung) keeps waiting for a later
-// arrangement; one that doesn't answer is also retried on a timer
-// (ScheduleFloatingPlacementRetry); one MultiWM can't move stops waiting.
+// arrangement; one that doesn't answer is also retried by its lease
+// (PlaceUnderLease); one MultiWM can't move stops waiting.
 // Called by ArrangeWorkspace once the layout is settled, so it works on the
 // saved workspace.
 static void PlaceWindowsAwaitingFloatingPlacement(const DesktopMonitorKey& key) {

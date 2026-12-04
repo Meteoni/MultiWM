@@ -1,7 +1,7 @@
 // Declarations of functions that earlier chapters call before the chapter that
 // defines them (see the include order in src/multiwm/multiwm.cpp). For example, layout
-// placement/arrangement.h starts conformance leases, but BeginConformanceLease is
-// defined later, in placement/conformance.h.
+// placement/user_layout_mutation.h arranges workspaces, but ArrangeWorkspace is defined
+// later, in placement/arrangement.h.
 //
 // When you get "use of undeclared identifier" for a function defined in a later
 // file, add its declaration here, next to its owner's namespace. Keep the
@@ -15,14 +15,6 @@ static std::wstring ProcessDisplayName(HWND hwnd);
 static void ShowWindowConstraintConflict(
     const Workspace& workspace, const std::vector<RECT>& rects, HWND fallback, HMONITOR monitor);
 // Defined in placement/conformance.h.
-static void BeginConformanceLease(
-    HWND hwnd, const RECT& expectedRect, bool scheduleRepair = false,
-    HWND preferredTiledWindow = nullptr,
-    ConformanceLeaseKind kind = ConformanceLeaseKind::Tiled);
-static bool CancelConformanceLease(HWND hwnd, uint64_t generation = 0);
-static void DiscardProofsOfDepartures(
-    const Workspace& before, const Workspace& after, const WorkspaceRepository& repository);
-static void ScheduleFloatingPlacementRetry(HWND hwnd, const RECT& target, PlacementResult result);
 static bool MarkSettledWindows(const DesktopMonitorKey& key, Workspace& workspace);
 static bool HasOutstandingConformanceLease(const Workspace& workspace);
 }  // namespace Placement
