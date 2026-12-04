@@ -3801,12 +3801,13 @@ static void RunConstraintRetryTests() {
   CheckCounter check;
   FloatingWindowFixture f(check);
   g_settings.slowApplicationDelayMs = 250;
-  SlowLimitsWindow slow(f.workArea);
-  check(slow.hwnd != nullptr, "create the slow window");
+  ScriptedWindows windows;
+  const HWND slow = f.CreateTestWindow(nullptr);
+  windows[slow].answer = ScriptedWindows::Answer::NotAtAll;
   auto& retries = g_wm.lifecycle.constraintRetries;
   auto retry = [&]() -> PendingConstraintRetry* {
     for (auto& entry : retries) {
-      if (entry.hwnd == slow.hwnd) return &entry;
+      if (entry.hwnd == slow) return &entry;
     }
     return nullptr;
   };
@@ -3815,29 +3816,30 @@ static void RunConstraintRetryTests() {
     Placement::ProcessConstraintRetryTimer();
   };
   auto limitsKnown = [&] {
-    const WindowRecord* record = f.Load().Find(slow.hwnd);
+    const WindowRecord* record = f.Load().Find(slow);
     return record && record->constraints.valid;
   };
 
   // The gap before retry `attempt`: the delay, doubled for each retry before it.
-  // Placement and the timed-out query itself add up to a few hundred ms.
+  // The scripted query times out at once, so only the tick's granularity (about
+  // 16 ms) and placing the other window come on top.
   auto gapIs = [&](ULONGLONG before, unsigned attempt) {
     const ULONGLONG expected = 250ull << (attempt - 1);
     const ULONGLONG gap = retry() ? retry()->dueTickMs - before : 0;
-    return gap >= expected && gap <= expected + 1000;
+    return gap >= expected && gap <= expected + 100;
   };
 
   Workspace workspace;
   workspace.SetLayout(TileLayout::Columns);
   workspace.AdmitTiled(FloatingWindowFixture::Record(f.hwnd));
-  workspace.AdmitTiled(FloatingWindowFixture::Record(slow.hwnd));
+  workspace.AdmitTiled(FloatingWindowFixture::Record(slow));
   g_workspaces.Save(f.key, workspace);
   ULONGLONG before = GetTickCount64();
   Placement::ArrangeWorkspace(f.key);
   check(!limitsKnown() && retry() && retry()->attempts == 1 && gapIs(before, 1) &&
             g_wm.timers.constraintRetry != 0,
         "a window that doesn't answer is tiled, and asked again after the retry delay");
-  check(f.Load().IsTiled(slow.hwnd), "it stays tiled meanwhile");
+  check(f.Load().IsTiled(slow), "it stays tiled meanwhile");
 
   for (unsigned attempt = 2; attempt <= Placement::kMaxConstraintRetries; ++attempt) {
     before = GetTickCount64();
@@ -3854,10 +3856,7 @@ static void RunConstraintRetryTests() {
 
   Placement::ArrangeWorkspace(f.key);
   check(exhausted(), "a later arrangement that still gets no answer doesn't start the retries again");
-  slow.slow = false;
-  // Its thread may still be asleep from an earlier query; wait until it is idle.
-  DWORD_PTR ignored = 0;
-  SendMessageTimeoutW(slow.hwnd, WM_NULL, 0, 0, SMTO_BLOCK, 5000, &ignored);
+  windows[slow].answer = ScriptedWindows::Answer::Normally;
   Placement::ArrangeWorkspace(f.key);
   check(limitsKnown() && !retry() && g_wm.timers.constraintRetry == 0,
         "the arrangement that gets an answer records it and ends the retries");
@@ -3867,16 +3866,16 @@ static void RunConstraintRetryTests() {
         "repairs of a window that doesn't answer back off, up to 16 times the interval");
 
   g_settings.slowApplicationDelayMs = 0;
-  slow.slow = true;
+  windows[slow].answer = ScriptedWindows::Answer::NotAtAll;
   {
     Workspace current = f.Load();
-    current.UpdateConstraints(slow.hwnd, WindowConstraints{});
+    current.UpdateConstraints(slow, WindowConstraints{});
     g_workspaces.Save(f.key, current);
   }
   Placement::ArrangeWorkspace(f.key);
   check(!retry(), "a New Window Retry Delay of 0 disables the retry");
 
-  Reconcile::ForgetManagedWindow(slow.hwnd);
+  Reconcile::ForgetManagedWindow(slow);
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u size-limit retry checks.\n", check.passed);
 }
