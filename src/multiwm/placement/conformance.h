@@ -246,6 +246,14 @@ static size_t CountActiveConformanceLeases() {
   return g_pendingProofs.CountActiveLeases(GetTickCount64());
 }
 
+// Leases whose timer couldn't be set (SetTimer failed) would wait for an
+// unrelated lease event, and an expired lease nothing settles keeps its
+// workspace from settling. Called between WM messages, so a timer that keeps
+// failing costs one attempt per message, never a loop.
+static void RearmLostConformanceTimer() {
+  if (!g_wm.timers.conformance && g_pendingProofs.NextLeaseDeadline()) ScheduleNextConformanceTimer();
+}
+
 static bool IsCurrentConformanceLease(HWND hwnd, uint64_t generation) {
   if (!hwnd || generation == 0) return false;
   ConformanceLease current;

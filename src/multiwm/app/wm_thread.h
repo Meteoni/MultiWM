@@ -539,6 +539,7 @@ static void RunWmMessageLoop() {
     }
     // Between messages no WM operation is in progress, so the model is coherent.
     CompanionSnapshot::PublishIfChanged();
+    Placement::RearmLostConformanceTimer();
   }
 }
 
