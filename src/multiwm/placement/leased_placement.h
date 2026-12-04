@@ -80,6 +80,11 @@ static void WatchForAnswer(HWND hwnd) {
 
 // --- The lease store ---------------------------------------------------------
 
+// What leases measure time by, in milliseconds: GetTickCount64 in production.
+// Tests move it forward to reach a repair or a deadline (AdvanceLeaseClockTo
+// in tests/reconciliation_tests.cpp).
+static ULONGLONG (*g_leaseClock)() = [] { return GetTickCount64(); };
+
 // Reads lease state without consuming expiry. Expired leases stay present until
 // the WM actor performs the final passive conformance verdict; WinEvent
 // observations must never silently erase the evidence needed for that action.
@@ -87,7 +92,7 @@ static ConformanceLeaseReadResult ReadConformanceLease(
     HWND hwnd, ConformanceLease* outLease) {
   RuntimeLifecycle::AssertWmThread(L"ReadConformanceLease");
   if (!hwnd) return ConformanceLeaseReadResult::Missing;
-  return g_pendingProofs.ReadLease(hwnd, GetTickCount64(), outLease);
+  return g_pendingProofs.ReadLease(hwnd, g_leaseClock(), outLease);
 }
 
 // generation==0 means an unconditional cancellation (explicit user intent,
@@ -103,7 +108,7 @@ static void ScheduleNextConformanceTimer() {
   RuntimeLifecycle::AssertWmThread(L"ScheduleNextConformanceTimer");
   RuntimeLifecycle::CancelActorTimer(g_wm.timers.conformance);
 
-  const ULONGLONG now = GetTickCount64();
+  const ULONGLONG now = g_leaseClock();
   const ULONGLONG earliestDue = g_pendingProofs.NextLeaseDeadline();
   if (!earliestDue) return;
   const ULONGLONG remaining = earliestDue > now ? earliestDue - now : 1;
@@ -119,7 +124,7 @@ static bool DeferConformanceLeaseRepair(
   RuntimeLifecycle::AssertWmThread(L"DeferConformanceLeaseRepair");
   if (!hwnd) return false;
   const bool retained = g_pendingProofs.DeferLeaseRepair(
-      hwnd, generation, dueTickMs, GetTickCount64());
+      hwnd, generation, dueTickMs, g_leaseClock());
   if (retained) ScheduleNextConformanceTimer();
   return retained;
 }
@@ -138,7 +143,7 @@ static void BeginConformanceLease(
   const ConformanceLeaseTiming timing{g_settings.conformanceLeaseMs,
                                       g_settings.conformanceRepairIntervalMs};
   if (g_pendingProofs.BeginLease(hwnd, kind, expectedRect, preferredTiledWindow,
-                                 scheduleRepair, GetTickCount64(), timing)) {
+                                 scheduleRepair, g_leaseClock(), timing)) {
     ++Diagnostics::g_runtime.counters.conformanceLeasesStarted;
   }
   ScheduleNextConformanceTimer();
@@ -149,7 +154,7 @@ static bool RecordConformanceLeaseAttempt(
   RuntimeLifecycle::AssertWmThread(L"RecordConformanceLeaseAttempt");
   if (!hwnd) return false;
   return g_pendingProofs.RecordLeaseAttempt(
-      hwnd, generation, GetTickCount64(), outAttemptNumber);
+      hwnd, generation, g_leaseClock(), outAttemptNumber);
 }
 
 // How long until a lease's next repair after attempt `attemptNumber` gave
@@ -172,7 +177,7 @@ static void ScheduleLeaseRetry(
       EqualRect(&lease.expectedRect, &target)) {
     DeferConformanceLeaseRepair(
         hwnd, lease.generation,
-        std::min(lease.expiresAtTickMs, GetTickCount64() + ConformanceRetryDelayMs(result, lease.attempts)));
+        std::min(lease.expiresAtTickMs, g_leaseClock() + ConformanceRetryDelayMs(result, lease.attempts)));
     return;
   }
   BeginConformanceLease(hwnd, target, true, preferredTiledWindow, kind);
@@ -361,7 +366,7 @@ static LeasedPlacementOutcome PlaceUnderLease(
         DeferConformanceLeaseRepair(
             hwnd, request.repairing->generation,
             std::min(request.repairing->expiresAtTickMs,
-                     GetTickCount64() + ConformanceRetryDelayMs(result, attemptNumber)));
+                     g_leaseClock() + ConformanceRetryDelayMs(result, attemptNumber)));
       }
       break;
     case PlacementResult::SuppressedByPhysicalState:

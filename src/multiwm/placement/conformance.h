@@ -243,7 +243,7 @@ static void DiscardAllPendingProofs() {
 
 static size_t CountActiveConformanceLeases() {
   RuntimeLifecycle::AssertWmThread(L"CountActiveConformanceLeases");
-  return g_pendingProofs.CountActiveLeases(GetTickCount64());
+  return g_pendingProofs.CountActiveLeases(g_leaseClock());
 }
 
 // Leases whose timer couldn't be set (SetTimer failed) would wait for an
@@ -546,7 +546,7 @@ enum class ConformanceRepairTiming {
 // snap-back events inside that window is not dropped: one delayed re-check is
 // scheduled so the app's final move still gets corrected.
 static ConformanceRepairTiming CheckConformanceRepairTiming(HWND hwnd, const ConformanceLease& lease) {
-  const ULONGLONG now = GetTickCount64();
+  const ULONGLONG now = g_leaseClock();
   if (lease.repairDueTickMs && now < lease.repairDueTickMs) return ConformanceRepairTiming::Waiting;
   if (!lease.lastRepairTickMs || now - lease.lastRepairTickMs >= g_settings.conformanceRepairIntervalMs) {
     return ConformanceRepairTiming::RepairNow;
@@ -873,12 +873,12 @@ static void ProcessConformanceTimer() {
   RuntimeLifecycle::AssertWmThread(L"ProcessConformanceTimer");
   RuntimeLifecycle::CancelActorTimer(g_wm.timers.conformance);
 
-  const DueConformanceWork work = g_pendingProofs.TakeDueLeaseWork(GetTickCount64());
+  const DueConformanceWork work = g_pendingProofs.TakeDueLeaseWork(g_leaseClock());
   for (const DueConformanceWork::ExpiredLease& candidate : work.expired) {
     // Consumes one expired generation. A user gesture, migration, or new
     // authoritative placement that cancelled/replaced it wins if it happened first.
     const std::optional<ConformanceLease> lease =
-        g_pendingProofs.TakeExpiredLease(candidate.hwnd, candidate.generation, GetTickCount64());
+        g_pendingProofs.TakeExpiredLease(candidate.hwnd, candidate.generation, g_leaseClock());
     if (!lease) continue;
     if (lease->kind == ConformanceLeaseKind::Floating) {
       FinalizeExpiredFloatingLease(candidate.hwnd, *lease);

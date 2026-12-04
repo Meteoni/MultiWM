@@ -18,6 +18,46 @@ struct PendingProofsTestAccess {
 };
 }  // namespace Placement
 static auto& TestLeases() { return Placement::PendingProofsTestAccess::Leases(); }
+
+// The lease clock (Placement::g_leaseClock) in tests: Windows' clock plus the
+// time tests have moved it forward by, so it never runs backwards.
+static ULONGLONG g_leaseClockAddedMs = 0;
+
+// Moves the lease clock forward to `tickMs`, as waiting until then would.
+static void AdvanceLeaseClockTo(ULONGLONG tickMs) {
+  Placement::g_leaseClock = [] { return GetTickCount64() + g_leaseClockAddedMs; };
+  const ULONGLONG now = Placement::g_leaseClock();
+  if (tickMs > now) g_leaseClockAddedMs += tickMs - now;
+}
+
+// The test windows are this thread's: a message check keeps Windows from
+// calling them hung, which lease repairs skip.
+static void CheckTestThreadMessages() {
+  MSG pending;
+  PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
+}
+
+// Waits, on the lease clock, until `hwnd`'s lease may repair it (its retry is
+// due, or the repair interval has passed since the last one), then handles the
+// window's location as the app's next move would prompt.
+static void RunLeaseRepair(HWND hwnd) {
+  const auto it = TestLeases().find(hwnd);
+  if (it == TestLeases().end()) return;
+  const Placement::ConformanceLease& lease = it->second;
+  AdvanceLeaseClockTo(std::max(lease.repairDueTickMs, lease.lastRepairTickMs + g_settings.conformanceRepairIntervalMs));
+  CheckTestThreadMessages();
+  Placement::HandleTiledWindowLocationChange(hwnd);
+}
+
+// Waits, on the lease clock, until `hwnd`'s lease expires, then runs the lease
+// timer as Windows would.
+static void RunLeaseDeadline(HWND hwnd) {
+  const auto it = TestLeases().find(hwnd);
+  if (it == TestLeases().end()) return;
+  AdvanceLeaseClockTo(it->second.expiresAtTickMs);
+  CheckTestThreadMessages();
+  Placement::ProcessConformanceTimer();
+}
 static auto& TestAdmissionRecoveries() {
   return Placement::PendingProofsTestAccess::AdmissionRecoveries();
 }
@@ -200,7 +240,7 @@ static void RunDesktopReconciliationTests() {
   // Neither lease expiry nor a late location event may float it or lose its slot.
   Placement::ConformanceLease hiddenLease;
   hiddenLease.generation = 42;
-  hiddenLease.expiresAtTickMs = GetTickCount64() + 3000;
+  hiddenLease.expiresAtTickMs = Placement::g_leaseClock() + 3000;
   hiddenLease.expectedRect = {0, 0, 500, 1000};
   Placement::FinalizeExpiredConformanceLease(hiddenWindows.front(), hiddenLease);
   check(g_workspaces.Load(liveKey, &retried) && retried.HasSameLayoutStateAs(expectedHidden),
@@ -517,6 +557,11 @@ static void RunConformanceLocationTests() {
                  SWP_NOZORDER | SWP_NOACTIVATE);
   };
   auto offset = [](RECT r, LONG dx) { r.left += dx; r.right += dx; return r; };
+  auto currentFrame = [&] {
+    RECT frame{};
+    Platform::Windows::GetWindowFrameRect(hwnd, &frame);
+    return frame;
+  };
   auto leaseOf = [&]() -> const Placement::ConformanceLease* {
     auto it = TestLeases().find(hwnd);
     return it == TestLeases().end() ? nullptr : &it->second;
@@ -567,18 +612,29 @@ static void RunConformanceLocationTests() {
   // 3. Repair already scheduled: wait for it.
   check(step("repair scheduled"), "scheduled repair defers");
 
-  // 4. Repair due now: reinforce the tile.
-  TestLeases()[hwnd].repairDueTickMs = 0;
-  TestLeases()[hwnd].lastRepairTickMs = 0;
+  // 4. Repair due now. The window reports its size limits for the first time,
+  // so the workspace is planned again, which places it on its tile under a
+  // new lease rather than repairing the old one.
+  const uint64_t firstLease = TestLeases()[hwnd].generation;
+  AdvanceLeaseClockTo(TestLeases()[hwnd].repairDueTickMs);
   check(step("repair due"), "due repair is handled");
+  const RECT replanned = authoritativeRect();
+  check(leaseOf() && leaseOf()->generation != firstLease && leaseOf()->attempts == 0 &&
+            Layout::RectsNear(currentFrame(), replanned),
+        "new size limits plan again, and its new tile is placed under a new lease");
 
-  // 5. Recently repaired: rate-limited into one deferred re-check.
-  moveTo(offset(tile, 51));
-  if (TestLeases().count(hwnd)) {
-    TestLeases()[hwnd].repairDueTickMs = 0;
-    TestLeases()[hwnd].lastRepairTickMs = GetTickCount64();
-  }
+  // 4b. Off its tile again, with its limits known: a repair puts it back.
+  moveTo(offset(replanned, 37));
+  check(step("repair") && leaseOf() && leaseOf()->attempts == 1 &&
+            Layout::RectsNear(currentFrame(), replanned),
+        "a snap-back is repaired, and the attempt counted");
+
+  // 5. Just repaired: rate-limited into one deferred re-check.
+  moveTo(offset(replanned, 51));
   step("rate limited");
+  check(leaseOf() && leaseOf()->attempts == 1 && leaseOf()->repairDueTickMs &&
+            !Layout::RectsNear(currentFrame(), replanned),
+        "a snap-back right after a repair waits for one deferred re-check");
 
   // 6. Lease aimed at an old tile: replaced by one for the current tile.
   if (TestLeases().count(hwnd)) {
@@ -587,9 +643,7 @@ static void RunConformanceLocationTests() {
   step("stale target replaced");
 
   // 7. Lease already past its deadline: leave it to the expiry timer.
-  if (TestLeases().count(hwnd)) {
-    TestLeases()[hwnd].expiresAtTickMs = 1;
-  }
+  if (TestLeases().count(hwnd)) AdvanceLeaseClockTo(TestLeases()[hwnd].expiresAtTickMs);
   check(step("expired lease"), "expired lease is left to the timer");
   resetLease();
 
@@ -618,8 +672,9 @@ static void RunConformanceLocationTests() {
   g_vd.managerInternal = nullptr;
   g_vd.initialized = false;
   SetThreadDpiAwarenessContext(previousDpiContext);
-  // Recorded from the implementation as of 2026-11-04 (commit after 59f0168).
-  check(digest == 0x19b1f6837e1683fcull, "conformance location trace matches recorded behavior");
+  // Recorded 2026-12-05, when the lease clock replaced writing lease times and
+  // the rate-limited step got a real repair before it (4b).
+  check(digest == 0xa26d14976d81edfeull, "conformance location trace matches recorded behavior");
   std::printf("Passed %u conformance location checks (trace digest %016llx).\n",
               checks, static_cast<unsigned long long>(digest));
 }
@@ -1217,8 +1272,7 @@ static void RunFloatingLeaseTests() {
 
   const uint64_t adoptedBefore = Diagnostics::g_runtime.counters.conformanceLeaseExpiredAdopted;
   const RECT appFrame = FloatingWindowFixture::Frame(hwnd);
-  lease()->expiresAtTickMs = 1;
-  Placement::ProcessConformanceTimer();
+  RunLeaseDeadline(hwnd);
   check(!lease() && Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), appFrame) &&
             Layout::RectsNear(remembered(), appFrame) &&
             Diagnostics::g_runtime.counters.conformanceLeaseExpiredAdopted == adoptedBefore + 1,
@@ -1830,13 +1884,7 @@ static void RunFreshSizeLimitTests() {
   ReportLimits(hwnd, {outgrown, 1});
   FloatingWindowFixture::AppMove(hwnd, held.left, held.top, outgrown, Layout::RectHeight(held));
   const RECT appFrame = frame();
-  if (auto* lease = FloatingWindowFixture::Lease(hwnd)) {
-    lease->repairDueTickMs = 1;
-    lease->lastRepairTickMs = 0;
-  }
-  MSG pending;  // Keeps Windows from reporting this thread's windows hung.
-  PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
-  Placement::ProcessConformanceTimer();
+  RunLeaseRepair(hwnd);
   const RECT afterRepair = frame();
   check(EqualRect(&appFrame, &afterRepair) && !FloatingWindowFixture::Lease(hwnd) &&
             Layout::RectsNear(record().floatingRect, appFrame),
@@ -2304,15 +2352,7 @@ static void RunFloatAndTileWindowTests() {
     check(FloatingWindowFixture::Lease(second) != nullptr, "floating it keeps the hold on that placement");
     FloatingWindowFixture::AppMove(second, held.left + 40, held.top + 30, Layout::RectWidth(held),
                                    Layout::RectHeight(held));
-    if (auto* lease = FloatingWindowFixture::Lease(second)) {
-      lease->repairDueTickMs = 1;
-      lease->lastRepairTickMs = 0;
-    }
-    // The test windows belong to this thread: checking its queue keeps Windows
-    // from reporting them hung, which a repair waits out.
-    MSG pending;
-    PeekMessageW(&pending, nullptr, 0, 0, PM_NOREMOVE);
-    Placement::ProcessConformanceTimer();
+    RunLeaseRepair(second);
     check(Layout::RectsNear(FloatingWindowFixture::Frame(second), held), "and the app's snap-back is put back");
   }
   FloatingWindowFixture::ClearLeases();
@@ -3777,9 +3817,9 @@ static void RunLeasedPlacementTests() {
   // never move the deadline.
   place(Kind::Tiled, Answer::NotAtAll);
   const Placement::ConformanceLease first = *lease();
-  const ULONGLONG before = GetTickCount64();
+  const ULONGLONG before = Placement::g_leaseClock();
   place(Kind::Tiled, Answer::NotAtAll, &first);
-  const ULONGLONG after = GetTickCount64();
+  const ULONGLONG after = Placement::g_leaseClock();
   const ULONGLONG backoff = Placement::ConformanceRetryDelayMs(PlacementResult::Unresponsive, 1);
   check(lease() && lease()->attempts == 1 && lease()->repairDueTickMs >= before + backoff &&
             lease()->repairDueTickMs <= after + backoff && lease()->expiresAtTickMs == first.expiresAtTickMs,
@@ -3836,7 +3876,9 @@ static void RunUnresponsivePlacementTest() {
   check(deferred.Find(paused.hwnd)->lastPlacementResult == PlacementResult::Unresponsive &&
             deferred.Find(f.hwnd)->lastPlacementResult == PlacementResult::Success,
         "retile defers the unresponsive window and places its responsive sibling");
-  for (auto& [window, lease] : TestLeases()) lease.expiresAtTickMs = 1;
+  ULONGLONG lastDeadline = 0;
+  for (const auto& [window, lease] : TestLeases()) lastDeadline = std::max(lastDeadline, lease.expiresAtTickMs);
+  AdvanceLeaseClockTo(lastDeadline);
   Placement::ProcessConformanceTimer();
   const Workspace settled = f.Load();
   check(settled.Layout() == TileLayout::Rows && settled.IsTiled(paused.hwnd) &&
@@ -3887,24 +3929,8 @@ static void RunUnresponsiveFloatingPlacementTests() {
   };
   auto lease = [&] { return FloatingWindowFixture::Lease(hwnd); };
   auto centered = [&] { return IsCenteredIn(FloatingWindowFixture::Frame(hwnd), f.center); };
-  // The test windows are this thread's: a message check keeps Windows from
-  // calling them hung, which lease repairs skip.
-  auto checkMessages = [] {
-    MSG msg;
-    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
-  };
-  // Runs the lease's next repair now, as its timer would.
-  auto runRepair = [&] {
-    checkMessages();
-    lease()->repairDueTickMs = 1;
-    lease()->lastRepairTickMs = 0;
-    Placement::ProcessConformanceTimer();
-  };
-  auto runDeadline = [&] {
-    checkMessages();
-    lease()->expiresAtTickMs = 1;
-    Placement::ProcessConformanceTimer();
-  };
+  auto runRepair = [&] { RunLeaseRepair(hwnd); };
+  auto runDeadline = [&] { RunLeaseDeadline(hwnd); };
   // `hwnd` back where it started, waiting to be centered as a new window.
   auto awaitCenter = [&](TileLayout layout, bool perWindowFloat) {
     FloatingWindowFixture::ClearLeases();
@@ -3933,7 +3959,7 @@ static void RunUnresponsiveFloatingPlacementTests() {
         "a busy window isn't centered: it keeps waiting, and the result is recorded");
   check(lease() && lease()->kind == Placement::ConformanceLeaseKind::Floating && lease()->repairDueTickMs,
         "a retry is scheduled, as for a tile, rather than left to the window's own events");
-  const ULONGLONG beforeRetry = GetTickCount64();
+  const ULONGLONG beforeRetry = Placement::g_leaseClock();
   runRepair();
   check(lease() && lease()->attempts == 1 &&
             lease()->repairDueTickMs >=
@@ -4042,8 +4068,7 @@ static void RunAnswerRecoveryTests() {
   };
   auto frame = [&] { return FloatingWindowFixture::Frame(hwnd); };
   auto runDeadline = [&] {
-    if (auto* lease = FloatingWindowFixture::Lease(hwnd)) lease->expiresAtTickMs = 1;
-    Placement::ProcessConformanceTimer();
+    RunLeaseDeadline(hwnd);
   };
   // Retrieves this thread's messages as the WM thread does: the answer's
   // callback runs, and its WM_APP_WINDOW_ANSWERED is handled (with any other
@@ -5475,9 +5500,10 @@ static void RunDiagnosticReportShapeTest() {
     digest ^= static_cast<unsigned char>(ch);
     digest *= 1099511628211ull;
   }
-  // Includes the adaptive split settings measured from saved dividers.
+  // Includes the adaptive split settings measured from saved dividers, and the
+  // recent events of the test before it (RunConformanceLocationTests).
   // Intentional report format changes must update this value.
-  if (digest != 0xb393f3a1649401c8ull) {
+  if (digest != 0x5edbc256514522adull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
