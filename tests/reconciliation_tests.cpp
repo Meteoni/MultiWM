@@ -4074,6 +4074,17 @@ static void RunAnswerRecoveryTests() {
         "after kMaxAnswerRetries answers, it isn't watched until a placement goes through");
   g_wm.lifecycle.answerRetries.erase(hwnd);
 
+  // A window MultiWM let go of keeps no count past its destruction: a new
+  // window given the same HWND value is watched afresh.
+  {
+    const HWND gone = f.CreateTestWindow(nullptr);
+    g_wm.lifecycle.answerRetries[gone] = Platform::Windows::kMaxAnswerRetries;
+    g_wm.lifecycle.awaitingAnswer.insert(gone);
+    Platform::WindowEvents::OnWindowDestroyed(gone, false);
+    check(!g_wm.lifecycle.answerRetries.count(gone) && !g_wm.lifecycle.awaitingAnswer.count(gone),
+          "destroying an unmanaged window clears its answer watch");
+  }
+
   CloseHandle(resumeEvent);
   CloseHandle(pausedEvent);
   Reconcile::ForgetManagedWindow(hwnd);
