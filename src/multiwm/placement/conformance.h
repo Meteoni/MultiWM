@@ -986,4 +986,35 @@ static void ProcessConformanceTimer() {
   ScheduleNextConformanceTimer();
 }
 
+// `hwnd` answered at last, after a placement or a size-limit query got no
+// answer (Platform::Windows::WatchForAnswer). What waited on it is retried now,
+// however long after any lease ended: its tile, the floating placement it waits
+// for, or the floating frame it didn't get (a keyboard step, a hold), and size
+// limits it never reported. Each owner on the active desktop is arranged,
+// which places it and asks for its limits again.
+static void RetryAfterAnswer(HWND hwnd) {
+  RuntimeLifecycle::AssertWmThread(L"RetryAfterAnswer");
+  g_wm.lifecycle.awaitingAnswer.erase(hwnd);
+  std::vector<DesktopMonitorKey> toArrange;
+  for (const DesktopMonitorKey& key : g_workspaces.OwnersOf(hwnd)) {
+    Workspace workspace;
+    if (!g_workspaces.Load(key, &workspace)) continue;
+    const WindowRecord* record = workspace.Find(hwnd);
+    if (!record || !Platform::Windows::IsSameLiveWindow(hwnd, record->pid)) continue;
+    const bool unplaced = record->lastPlacementResult == PlacementResult::Unresponsive;
+    if (!unplaced && !record->pendingFloatingPlacement && record->constraints.valid) continue;
+    if (unplaced && !record->pendingFloatingPlacement && record->hasFloatingRect &&
+        IsFloatingPlacementMember(workspace, *record)) {
+      workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{FloatingPlacementIntent::PassiveRestore});
+      g_workspaces.Save(key, workspace);
+    }
+    toArrange.push_back(key);
+  }
+  if (toArrange.empty()) return;
+  // Counted first: a placement that goes through clears the count.
+  ++g_wm.lifecycle.answerRetries[hwnd];
+  Diagnostics::RecordEvent(L"window answered again; retrying hwnd=%p", hwnd);
+  for (const DesktopMonitorKey& key : toArrange) ArrangeWorkspace(key);
+}
+
 } // namespace Placement

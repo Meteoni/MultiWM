@@ -1662,6 +1662,9 @@ static void ProcessWindowLifecycleEvent(DWORD event, HWND hwnd) {
   switch (event) {
     case EVENT_OBJECT_DESTROY:
       ForgetManagedWindow(hwnd);
+      // Its HWND value can be reused: a new window must be watched afresh.
+      g_wm.lifecycle.awaitingAnswer.erase(hwnd);
+      g_wm.lifecycle.answerRetries.erase(hwnd);
       break;
 
     case EVENT_OBJECT_NAMECHANGE:

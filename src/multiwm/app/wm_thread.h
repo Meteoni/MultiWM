@@ -335,6 +335,10 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       return WmMessageDisposition::Handled;
     }
 
+    case WM_APP_WINDOW_ANSWERED:
+      Placement::RetryAfterAnswer(reinterpret_cast<HWND>(msg.lParam));
+      return WmMessageDisposition::Handled;
+
     case WM_APP_VIRTUAL_DESKTOP_CHANGED:
       DragPreview::End();
       Reconcile::HandleVirtualDesktopChanged();

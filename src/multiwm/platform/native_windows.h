@@ -78,6 +78,41 @@ static void GetFrameDecorationSpan(
   if (outHeight) *outHeight = std::max<LONG>(0, margins.top + margins.bottom);
 }
 
+// --- Learning that a busy app answers again ----------------------------------
+//
+// A window that doesn't answer in time gets one WM_NULL through
+// SendMessageCallback. The call returns at once; Windows calls back on this
+// thread once the app has processed the message, however long that takes, and
+// the callback posts WM_APP_WINDOW_ANSWERED so the WM thread retries what waited
+// on the window (Placement::RetryAfterAnswer). Nothing runs while the app is
+// busy, and an app Windows never marks hung is caught too. As Linux window
+// managers' ping, but per window and only after a timeout. Callbacks arrive only
+// while this thread retrieves messages, so none can outlive the WM thread.
+
+// Answers one window's watch can retry before a placement goes through again.
+// An app that answers each message, but always too slowly for a placement,
+// would otherwise cost a timeout per answer forever.
+inline constexpr unsigned kMaxAnswerRetries = 3;
+
+static VOID CALLBACK OnWindowAnswered(HWND hwnd, UINT, ULONG_PTR, LRESULT) {
+  PostThreadMessageW(GetCurrentThreadId(), WM_APP_WINDOW_ANSWERED, 0, reinterpret_cast<LPARAM>(hwnd));
+}
+
+// Watches for `hwnd`'s answer, which MultiWM just didn't get. Once per window
+// until it answers, and not past kMaxAnswerRetries. WM thread only.
+static void WatchForAnswer(HWND hwnd) {
+  const DWORD wmThread = g_wm.threadId.load(std::memory_order_acquire);
+  if (!hwnd || (wmThread && wmThread != GetCurrentThreadId()) ||
+      GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
+    return;
+  }
+  auto& lifecycle = g_wm.lifecycle;
+  const auto retries = lifecycle.answerRetries.find(hwnd);
+  if (retries != lifecycle.answerRetries.end() && retries->second >= kMaxAnswerRetries) return;
+  if (!lifecycle.awaitingAnswer.insert(hwnd).second) return;
+  if (!SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnWindowAnswered, 0)) lifecycle.awaitingAnswer.erase(hwnd);
+}
+
 // WM_GETMINMAXINFO can execute target-process window procedure code. Bound the
 // synchronous query so a hung client cannot block the serialized WM actor. A
 // failed probe remains unconstrained; a previously valid observation is retained
@@ -95,6 +130,7 @@ static WindowConstraints ProbeWindowConstraints(HWND hwnd) {
   if (GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() && IsHungAppWindow(hwnd)) {
     constraints.lastProbeError = ERROR_TIMEOUT;
     ++Diagnostics::g_runtime.counters.constraintProbeTimeouts;
+    WatchForAnswer(hwnd);
     return constraints;
   }
 
@@ -131,6 +167,7 @@ static WindowConstraints ProbeWindowConstraints(HWND hwnd) {
     constraints.lastProbeError = error;
     if (error == ERROR_TIMEOUT) {
       ++Diagnostics::g_runtime.counters.constraintProbeTimeouts;
+      WatchForAnswer(hwnd);
     } else {
       ++Diagnostics::g_runtime.counters.constraintProbeFailures;
     }
@@ -681,6 +718,11 @@ static PlacementObservation PlaceWindowChecked(
       case PlacementResult::Unresponsive:
         ++Diagnostics::g_runtime.counters.placementUnresponsive;
         break;
+    }
+    if (result == PlacementResult::Unresponsive) {
+      WatchForAnswer(hwnd);
+    } else if (result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow) {
+      g_wm.lifecycle.answerRetries.erase(hwnd);  // It answers placements again.
     }
     if (result != PlacementResult::Success &&
         result != PlacementResult::SuppressedByPhysicalState) {

@@ -3765,6 +3765,136 @@ static void RunUnresponsiveFloatingPlacementTests() {
   std::printf("Passed %u floating placement parity checks.\n", check.passed);
 }
 
+// A window still busy when its lease ends is retried once it answers again,
+// with no other event: MultiWM learns of the answer through
+// SendMessageCallback (Platform::Windows::WatchForAnswer), tiled or floating.
+static void RunAnswerRecoveryTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  SlowLimitsWindow busy(f.workArea);
+  check(busy.hwnd != nullptr, "create the window to pause");
+  busy.slow = false;
+  const HWND hwnd = busy.hwnd;
+  const HANDLE pausedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  const HANDLE resumeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  check(pausedEvent && resumeEvent, "create the pause events");
+  auto pause = [&] {
+    return PostMessageW(hwnd, WM_APP, reinterpret_cast<WPARAM>(pausedEvent),
+                        reinterpret_cast<LPARAM>(resumeEvent)) &&
+           WaitForSingleObject(pausedEvent, 3000) == WAIT_OBJECT_0;
+  };
+  auto record = [&] {
+    const Workspace workspace = f.Load();
+    const WindowRecord* found = workspace.Find(hwnd);
+    return found ? *found : WindowRecord{};
+  };
+  auto frame = [&] { return FloatingWindowFixture::Frame(hwnd); };
+  auto runDeadline = [&] {
+    if (auto* lease = FloatingWindowFixture::Lease(hwnd)) lease->expiresAtTickMs = 1;
+    Placement::ProcessConformanceTimer();
+  };
+  // Resumes the app, then retrieves this thread's messages as the WM thread
+  // does: the answer's callback runs, and its WM_APP_WINDOW_ANSWERED is handled
+  // (with any other window's, from earlier tests).
+  auto resumeAndDeliverAnswer = [&] {
+    SetEvent(resumeEvent);
+    const ULONGLONG until = GetTickCount64() + 3000;
+    MSG msg;
+    while (GetTickCount64() < until) {
+      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message != WM_APP_WINDOW_ANSWERED) {
+          DispatchMessageW(&msg);
+          continue;
+        }
+        const HWND answered = reinterpret_cast<HWND>(msg.lParam);
+        Placement::RetryAfterAnswer(answered);
+        if (answered == hwnd) return true;
+      }
+      Sleep(10);
+    }
+    return false;
+  };
+  auto offTile = [&] { FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 40, f.workArea.top + 40, 400, 300); };
+
+  // Tiled: the arrangement and the lease's deadline both find it busy.
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    for (HWND window : {f.hwnd, hwnd}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+  }
+  Placement::ArrangeWorkspace(f.key);
+  const RECT tile = frame();
+  offTile();
+  check(pause(), "pause the tiled window");
+  Placement::ArrangeWorkspace(f.key);
+  runDeadline();
+  check(record().lastPlacementResult == PlacementResult::Unresponsive && !Layout::RectsNear(frame(), tile) &&
+            !FloatingWindowFixture::Lease(hwnd) && f.Load().IsTiled(hwnd),
+        "a tiled window busy past its lease's deadline keeps its slot, unplaced");
+  check(resumeAndDeliverAnswer(), "its answer arrives with no other event");
+  check(Layout::RectsNear(frame(), tile) && record().lastPlacementResult == PlacementResult::Success,
+        "once it answers, it is placed on its tile");
+  FloatingWindowFixture::ClearLeases();
+
+  // Floating: a new window in the Floating layout, waiting to be centered.
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Floating);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+    workspace.MarkSettled(hwnd);
+    workspace.AwaitFloatingPlacement(
+        hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::NewWindowCenter});
+    g_workspaces.Save(f.key, workspace);
+  }
+  offTile();
+  check(pause(), "pause the floating window");
+  Placement::ArrangeWorkspace(f.key);
+  runDeadline();
+  check(record().pendingFloatingPlacement && !IsCenteredIn(frame(), f.center),
+        "a floating window busy past its lease's deadline keeps waiting");
+  check(resumeAndDeliverAnswer(), "its answer arrives");
+  check(!record().pendingFloatingPlacement && IsCenteredIn(frame(), f.center),
+        "once it answers, it is centered");
+  FloatingWindowFixture::ClearLeases();
+
+  // A keyboard step on a per-window float: the window remembers the step's
+  // frame, which it gets once it answers.
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+    workspace.Float(hwnd);
+    g_workspaces.Save(f.key, workspace);
+  }
+  offTile();
+  check(pause(), "pause the window before a step");
+  check(f.Step(hwnd, 1), "a step the app doesn't answer is accepted");
+  const RECT stepped = record().floatingRect;
+  runDeadline();
+  check(!Layout::RectsNear(frame(), stepped), "the step isn't applied while the app is busy");
+  check(resumeAndDeliverAnswer(), "its answer arrives");
+  check(Layout::RectsNear(frame(), stepped), "once it answers, the step is applied");
+  check(!g_wm.lifecycle.answerRetries.count(hwnd), "a placement that goes through clears the retry count");
+
+  // An app that answers each message, but always too slowly for a placement,
+  // isn't retried forever: each retry would cost a timeout.
+  g_wm.lifecycle.answerRetries[hwnd] = Platform::Windows::kMaxAnswerRetries;
+  Platform::Windows::WatchForAnswer(hwnd);
+  check(!g_wm.lifecycle.awaitingAnswer.count(hwnd),
+        "after kMaxAnswerRetries answers, it isn't watched until a placement goes through");
+  g_wm.lifecycle.answerRetries.erase(hwnd);
+
+  CloseHandle(resumeEvent);
+  CloseHandle(pausedEvent);
+  Reconcile::ForgetManagedWindow(hwnd);
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u answer recovery checks.\n", check.passed);
+}
+
 // Local floats are reported with their reason. Routing only reports after the
 // live window ends up floating.
 static void RunCommandReleaseTests() {
@@ -5837,6 +5967,7 @@ int main() {
   RunConstraintRetryTests();
   RunUnresponsivePlacementTest();
   RunUnresponsiveFloatingPlacementTests();
+  RunAnswerRecoveryTests();
   RunBspDragTests();
   RunTileWorkspaceGeometryTests();
   RunTileWorkspaceToggleTests();
