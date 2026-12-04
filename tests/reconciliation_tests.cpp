@@ -728,14 +728,15 @@ class FloatingWindowFixture {
     SetWindowPos(window, nullptr, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
   }
 
-  // MultiWM places `window` with `intent` and saves the workspace.
+  // MultiWM places `window` with `intent` and saves the workspace, also when the
+  // placement failed (it records the result, and may leave the window waiting).
   bool Place(HWND window, Placement::FloatingPlacementIntent intent) {
     Workspace workspace = Load();
     Placement::FloatingPlacementHint hint;
     hint.intent = intent;
-    if (!Placement::PlaceFloatingWindowByHint(key, workspace, window, hint)) return false;
+    const bool placed = Placement::PlaceFloatingWindowByHint(key, workspace, window, hint);
     g_workspaces.Save(key, workspace);
-    return true;
+    return placed;
   }
 
   // One window-size step on a floating window; saves the workspace.
@@ -1251,8 +1252,10 @@ static void RunFloatingSizeCommandTests() {
         "a per-window floating window is its own target");
   const RECT ownedStart = frame(owned);
   check(f.Step(owned, 1) && Layout::RectWidth(frame(owned)) == Layout::RectWidth(ownedStart) + stepX &&
-            !FloatingWindowFixture::Lease(owned),
-        "it grows by one step, without a floating lease outside the Floating layout");
+            FloatingWindowFixture::Lease(owned) &&
+            Layout::RectsNear(FloatingWindowFixture::Lease(owned)->expectedRect, frame(owned)),
+        "it grows by one step, and is held there as in the Floating layout");
+  FloatingWindowFixture::ClearLeases();
   FloatingWindowFixture::AppMove(owned, f.workArea.left + 20, f.workArea.top + 20, 400, 300);
   check(f.Place(owned, Placement::FloatingPlacementIntent::NewWindowCenter) &&
             Layout::RectsNear(frame(owned), f.Centered(960, 640), 1),
@@ -3488,6 +3491,163 @@ static void RunUnresponsivePlacementTest() {
   std::printf("Passed %u unresponsive placement checks.\n", check.passed);
 }
 
+// A floating placement is handled as a tiled one: its result is recorded, a
+// window that doesn't answer is retried on the lease's timer (backing off) and
+// placed at the deadline once it answers, also as a per-window float and for a
+// keyboard step, and a window being dragged isn't placed.
+static void RunUnresponsiveFloatingPlacementTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  SlowLimitsWindow busy(f.workArea);
+  check(busy.hwnd != nullptr, "create the window to pause");
+  busy.slow = false;
+  const HWND hwnd = busy.hwnd;
+  const RECT start = FloatingWindowFixture::Frame(hwnd);
+  const HANDLE pausedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  const HANDLE resumeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  check(pausedEvent && resumeEvent, "create the pause events");
+  // The window stops pumping for at most 3 s (SlowLimitsWindow::Proc).
+  auto pause = [&] {
+    return PostMessageW(hwnd, WM_APP, reinterpret_cast<WPARAM>(pausedEvent),
+                        reinterpret_cast<LPARAM>(resumeEvent)) &&
+           WaitForSingleObject(pausedEvent, 3000) == WAIT_OBJECT_0;
+  };
+  auto resume = [&] {
+    SetEvent(resumeEvent);
+    DWORD_PTR ignored = 0;
+    return SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_BLOCK, 3000, &ignored) != 0;
+  };
+  auto record = [&] {
+    const Workspace workspace = f.Load();
+    const WindowRecord* found = workspace.Find(hwnd);
+    check(found != nullptr, "the window has a record");
+    return *found;
+  };
+  auto lease = [&] { return FloatingWindowFixture::Lease(hwnd); };
+  auto centered = [&] { return IsCenteredIn(FloatingWindowFixture::Frame(hwnd), f.center); };
+  // Runs the lease's next repair now, as its timer would.
+  auto runRepair = [&] {
+    lease()->repairDueTickMs = 1;
+    lease()->lastRepairTickMs = 0;
+    Placement::ProcessConformanceTimer();
+  };
+  auto runDeadline = [&] {
+    lease()->expiresAtTickMs = 1;
+    Placement::ProcessConformanceTimer();
+  };
+  // `hwnd` back where it started, waiting to be centered as a new window.
+  auto awaitCenter = [&](TileLayout layout, bool perWindowFloat) {
+    FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, start.left, start.top, Layout::RectWidth(start), Layout::RectHeight(start));
+    Workspace workspace;
+    workspace.SetLayout(layout);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(f.hwnd));
+    workspace.MarkSettled(f.hwnd);
+    if (perWindowFloat) {
+      workspace.AdmitFloating(FloatingWindowFixture::Record(hwnd));
+    } else {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+      workspace.MarkSettled(hwnd);
+    }
+    workspace.AwaitFloatingPlacement(
+        hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::NewWindowCenter});
+    g_workspaces.Save(f.key, workspace);
+  };
+
+  // A new window in the Floating layout that is still busy when it is placed.
+  awaitCenter(TileLayout::Floating, false);
+  check(pause(), "pause the window");
+  Placement::ArrangeWorkspace(f.key);
+  check(record().pendingFloatingPlacement && record().lastPlacementResult == PlacementResult::Unresponsive &&
+            !centered(),
+        "a busy window isn't centered: it keeps waiting, and the result is recorded");
+  check(lease() && lease()->kind == Placement::ConformanceLeaseKind::Floating && lease()->repairDueTickMs,
+        "a retry is scheduled, as for a tile, rather than left to the window's own events");
+  const ULONGLONG beforeRetry = GetTickCount64();
+  runRepair();
+  check(lease() && lease()->attempts == 1 &&
+            lease()->repairDueTickMs >=
+                beforeRetry + Placement::ConformanceRetryDelayMs(PlacementResult::Unresponsive, 1) &&
+            record().pendingFloatingPlacement && !centered(),
+        "a retry that still gets no answer backs off");
+  check(resume(), "the app answers again");
+  runRepair();
+  check(!record().pendingFloatingPlacement && record().lastPlacementResult == PlacementResult::Success && centered(),
+        "the next retry centers it");
+  check(lease() && Layout::RectsNear(lease()->expectedRect, FloatingWindowFixture::Frame(hwnd)),
+        "and then holds it there like any placement");
+
+  // The deadline, as for a tile: a window that still doesn't answer keeps
+  // waiting; one that answers again is placed.
+  awaitCenter(TileLayout::Floating, false);
+  check(pause(), "pause the window again");
+  Placement::ArrangeWorkspace(f.key);
+  check(lease() != nullptr, "the busy window gets a retry lease");
+  runDeadline();
+  check(!lease() && record().pendingFloatingPlacement && !record().hasFloatingRect && !centered(),
+        "a deadline while the app doesn't answer keeps it waiting, without adopting where it is");
+  check(resume(), "the app answers");
+  check(pause(), "pause it once more");
+  Placement::ArrangeWorkspace(f.key);
+  check(lease() != nullptr, "a later arrangement retries it");
+  check(resume(), "the app answers before the deadline");
+  runDeadline();
+  check(!record().pendingFloatingPlacement && centered(),
+        "at the deadline a window that answers again is placed");
+
+  // A per-window float in a tiled layout gets the same handling.
+  awaitCenter(TileLayout::Columns, true);
+  check(record().state == ManageState::Floating, "the window floats on its own");
+  check(pause(), "pause the floating window");
+  check(!f.Place(hwnd, Placement::FloatingPlacementIntent::FailureCenter) &&
+            record().pendingFloatingPlacement &&
+            record().pendingFloatingPlacement->intent == Placement::FloatingPlacementIntent::FailureCenter &&
+            lease() && lease()->repairDueTickMs,
+        "a placement that gets no answer waits for its retry, even when nothing was waiting before");
+  check(resume(), "the floating window answers");
+  runRepair();
+  check(!record().pendingFloatingPlacement && centered() && lease() &&
+            Layout::RectsNear(lease()->expectedRect, FloatingWindowFixture::Frame(hwnd)),
+        "the retry places it, and holds it there like any placement");
+  const RECT placed = FloatingWindowFixture::Frame(hwnd);
+  FloatingWindowFixture::AppMove(hwnd, placed.left + 41, placed.top, Layout::RectWidth(placed),
+                                 Layout::RectHeight(placed));
+  check(!Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), placed), "the app moves it right away");
+  runRepair();
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), placed),
+        "a per-window float the app moves right away is put back");
+
+  // A keyboard step the app doesn't answer is retried like any placement.
+  FloatingWindowFixture::ClearLeases();
+  const RECT beforeStep = FloatingWindowFixture::Frame(hwnd);
+  check(pause(), "pause the window before a step");
+  check(f.Step(hwnd, 1) && record().lastPlacementResult == PlacementResult::Unresponsive &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), beforeStep, 0),
+        "a step the app doesn't answer is accepted, but not applied yet");
+  const RECT stepped = record().floatingRect;
+  check(Layout::RectWidth(stepped) > Layout::RectWidth(beforeStep) && lease() &&
+            EqualRect(&lease()->expectedRect, &stepped) && lease()->repairDueTickMs,
+        "the window remembers the step's frame, and a lease retries it");
+  check(resume(), "the app answers the step");
+  runRepair();
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), stepped) && lease(),
+        "the retry applies the step, and the lease holds it");
+
+  // A window being dragged isn't placed under the user.
+  awaitCenter(TileLayout::Floating, false);
+  Gestures::g_moveSize.startRects[hwnd] = FloatingWindowFixture::Frame(hwnd);
+  Placement::ArrangeWorkspace(f.key);
+  check(record().pendingFloatingPlacement && !centered() && !lease(),
+        "a window being dragged keeps waiting instead of being placed");
+  Gestures::g_moveSize.Forget(hwnd);
+
+  CloseHandle(resumeEvent);
+  CloseHandle(pausedEvent);
+  Reconcile::ForgetManagedWindow(hwnd);
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u floating placement parity checks.\n", check.passed);
+}
+
 // Local floats are reported with their reason. Routing only reports after the
 // live window ends up floating.
 static void RunCommandReleaseTests() {
@@ -5558,6 +5718,7 @@ int main() {
   RunCommandReleaseTests();
   RunConstraintRetryTests();
   RunUnresponsivePlacementTest();
+  RunUnresponsiveFloatingPlacementTests();
   RunBspDragTests();
   RunTileWorkspaceGeometryTests();
   RunTileWorkspaceToggleTests();

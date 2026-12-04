@@ -947,7 +947,9 @@ static OverflowRequestResult ProcessOverflowRequest(
     if (g_workspaces.Load(source.key, &fallback)) {
       Placement::FloatingPlacementHint hint;
       hint.intent = Placement::FloatingPlacementIntent::FailureCenter;
-      if (Placement::PlaceFloatingWindowByHint(source.key, fallback, hwnd, hint)) g_workspaces.Save(source.key, fallback);
+      // Saved either way: a placement the app didn't answer waits for its retry.
+      Placement::PlaceFloatingWindowByHint(source.key, fallback, hwnd, hint);
+      g_workspaces.Save(source.key, fallback);
     }
   }
   if (result.outcome == OverflowOutcome::Retry) result.outcome = OverflowOutcome::Failed;

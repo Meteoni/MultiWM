@@ -429,10 +429,10 @@ void ResetFocusedWindowSize() {
   if (focused->floating) {
     Placement::FloatingPlacementHint hint;
     hint.intent = Placement::FloatingPlacementIntent::NewWindowCenter;
-    if (Placement::PlaceFloatingWindowByHint(focused->key, focused->workspace, focused->hwnd, hint)) {
-      g_workspaces.Save(focused->key, focused->workspace);
-      Diagnostics::RecordEvent(L"Reset window size floating hwnd=%p", focused->hwnd);
-    }
+    // Saved either way: a placement the app didn't answer waits for its retry.
+    const bool placed = Placement::PlaceFloatingWindowByHint(focused->key, focused->workspace, focused->hwnd, hint);
+    g_workspaces.Save(focused->key, focused->workspace);
+    if (placed) Diagnostics::RecordEvent(L"Reset window size floating hwnd=%p", focused->hwnd);
     return;
   }
 

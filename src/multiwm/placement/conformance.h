@@ -708,15 +708,41 @@ static bool ReinforceConformanceTile(
 
 // --- Floating leases ---------------------------------------------------------
 //
-// In the Floating layout MultiWM owns a window's frame only right after placing
-// it (PlaceFloatingWindowByHint, the window-size commands). An app that snaps back
-// within the lease is put back; one that answers the placement with its own
-// adjustment keeps it, and at the deadline the window keeps wherever it is. A
-// floating lease never floats a window or rolls back a layout.
+// MultiWM owns a floating window's frame only right after placing it
+// (PlaceFloatingWindowByHint, the window-size and step commands). An app that
+// snaps back within the lease is put back; one that answers the placement with
+// its own adjustment keeps it, and at the deadline the window keeps wherever it
+// is. A placement the app didn't answer, or refused, is retried within a lease
+// as a tile's is. A floating lease never floats a window or rolls back a layout.
+
+// A floating placement at `target` didn't happen: the app didn't answer, or
+// refused. As for a tile, a lease retries it at the repair cadence, backing off
+// while the app doesn't answer. The caller keeps what to retry: the window
+// waits for its placement (PlaceFloatingWindowByHint), or remembers `target`
+// as its frame (StepFloatingWindow). A retry that fails again keeps the lease's
+// deadline.
+static void ScheduleFloatingPlacementRetry(HWND hwnd, const RECT& target, PlacementResult result) {
+  ConformanceLease lease;
+  if (ReadConformanceLease(hwnd, &lease) == ConformanceLeaseReadResult::Active &&
+      lease.kind == ConformanceLeaseKind::Floating && EqualRect(&lease.expectedRect, &target)) {
+    DeferConformanceLeaseRepair(
+        hwnd, lease.generation,
+        std::min(lease.expiresAtTickMs, GetTickCount64() + ConformanceRetryDelayMs(result, lease.attempts)));
+    return;
+  }
+  BeginConformanceLease(hwnd, target, true, nullptr, ConformanceLeaseKind::Floating);
+}
+
+// True when `record` remembers `lease`'s target as its frame: the lease holds
+// the window to the frame MultiWM gave it, which no later change replaced.
+static bool RemembersLeaseFrame(const WindowRecord& record, const ConformanceLease& lease) {
+  return record.hasFloatingRect && Layout::RectsNear(record.floatingRect, lease.expectedRect);
+}
 
 // Loads the workspace a floating lease still applies to: the sole owner on the
-// active desktop, in the Floating layout, with the window a member whose
-// remembered frame is still the lease's target. No value means the lease is stale.
+// active desktop, which places the window as a floating window, where it still
+// waits for its placement (a retry) or remembers the lease's target as its
+// frame. No value means the lease is stale.
 static std::optional<ConformanceWorkspace> LoadFloatingLeaseWorkspace(
     HWND hwnd, const ConformanceLease& lease) {
   if (!IsWindow(hwnd) ||
@@ -724,18 +750,33 @@ static std::optional<ConformanceWorkspace> LoadFloatingLeaseWorkspace(
     return std::nullopt;
   }
   auto owner = LoadConformanceWorkspace(hwnd);
-  if (!owner || owner->workspace.Layout() != TileLayout::Floating) return std::nullopt;
+  if (!owner) return std::nullopt;
   const WindowRecord* record = owner->workspace.Find(hwnd);
-  if (!record || record->state != ManageState::Tiled || !record->hasFloatingRect ||
-      !Layout::RectsNear(record->floatingRect, lease.expectedRect) ||
+  if (!record || !IsFloatingPlacementMember(owner->workspace, *record) ||
       !ConformanceWindowMatchesRecordIdentity(hwnd, *record)) {
     return std::nullopt;
   }
+  if (!record->pendingFloatingPlacement && !RemembersLeaseFrame(*record, lease)) return std::nullopt;
   return owner;
 }
 
-// The app moved a window inside its floating lease. Put it back at the lease's
-// repair cadence. Returns true when handled; false after cancelling a stale lease.
+// Tries again a floating placement that didn't happen
+// (ScheduleFloatingPlacementRetry), counting the attempt. Saves the workspace.
+static void RetryFloatingPlacement(HWND hwnd, const ConformanceLease& lease, ConformanceWorkspace& owner) {
+  Workspace& workspace = owner.workspace;
+  unsigned attemptNumber = lease.attempts + 1;
+  RecordConformanceLeaseAttempt(hwnd, lease.generation, &attemptNumber);
+  const FloatingPlacementHint hint = *workspace.Find(hwnd)->pendingFloatingPlacement;
+  if (PlaceFloatingWindowByHint(owner.key, workspace, hwnd, hint)) workspace.ClearPendingFloatingPlacement(hwnd);
+  ++Diagnostics::g_runtime.counters.conformanceLeaseRepairs;
+  Diagnostics::RecordEvent(L"floating placement retried hwnd=%p attempt=%u result=%d", hwnd, attemptNumber,
+                           static_cast<int>(workspace.Find(hwnd)->lastPlacementResult));
+  g_workspaces.Save(owner.key, workspace);
+}
+
+// The app moved a window inside its floating lease, or a retry is due. Put it
+// back, or try its placement again, at the lease's repair cadence. Returns true
+// when handled; false after cancelling a stale lease.
 static bool HandleFloatingLeaseLocationChange(HWND hwnd, const ConformanceLease& lease) {
   auto owner = LoadFloatingLeaseWorkspace(hwnd, lease);
   RECT current{};
@@ -743,7 +784,9 @@ static bool HandleFloatingLeaseLocationChange(HWND hwnd, const ConformanceLease&
     CancelConformanceLease(hwnd, lease.generation);
     return false;
   }
-  if (Layout::RectsNear(current, lease.expectedRect)) return true;
+  const WindowRecord* record = owner->workspace.Find(hwnd);
+  const bool waiting = record->pendingFloatingPlacement.has_value();
+  if (!waiting && Layout::RectsNear(current, lease.expectedRect)) return true;
 
   switch (CheckConformanceRepairTiming(hwnd, lease)) {
     case ConformanceRepairTiming::Waiting: return true;
@@ -751,9 +794,12 @@ static bool HandleFloatingLeaseLocationChange(HWND hwnd, const ConformanceLease&
     case ConformanceRepairTiming::RepairNow: break;
   }
   if (!IsCurrentConformanceLease(hwnd, lease.generation)) return false;
+  if (waiting) {
+    RetryFloatingPlacement(hwnd, lease, *owner);
+    return true;
+  }
 
   Workspace& workspace = owner->workspace;
-  const WindowRecord* record = workspace.Find(hwnd);
   const PlacementObservation placement =
       Platform::Windows::PlaceWindowChecked(hwnd, record->canMove, lease.expectedRect);
   unsigned attemptNumber = lease.attempts + 1;
@@ -784,26 +830,62 @@ static bool HandleFloatingLeaseLocationChange(HWND hwnd, const ConformanceLease&
   return true;
 }
 
-// The deadline of a floating lease: a window that left its frame keeps where the
+// The deadline of a floating lease, as a tile's (FinalizeExpiredConformanceLease):
+// a window the last placement got no answer from is placed now if it answers
+// again, and otherwise keeps waiting, or keeps its remembered frame. Any other
+// window that left its frame, or whose placement was refused, keeps where the
 // app put it, which becomes its remembered floating frame.
 static void FinalizeExpiredFloatingLease(HWND hwnd, const ConformanceLease& lease) {
   RuntimeLifecycle::AssertWmThread(L"FinalizeExpiredFloatingLease");
+  auto stale = [] { ++Diagnostics::g_runtime.counters.conformanceLeaseExpiredStale; };
   auto owner = Gestures::IsMoveSizeGestureInProgress(hwnd)
       ? std::nullopt : LoadFloatingLeaseWorkspace(hwnd, lease);
   RECT current{};
   if (!owner || !Platform::Windows::GetWindowFrameRect(hwnd, &current)) {
-    ++Diagnostics::g_runtime.counters.conformanceLeaseExpiredStale;
+    stale();
     return;
   }
-  if (Layout::RectsNear(current, lease.expectedRect)) {
+  Workspace& workspace = owner->workspace;
+  const WindowRecord* record = workspace.Find(hwnd);
+  const bool waiting = record->pendingFloatingPlacement.has_value();
+  if (!waiting && Layout::RectsNear(current, lease.expectedRect)) {
     ++Diagnostics::g_runtime.counters.conformanceLeaseExpiredCompliant;
     Diagnostics::RecordEvent(
         L"floating lease completed compliant hwnd=%p attempts=%u", hwnd, lease.attempts);
     return;
   }
-  if (RememberCurrentFloatingGeometry(owner->key, owner->workspace, hwnd)) {
-    g_workspaces.Save(owner->key, owner->workspace);
+  if (record->lastPlacementResult == PlacementResult::Unresponsive) {
+    if (RefreshConformanceConstraints(hwnd, workspace, *record) == ConformanceConstraintRefresh::Stale) {
+      stale();
+      return;
+    }
+    // A window that still cannot answer has given no evidence that it rejects
+    // its frame: it keeps waiting for its placement, or its remembered frame.
+    if (record->constraints.lastProbeError == ERROR_TIMEOUT) {
+      g_workspaces.Save(owner->key, workspace);
+      stale();
+      return;
+    }
+    // The window answered again. Give it a placement before judging its frame.
+    if (waiting) {
+      const FloatingPlacementHint hint = *record->pendingFloatingPlacement;
+      if (PlaceFloatingWindowByHint(owner->key, workspace, hwnd, hint)) workspace.ClearPendingFloatingPlacement(hwnd);
+    } else {
+      PlaceFloatingWindow(workspace, hwnd, Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor()),
+                          lease.expectedRect, false);
+    }
+    g_workspaces.Save(owner->key, workspace);
+    return;
   }
+  // A placement refused at every retry is given up, as a tile that never
+  // conforms is. Any other placement the window waits for is still to come.
+  if (waiting && record->lastPlacementResult != PlacementResult::Refused) {
+    stale();
+    return;
+  }
+  bool changed = waiting && workspace.ClearPendingFloatingPlacement(hwnd);
+  changed |= RememberCurrentFloatingGeometry(owner->key, workspace, hwnd);
+  if (changed) g_workspaces.Save(owner->key, workspace);
   ++Diagnostics::g_runtime.counters.conformanceLeaseExpiredAdopted;
   Diagnostics::RecordEvent(
       L"floating lease expired; kept the app's frame hwnd=%p attempts=%u", hwnd, lease.attempts);

@@ -21,6 +21,7 @@ static void BeginConformanceLease(
     ConformanceLeaseKind kind = ConformanceLeaseKind::Tiled);
 static bool CancelConformanceLease(HWND hwnd, uint64_t generation = 0);
 static bool CancelTiledConformanceLease(HWND hwnd);
+static void ScheduleFloatingPlacementRetry(HWND hwnd, const RECT& target, PlacementResult result);
 static bool MarkSettledWindows(const DesktopMonitorKey& key, Workspace& workspace);
 static bool HasOutstandingConformanceLease(const Workspace& workspace);
 }  // namespace Placement

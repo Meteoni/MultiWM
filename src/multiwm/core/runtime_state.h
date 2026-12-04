@@ -666,8 +666,9 @@ struct SettlingRecovery {
 // What a conformance lease holds a window to, and what its deadline does.
 enum class ConformanceLeaseKind {
   Tiled,     // Its tile. A window still elsewhere at the deadline is floated.
-  Floating,  // The frame MultiWM gave it in the Floating layout. At the deadline
-             // the window keeps wherever the app left it.
+  Floating,  // The frame MultiWM gave a floating window, or a placement still
+             // to retry. At the deadline the window keeps wherever the app
+             // left it.
 };
 
 // A bounded period after placement during which a window is pushed back onto its
