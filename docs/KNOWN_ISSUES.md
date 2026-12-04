@@ -2,6 +2,27 @@
 
 Behavior that is understood but not yet resolved.
 
+## A keyboard or tool move right after a placement is undone once
+
+For a few seconds after MultiWM places a window (Keep Windows in Place, 3 s by
+default), it puts the window back if the window moves, because many apps restore
+their own saved position just after they appear. Only a drag counts as the
+user's: Windows announces it (EVENT_SYSTEM_MOVESIZESTART and MOVESIZEEND), and
+AltSnap announces its Alt+drag the same way. Nothing tells MultiWM who made any
+other move, so it looks exactly like the app snapping back: Win+Arrow and
+Win+Shift+Arrow (measured: Win+Left raises only location changes), probably the
+Snap Layouts flyout, and the hotkeys of snapping tools and scripts (FancyZones'
+keyboard snapping, AltSnap's keyboard step, an AutoHotkey WinMove). Inside
+that time such a move is undone once; repeating it afterwards works.
+
+In practice this affects floating windows, just after they are centered, reset
+or stepped, and a tiled window sent to another monitor in that time. MultiWM
+puts a tiled window back on its tile after any move but a drag at any time.
+
+A possible refinement: take a move as Windows' own keyboard move when the Win key
+is held as it arrives. That is a heuristic: events are handled a moment after
+the move, when the key may already be up, and it covers no other tool.
+
 ## Switching to the Floating layout stacks windows that have never floated
 
 A window has no remembered floating frame until it has been floated once (by

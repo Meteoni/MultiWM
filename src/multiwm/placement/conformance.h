@@ -1,5 +1,30 @@
 // Placement leases, repair cadence and final conformance checks.
 // Part of MultiWM's single source file; see the include order in src/multiwm/multiwm.cpp.
+//
+// Invariants, for the windows of a workspace, tiled or floating alike:
+//  1. Every frame MultiWM gives a window is followed by a conformance lease. A
+//     placement the app didn't answer, or refused, is retried within it; one
+//     that lands is held against the app moving the window away, also to
+//     another monitor, until the deadline's verdict. Only a drag is the
+//     user's: users move and resize windows with the mouse, and a keyboard
+//     move within the lease is rare enough to be undone once.
+//  2. A lease ends early only for a reason: the window closed, left its
+//     desktop, changed state, or was dragged; its
+//     layout or its tile changed, and it is placed again; the displays or the
+//     shell changed, or settings reloaded; MultiWM may not move it; or the
+//     frame it is held to is outside the limits it reports now (3).
+//  3. A frame that resizes a window is within the size limits the window
+//     reports just before (Placement::PlacementResizes): its placements skip
+//     Windows' own clamp, and an app can raise its minimum at any time.
+//  4. A window taken off its tile gets a floating spot, as one floated by a
+//     command does (ADR 0005).
+//  5. A window that didn't answer is retried once it answers again, however
+//     long after its lease (Platform::Windows::WatchForAnswer).
+// Not covered, by design: moves that only carry a window elsewhere (an initial
+// route or an overflow changing its monitor, and their rollbacks), as the
+// destination's arrangement places it afterwards; pins, placed once as they
+// leave their tile (ADR 0006); and windows outside any workspace
+// (StepWindowDirectly), whose frame no workspace owns.
 
 namespace Placement {
 
