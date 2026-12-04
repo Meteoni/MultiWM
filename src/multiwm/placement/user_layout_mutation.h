@@ -28,6 +28,10 @@ struct UserLayoutMutation {
   UserLayoutMutationKind kind = UserLayoutMutationKind::Resize;
   const wchar_t* action = L"Layout mutation";  // Names it in toasts, logs and diagnostics.
   std::optional<BspEdgeDrop> edgeDrop;         // BspMerge only.
+  // The caller asked every tiled window for its size limits just before and
+  // saved them, so the commit doesn't ask again (each ask can cost a busy app
+  // a response timeout).
+  bool limitsJustAsked = false;
 };
 
 // A tiled window whose cell `candidate` (planned as `candidateRects`) would move
@@ -223,7 +227,7 @@ static bool ValidateUserLayoutMutation(
   const bool haveCurrent = g_workspaces.Load(key, &current);
   if (haveCurrent) {
     committedConstraintsChanged =
-        RefreshWorkspaceNativeConstraints(current, true, L"user mutation");
+        !mutation.limitsJustAsked && RefreshWorkspaceNativeConstraints(current, true, L"user mutation");
     if (committedConstraintsChanged) {
       g_workspaces.Save(key, current);
     }

@@ -160,6 +160,7 @@ static bool RotateFocusedSplit(bool clockwise, HWND foreground) {
   using Kind = Placement::UserLayoutMutationKind;
   Placement::UserLayoutMutation mutation{current->key, current->monitor, refreshed, focused, Kind::BspRotate,
                                          L"Rotate split"};
+  mutation.limitsJustAsked = true;
   const Layout::Axis axis =
       tree.Nodes()[divider].direction.value_or(Layout::DefaultBspSplitAxis(tree, divider, metrics.workArea));
   Workspace candidate = refreshed;
