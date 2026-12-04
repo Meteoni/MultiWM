@@ -124,8 +124,7 @@ static void OnWindowDestroyed(HWND hwnd, bool tracked) {
   g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
   // Also for a window MultiWM no longer manages: its HWND value can be reused,
   // and a new window must be watched for an answer afresh.
-  g_wm.lifecycle.awaitingAnswer.erase(hwnd);
-  g_wm.lifecycle.answerRetries.erase(hwnd);
+  g_wm.lifecycle.answers.Forget(hwnd);
   std::erase_if(g_wm.ghosts, [hwnd](const auto& ghost) { return ghost.second == hwnd; });
   g_wm.ruleRuns.Forget(hwnd);
   std::erase(g_wm.lifecycle.titleChanges, hwnd);

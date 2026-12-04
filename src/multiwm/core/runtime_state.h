@@ -275,14 +275,33 @@ struct PendingDiscoveryRetry {
   ULONGLONG dueTickMs = 0;
 };
 
-// A tiled window whose size limits are unknown because its query timed out or
-// failed (a busy app, right after it appears). Asked again at `dueTickMs`; 0
-// while that retry runs. `attempts` counts the retries scheduled so far.
-struct PendingConstraintRetry {
-  HWND hwnd = nullptr;
-  DWORD processId = 0;
-  unsigned attempts = 0;
-  ULONGLONG dueTickMs = 0;
+// The windows MultiWM got no answer from and awaits one from
+// (Placement::WatchForAnswer), and how often each one's answer has retried what
+// waited on it since a placement of it last went through. WM thread only.
+// Members are defined in placement/leased_placement.h.
+class AnswerWatch {
+ public:
+  // Answers that can retry a window before a placement of it goes through
+  // again. An app that answers each message, but always too slowly for a
+  // placement, would otherwise cost a timeout per answer forever.
+  static constexpr unsigned kMaxRetries = 3;
+
+  // Starts awaiting `hwnd`'s answer. False, changing nothing, when it is
+  // awaited already or its answers have run out.
+  bool Await(HWND hwnd);
+  // `hwnd` answered, or can't be awaited after all: no longer awaited.
+  // `retrying`: the answer retries what waited on it, which counts.
+  void Answered(HWND hwnd, bool retrying);
+  // A placement of `hwnd` went through: its answers count afresh.
+  void Placed(HWND hwnd);
+  // `hwnd` was destroyed: a window given its HWND value starts afresh.
+  void Forget(HWND hwnd);
+  bool IsAwaiting(HWND hwnd) const;
+  unsigned RetriesOf(HWND hwnd) const;
+
+ private:
+  std::unordered_set<HWND> awaiting_;
+  std::unordered_map<HWND, unsigned> retries_;
 };
 
 // Private virtual-desktop COM state. This entire object belongs to the STA WM
@@ -356,7 +375,6 @@ struct WmRuntime {
     UINT_PTR overflow = 0;        // Checks desktop arrival, without activating HWNDs.
     UINT_PTR maintenance = 0;     // Retries virtual-desktop COM / notification setup.
     UINT_PTR conformance = 0;     // Next conformance-lease repair or deadline.
-    UINT_PTR constraintRetry = 0; // Re-asks windows for size limits they didn't report.
     UINT_PTR titleChanges = 0;    // Handles a batch of title changes (ReconcileDelayMs).
     UINT_PTR taskSwitcher = 0;    // Re-checks the task switcher while arrow keys are paused.
   } timers;
@@ -366,17 +384,11 @@ struct WmRuntime {
     std::vector<HWND> dirtyWindows;
     std::vector<PendingWorkspaceArrange> pendingArranges;
     std::vector<PendingDiscoveryRetry> discoveryRetries;
-    std::vector<PendingConstraintRetry> constraintRetries;
     std::vector<HWND> titleChanges;  // Windows whose title changed since the batch began.
     // Settled passes each restored window waiting for its desktop has scheduled
     // (Reconcile::kMaxDesktopOwnershipWaits at most); dropped once it restores.
     std::unordered_map<HWND, unsigned> desktopOwnershipWaits;
-    // Windows that didn't answer, whose answer to one WM_NULL MultiWM awaits
-    // (Platform::Windows::WatchForAnswer).
-    std::unordered_set<HWND> awaitingAnswer;
-    // How many times each window's answer has retried what waited on it since
-    // a placement last went through (Platform::Windows::kMaxAnswerRetries).
-    std::unordered_map<HWND, unsigned> answerRetries;
+    AnswerWatch answers;  // Windows that didn't answer (Placement::WatchForAnswer).
     bool retryAfterPlatformRecovery = false;  // Last pass was deferred until COM recovers.
     bool forceMonitorReconcile = false;       // Display topology changed.
   } lifecycle;
@@ -510,8 +522,8 @@ struct WmRuntime {
   // which outlive a settings reload.
   void ResetSession() {
     for (UINT_PTR* timer : {&timers.lifecycle, &timers.discoveryRetry, &timers.overflow,
-                            &timers.maintenance, &timers.conformance, &timers.constraintRetry,
-                            &timers.titleChanges, &timers.taskSwitcher}) {
+                            &timers.maintenance, &timers.conformance, &timers.titleChanges,
+                            &timers.taskSwitcher}) {
       RuntimeLifecycle::CancelActorTimer(*timer);
     }
     lifecycle = {};

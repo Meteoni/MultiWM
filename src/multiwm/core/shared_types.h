@@ -253,7 +253,7 @@ constexpr UINT WM_APP_FOREGROUND_CHANGED = WM_APP + 10;
 constexpr UINT WM_APP_MOVE_SIZE_START = WM_APP + 11;
 constexpr UINT WM_APP_CONVERT_OLD_WINDOW_RULES = WM_APP + 12;  // Old rule format: remove in 1.19.
 constexpr UINT WM_APP_PAUSE_WORKSPACE = WM_APP + 13;  // wParam: the HMONITOR.
-// lParam: a window that answered after it didn't (Platform::Windows::WatchForAnswer).
+// lParam: a window that answered after it didn't (Placement::WatchForAnswer).
 constexpr UINT WM_APP_WINDOW_ANSWERED = WM_APP + 14;
 enum class WmMessageDisposition {
   Handled,

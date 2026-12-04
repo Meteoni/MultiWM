@@ -21,7 +21,7 @@
 //  4. A window taken off its tile gets a floating spot, as one floated by a
 //     command does (ADR 0005).
 //  5. A window that didn't answer is retried once it answers again, however
-//     long after its lease (Platform::Windows::WatchForAnswer).
+//     long after its lease (WatchForAnswer).
 // Not covered, by design: moves that only carry a window elsewhere (an initial
 // route or an overflow changing its monitor, and their rollbacks), as the
 // destination's arrangement places it afterwards; pins, placed once as they
@@ -893,14 +893,13 @@ static void ProcessConformanceTimer() {
 }
 
 // `hwnd` answered at last, after a placement or a size-limit query got no
-// answer (Platform::Windows::WatchForAnswer). What waited on it is retried now,
+// answer (WatchForAnswer). What waited on it is retried now,
 // however long after any lease ended: its tile, the floating placement it waits
 // for, or the floating frame it didn't get (a keyboard step, a hold), and size
 // limits it never reported. Each owner on the active desktop is arranged,
 // which places it and asks for its limits again.
 static void RetryAfterAnswer(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"RetryAfterAnswer");
-  g_wm.lifecycle.awaitingAnswer.erase(hwnd);
   std::vector<DesktopMonitorKey> toArrange;
   for (const DesktopMonitorKey& key : g_workspaces.OwnersOf(hwnd)) {
     Workspace workspace;
@@ -916,9 +915,9 @@ static void RetryAfterAnswer(HWND hwnd) {
     }
     toArrange.push_back(key);
   }
+  // Counted before arranging: a placement that goes through clears the count.
+  g_wm.lifecycle.answers.Answered(hwnd, !toArrange.empty());
   if (toArrange.empty()) return;
-  // Counted first: a placement that goes through clears the count.
-  ++g_wm.lifecycle.answerRetries[hwnd];
   Diagnostics::RecordEvent(L"window answered again; retrying hwnd=%p", hwnd);
   for (const DesktopMonitorKey& key : toArrange) ArrangeWorkspace(key);
 }

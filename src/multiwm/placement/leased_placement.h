@@ -6,6 +6,35 @@
 // (DiscardProofsOfDepartures).
 // Part of MultiWM's single source file; see the include order in src/multiwm/multiwm.cpp.
 
+//-----------------------------------------------------------------------------
+// AnswerWatch members (declared in core/runtime_state.h)
+//-----------------------------------------------------------------------------
+
+bool AnswerWatch::Await(HWND hwnd) {
+  const auto retries = retries_.find(hwnd);
+  if (retries != retries_.end() && retries->second >= kMaxRetries) return false;
+  return awaiting_.insert(hwnd).second;
+}
+
+void AnswerWatch::Answered(HWND hwnd, bool retrying) {
+  awaiting_.erase(hwnd);
+  if (retrying) ++retries_[hwnd];
+}
+
+void AnswerWatch::Placed(HWND hwnd) { retries_.erase(hwnd); }
+
+void AnswerWatch::Forget(HWND hwnd) {
+  awaiting_.erase(hwnd);
+  retries_.erase(hwnd);
+}
+
+bool AnswerWatch::IsAwaiting(HWND hwnd) const { return awaiting_.count(hwnd) != 0; }
+
+unsigned AnswerWatch::RetriesOf(HWND hwnd) const {
+  const auto it = retries_.find(hwnd);
+  return it == retries_.end() ? 0 : it->second;
+}
+
 namespace Placement {
 
 // --- The window's side -------------------------------------------------------
@@ -23,6 +52,31 @@ struct WindowPort {
   WindowConstraints (*askLimits)(HWND hwnd);
 };
 static WindowPort g_windowPort{Platform::Windows::PlaceWindowChecked, Platform::Windows::ProbeWindowConstraints};
+
+// --- Learning that a busy app answers again ----------------------------------
+//
+// A window that doesn't answer a placement or a size-limit query in time gets
+// one WM_NULL through SendMessageCallback. The call returns at once; Windows
+// calls back on this thread once the app has processed the message, however
+// long that takes, and the callback posts WM_APP_WINDOW_ANSWERED so the WM
+// thread retries what waited on the window (RetryAfterAnswer). Nothing runs
+// while the app is busy, and an app Windows never marks hung is caught too. As
+// Linux window managers' ping, but per window and only after a timeout.
+// Callbacks arrive only while this thread retrieves messages, so none can
+// outlive the WM thread.
+
+static VOID CALLBACK OnWindowAnswered(HWND hwnd, UINT, ULONG_PTR, LRESULT) {
+  PostThreadMessageW(GetCurrentThreadId(), WM_APP_WINDOW_ANSWERED, 0, reinterpret_cast<LPARAM>(hwnd));
+}
+
+// Watches for `hwnd`'s answer, which MultiWM just didn't get (AnswerWatch).
+// A window of this thread can't keep MultiWM waiting, so it isn't watched.
+static void WatchForAnswer(HWND hwnd) {
+  RuntimeLifecycle::AssertWmThread(L"WatchForAnswer");
+  if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) return;
+  if (!g_wm.lifecycle.answers.Await(hwnd)) return;
+  if (!SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnWindowAnswered, 0)) g_wm.lifecycle.answers.Answered(hwnd, false);
+}
 
 // --- The lease store ---------------------------------------------------------
 
@@ -179,10 +233,13 @@ struct ConstraintProbeRefresh {
 // Probes `hwnd`'s native size limits and merges the reply with `cached`: a failed
 // probe keeps the last valid report. The probe sends WM_GETMINMAXINFO, which runs
 // application code, so callers recheck identity/physical state when that matters.
-// Changes nothing; callers store `merged` with Workspace::UpdateConstraints.
+// Changes nothing but the answer watch; callers store `merged` with
+// Workspace::UpdateConstraints. A window that doesn't answer is asked again
+// once it answers (WatchForAnswer).
 static ConstraintProbeRefresh ProbeConstraintsAgainstCache(HWND hwnd, WindowConstraints cached) {
   ConstraintProbeRefresh refresh;
   refresh.fresh = g_windowPort.askLimits(hwnd);
+  if (refresh.fresh.lastProbeError == ERROR_TIMEOUT) WatchForAnswer(hwnd);
   refresh.merged = Model::MergeConstraintProbeWithCache(cached, refresh.fresh);
   refresh.reportChanged = refresh.fresh.valid && !Model::SameConstraintGeometry(cached, refresh.merged);
   return refresh;
@@ -252,6 +309,11 @@ static LeasedPlacementOutcome PlaceUnderLease(
       hwnd, record->canMove, request.target, request.positionOnly,
       request.limits ? &request.limits->fresh : nullptr);
   const PlacementResult result = outcome.observation.result;
+  if (result == PlacementResult::Unresponsive) {
+    WatchForAnswer(hwnd);
+  } else if (result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow) {
+    g_wm.lifecycle.answers.Placed(hwnd);  // It answers placements again.
+  }
 
   unsigned attemptNumber = 0;
   bool leaseRetained = false;

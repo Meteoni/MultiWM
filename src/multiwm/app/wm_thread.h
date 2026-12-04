@@ -287,7 +287,6 @@ static bool DispatchActorTimer(UINT_PTR timerId) {
       {g_wm.timers.overflow, Reconcile::ProcessWindowOverflow},
       {g_wm.timers.maintenance, RunMaintenanceNow},
       {g_wm.timers.conformance, Placement::ProcessConformanceTimer},
-      {g_wm.timers.constraintRetry, Placement::ProcessConstraintRetryTimer},
       {g_wm.timers.titleChanges, Reconcile::ProcessTitleChangeTimer},
       {g_wm.timers.taskSwitcher, [] { FollowForegroundKeys(); }},
   };

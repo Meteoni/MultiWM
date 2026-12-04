@@ -3789,95 +3789,13 @@ static void RunLeasedPlacementTests() {
   check(frameAt(target) && lease() && lease()->attempts == 2 && !lease()->repairDueTickMs &&
             lease()->expiresAtTickMs == first.expiresAtTickMs,
         "a repair that lands keeps the lease to its deadline, with nothing more due");
-
-  FloatingWindowFixture::ClearLeases();
-  std::printf("Passed %u leased placement checks.\n", check.passed);
-}
-
-// A tiled window whose size-limit query times out is asked again after the New
-// Window Retry Delay, at most kMaxConstraintRetries times, rather than waiting
-// for an unrelated arrangement; the answer, once it comes, is used at once.
-static void RunConstraintRetryTests() {
-  CheckCounter check;
-  FloatingWindowFixture f(check);
-  g_settings.slowApplicationDelayMs = 250;
-  ScriptedWindows windows;
-  const HWND slow = f.CreateTestWindow(nullptr);
-  windows[slow].answer = ScriptedWindows::Answer::NotAtAll;
-  auto& retries = g_wm.lifecycle.constraintRetries;
-  auto retry = [&]() -> PendingConstraintRetry* {
-    for (auto& entry : retries) {
-      if (entry.hwnd == slow) return &entry;
-    }
-    return nullptr;
-  };
-  auto runDueRetry = [&] {
-    if (PendingConstraintRetry* entry = retry()) entry->dueTickMs = 1;
-    Placement::ProcessConstraintRetryTimer();
-  };
-  auto limitsKnown = [&] {
-    const WindowRecord* record = f.Load().Find(slow);
-    return record && record->constraints.valid;
-  };
-
-  // The gap before retry `attempt`: the delay, doubled for each retry before it.
-  // The scripted query times out at once, so only the tick's granularity (about
-  // 16 ms) and placing the other window come on top.
-  auto gapIs = [&](ULONGLONG before, unsigned attempt) {
-    const ULONGLONG expected = 250ull << (attempt - 1);
-    const ULONGLONG gap = retry() ? retry()->dueTickMs - before : 0;
-    return gap >= expected && gap <= expected + 100;
-  };
-
-  Workspace workspace;
-  workspace.SetLayout(TileLayout::Columns);
-  workspace.AdmitTiled(FloatingWindowFixture::Record(f.hwnd));
-  workspace.AdmitTiled(FloatingWindowFixture::Record(slow));
-  g_workspaces.Save(f.key, workspace);
-  ULONGLONG before = GetTickCount64();
-  Placement::ArrangeWorkspace(f.key);
-  check(!limitsKnown() && retry() && retry()->attempts == 1 && gapIs(before, 1) &&
-            g_wm.timers.constraintRetry != 0,
-        "a window that doesn't answer is tiled, and asked again after the retry delay");
-  check(f.Load().IsTiled(slow), "it stays tiled meanwhile");
-
-  for (unsigned attempt = 2; attempt <= Placement::kMaxConstraintRetries; ++attempt) {
-    before = GetTickCount64();
-    runDueRetry();
-    check(retry() && retry()->attempts == attempt && gapIs(before, attempt),
-          "each silent retry schedules the next, twice as far off");
-  }
-  runDueRetry();
-  auto exhausted = [&] {
-    return retry() && retry()->attempts == Placement::kMaxConstraintRetries && !retry()->dueTickMs &&
-           g_wm.timers.constraintRetry == 0;
-  };
-  check(exhausted() && !limitsKnown(), "retries stop after kMaxConstraintRetries");
-
-  Placement::ArrangeWorkspace(f.key);
-  check(exhausted(), "a later arrangement that still gets no answer doesn't start the retries again");
-  windows[slow].answer = ScriptedWindows::Answer::Normally;
-  Placement::ArrangeWorkspace(f.key);
-  check(limitsKnown() && !retry() && g_wm.timers.constraintRetry == 0,
-        "the arrangement that gets an answer records it and ends the retries");
   check(Placement::ConformanceRetryDelayMs(PlacementResult::Success, 3) == 75 &&
             Placement::ConformanceRetryDelayMs(PlacementResult::Unresponsive, 1) == 150 &&
             Placement::ConformanceRetryDelayMs(PlacementResult::Unresponsive, 9) == 75 * 16,
         "repairs of a window that doesn't answer back off, up to 16 times the interval");
 
-  g_settings.slowApplicationDelayMs = 0;
-  windows[slow].answer = ScriptedWindows::Answer::NotAtAll;
-  {
-    Workspace current = f.Load();
-    current.UpdateConstraints(slow, WindowConstraints{});
-    g_workspaces.Save(f.key, current);
-  }
-  Placement::ArrangeWorkspace(f.key);
-  check(!retry(), "a New Window Retry Delay of 0 disables the retry");
-
-  Reconcile::ForgetManagedWindow(slow);
   FloatingWindowFixture::ClearLeases();
-  std::printf("Passed %u size-limit retry checks.\n", check.passed);
+  std::printf("Passed %u leased placement checks.\n", check.passed);
 }
 
 static void RunUnresponsivePlacementTest() {
@@ -4100,7 +4018,8 @@ static void RunUnresponsiveFloatingPlacementTests() {
 
 // A window still busy when its lease ends is retried once it answers again,
 // with no other event: MultiWM learns of the answer through
-// SendMessageCallback (Platform::Windows::WatchForAnswer), tiled or floating.
+// SendMessageCallback (Placement::WatchForAnswer), tiled or floating, and asks
+// again for size limits it didn't report.
 static void RunAnswerRecoveryTests() {
   CheckCounter check;
   FloatingWindowFixture f(check);
@@ -4126,11 +4045,10 @@ static void RunAnswerRecoveryTests() {
     if (auto* lease = FloatingWindowFixture::Lease(hwnd)) lease->expiresAtTickMs = 1;
     Placement::ProcessConformanceTimer();
   };
-  // Resumes the app, then retrieves this thread's messages as the WM thread
-  // does: the answer's callback runs, and its WM_APP_WINDOW_ANSWERED is handled
-  // (with any other window's, from earlier tests).
-  auto resumeAndDeliverAnswer = [&] {
-    SetEvent(resumeEvent);
+  // Retrieves this thread's messages as the WM thread does: the answer's
+  // callback runs, and its WM_APP_WINDOW_ANSWERED is handled (with any other
+  // window's, from earlier tests).
+  auto deliverAnswer = [&] {
     const ULONGLONG until = GetTickCount64() + 3000;
     MSG msg;
     while (GetTickCount64() < until) {
@@ -4147,7 +4065,11 @@ static void RunAnswerRecoveryTests() {
     }
     return false;
   };
-  auto offTile = [&] { FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 40, f.workArea.top + 40, 400, 300); };
+  auto resumeAndDeliverAnswer = [&] {
+    SetEvent(resumeEvent);
+    return deliverAnswer();
+  };
+  auto offTile =[&] { FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 40, f.workArea.top + 40, 400, 300); };
 
   // Tiled: the arrangement and the lease's deadline both find it busy.
   {
@@ -4211,24 +4133,52 @@ static void RunAnswerRecoveryTests() {
   check(!Layout::RectsNear(frame(), stepped), "the step isn't applied while the app is busy");
   check(resumeAndDeliverAnswer(), "its answer arrives");
   check(Layout::RectsNear(frame(), stepped), "once it answers, the step is applied");
-  check(!g_wm.lifecycle.answerRetries.count(hwnd), "a placement that goes through clears the retry count");
+  AnswerWatch& answers = g_wm.lifecycle.answers;
+  check(answers.RetriesOf(hwnd) == 0, "a placement that goes through clears the retry count");
 
   // An app that answers each message, but always too slowly for a placement,
   // isn't retried forever: each retry would cost a timeout.
-  g_wm.lifecycle.answerRetries[hwnd] = Platform::Windows::kMaxAnswerRetries;
-  Platform::Windows::WatchForAnswer(hwnd);
-  check(!g_wm.lifecycle.awaitingAnswer.count(hwnd),
-        "after kMaxAnswerRetries answers, it isn't watched until a placement goes through");
-  g_wm.lifecycle.answerRetries.erase(hwnd);
+  for (unsigned answer = 0; answer < AnswerWatch::kMaxRetries; ++answer) answers.Answered(hwnd, true);
+  Placement::WatchForAnswer(hwnd);
+  check(!answers.IsAwaiting(hwnd), "after kMaxRetries answers, it isn't watched until a placement goes through");
+  answers.Placed(hwnd);
+
+  // Size limits it didn't report: it is tiled without them, and asked again
+  // once it answers, with no other event. It is on its tile already, so only
+  // the size-limit query goes unanswered, not a placement.
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    for (HWND window : {f.hwnd, hwnd}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+  }
+  Placement::ArrangeWorkspace(f.key);
+  FloatingWindowFixture::ClearLeases();
+  {
+    Workspace workspace = f.Load();
+    workspace.UpdateConstraints(hwnd, WindowConstraints{});
+    g_workspaces.Save(f.key, workspace);
+  }
+  busy.slow = true;
+  Placement::ArrangeWorkspace(f.key);
+  check(f.Load().IsTiled(hwnd) && !record().constraints.valid && answers.IsAwaiting(hwnd),
+        "a window whose size limits don't come in time is tiled without them, and watched");
+  busy.slow = false;
+  check(deliverAnswer(), "its answer arrives");
+  check(record().constraints.valid && !answers.IsAwaiting(hwnd), "once it answers, its size limits are asked again");
+  FloatingWindowFixture::ClearLeases();
 
   // A window MultiWM let go of keeps no count past its destruction: a new
   // window given the same HWND value is watched afresh.
   {
     const HWND gone = f.CreateTestWindow(nullptr);
-    g_wm.lifecycle.answerRetries[gone] = Platform::Windows::kMaxAnswerRetries;
-    g_wm.lifecycle.awaitingAnswer.insert(gone);
+    answers.Answered(gone, true);
+    answers.Await(gone);
     Platform::WindowEvents::OnWindowDestroyed(gone, false);
-    check(!g_wm.lifecycle.answerRetries.count(gone) && !g_wm.lifecycle.awaitingAnswer.count(gone),
+    check(!answers.IsAwaiting(gone) && answers.RetriesOf(gone) == 0,
           "destroying an unmanaged window clears its answer watch");
   }
 
@@ -6313,7 +6263,6 @@ int main() {
   RunOverflowDestinationProbeTests();
   RunOverflowDestinationFitTests();
   RunCommandReleaseTests();
-  RunConstraintRetryTests();
   RunUnresponsivePlacementTest();
   RunLeasedPlacementTests();
   RunUnresponsiveFloatingPlacementTests();
