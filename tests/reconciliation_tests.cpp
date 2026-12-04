@@ -3645,6 +3645,155 @@ struct SlowLimitsWindow {
   }
 };
 
+// The window side of leased placements (Placement::g_windowPort) with a scripted
+// app behind it: a scripted window answers placements and size-limit queries as
+// told, at once, where a real app would need a paused thread and a timeout.
+// Windows not scripted, and ones told to answer normally, go to Windows. Puts
+// the real seam back when it goes out of scope.
+class ScriptedWindows {
+ public:
+  enum class Answer {
+    Normally,      // As the real window does.
+    NotAtAll,      // Busy: placements and size-limit queries time out.
+    Refuses,       // Placements are refused; queries are answered.
+    AdjustsTo,     // Placements land at `adjustedFrame` instead; queries are answered.
+    DeniesAccess,  // MultiWM may not move it.
+  };
+  struct Script {
+    Answer answer = Answer::Normally;
+    RECT adjustedFrame{};
+  };
+
+  ScriptedWindows() : saved_(Placement::g_windowPort) { Placement::g_windowPort = {Place, AskLimits}; }
+  ~ScriptedWindows() {
+    Placement::g_windowPort = saved_;
+    Scripts().clear();
+  }
+  ScriptedWindows(const ScriptedWindows&) = delete;
+  ScriptedWindows& operator=(const ScriptedWindows&) = delete;
+  Script& operator[](HWND hwnd) { return Scripts()[hwnd]; }
+
+ private:
+  static std::unordered_map<HWND, Script>& Scripts() {
+    static std::unordered_map<HWND, Script> scripts;
+    return scripts;
+  }
+  static Script* Find(HWND hwnd) {
+    const auto it = Scripts().find(hwnd);
+    return it == Scripts().end() ? nullptr : &it->second;
+  }
+
+  static PlacementObservation Place(HWND hwnd, bool canMove, const RECT& target, bool positionOnly,
+                                    const WindowConstraints* limitsQuery) {
+    const Script* script = Find(hwnd);
+    if (!script || script->answer == Answer::Normally) {
+      return Platform::Windows::PlaceWindowChecked(hwnd, canMove, target, positionOnly, limitsQuery);
+    }
+    PlacementObservation observation;
+    observation.requested = target;
+    Platform::Windows::GetWindowFrameRect(hwnd, &observation.observed);
+    switch (script->answer) {
+      case Answer::NotAtAll: observation.result = PlacementResult::Unresponsive; break;
+      case Answer::Refuses: observation.result = PlacementResult::Refused; break;
+      case Answer::DeniesAccess: observation.result = PlacementResult::AccessDenied; break;
+      case Answer::AdjustsTo: {
+        const RECT& frame = script->adjustedFrame;
+        FloatingWindowFixture::AppMove(hwnd, frame.left, frame.top, Layout::RectWidth(frame), Layout::RectHeight(frame));
+        Platform::Windows::GetWindowFrameRect(hwnd, &observation.observed);
+        observation.placementIssued = true;
+        observation.result = PlacementResult::AdjustedByWindow;
+        break;
+      }
+      case Answer::Normally: break;
+    }
+    return observation;
+  }
+
+  static WindowConstraints AskLimits(HWND hwnd) {
+    const Script* script = Find(hwnd);
+    if (script && script->answer == Answer::NotAtAll) {
+      WindowConstraints none;
+      none.lastProbeError = ERROR_TIMEOUT;
+      return none;
+    }
+    return Platform::Windows::ProbeWindowConstraints(hwnd);
+  }
+
+  Placement::WindowPort saved_;
+};
+
+// PlaceUnderLease through its interface: what each answer of the window leaves
+// on its record and lease, tiled and floating, for a new placement and a repair.
+static void RunLeasedPlacementTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  ScriptedWindows windows;
+  using Answer = ScriptedWindows::Answer;
+  using Kind = Placement::ConformanceLeaseKind;
+  const HWND hwnd = f.hwnd;
+  const RECT start = FloatingWindowFixture::Frame(hwnd);
+  const RECT target{start.left + 60, start.top + 40, start.left + 560, start.top + 390};
+  windows[hwnd].adjustedFrame = {target.left, target.top, target.left + 450, target.top + 320};
+  auto lease = [&] { return FloatingWindowFixture::Lease(hwnd); };
+  auto frameAt = [&](const RECT& rect) { return Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), rect); };
+  // Places the window at `target` under a `kind` lease, the window answering
+  // `answer`, as a repair of `repairing` or, without one, from scratch.
+  auto place = [&](Kind kind, Answer answer, const Placement::ConformanceLease* repairing = nullptr) {
+    f.Seed(kind == Kind::Floating ? TileLayout::Floating : TileLayout::Columns);
+    if (!repairing) FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, start.left, start.top, Layout::RectWidth(start), Layout::RectHeight(start));
+    windows[hwnd].answer = answer;
+    Workspace workspace = f.Load();
+    const Placement::ConstraintProbeRefresh limits = Placement::AskSizeLimits(workspace, hwnd);
+    const Placement::LeasedPlacementOutcome outcome = Placement::PlaceUnderLease(
+        workspace, hwnd, {.target = target, .lease = kind, .limits = &limits, .repairing = repairing});
+    g_workspaces.Save(f.key, workspace);
+    return outcome;
+  };
+  auto result = [&] { return f.Load().Find(hwnd)->lastPlacementResult; };
+
+  for (const Kind kind : {Kind::Tiled, Kind::Floating}) {
+    place(kind, Answer::Normally);
+    check(frameAt(target) && result() == PlacementResult::Success && lease() && lease()->kind == kind &&
+              EqualRect(&lease()->expectedRect, &target) && !lease()->repairDueTickMs,
+          "a placement that lands starts a lease holding the window there, with no retry due");
+    for (const Answer answer : {Answer::NotAtAll, Answer::Refuses}) {
+      place(kind, answer);
+      check(frameAt(start) && lease() && lease()->kind == kind && EqualRect(&lease()->expectedRect, &target) &&
+                lease()->repairDueTickMs,
+            "a placement the app doesn't answer, or refuses, starts a lease that retries it");
+    }
+    const auto denied = place(kind, Answer::DeniesAccess);
+    check(denied.action == Workspace::PlacementAction::Float && !lease(),
+          "a window MultiWM may not move is floated, and no lease holds it");
+  }
+  place(Kind::Tiled, Answer::AdjustsTo);
+  check(frameAt(windows[hwnd].adjustedFrame) && lease() && lease()->repairDueTickMs,
+        "a tile the app adjusts is retried");
+  place(Kind::Floating, Answer::AdjustsTo);
+  check(frameAt(windows[hwnd].adjustedFrame) && !lease(), "a floating window the app adjusts keeps the app's frame");
+
+  // Repairs count their attempts, back off while the app doesn't answer, and
+  // never move the deadline.
+  place(Kind::Tiled, Answer::NotAtAll);
+  const Placement::ConformanceLease first = *lease();
+  const ULONGLONG before = GetTickCount64();
+  place(Kind::Tiled, Answer::NotAtAll, &first);
+  const ULONGLONG after = GetTickCount64();
+  const ULONGLONG backoff = Placement::ConformanceRetryDelayMs(PlacementResult::Unresponsive, 1);
+  check(lease() && lease()->attempts == 1 && lease()->repairDueTickMs >= before + backoff &&
+            lease()->repairDueTickMs <= after + backoff && lease()->expiresAtTickMs == first.expiresAtTickMs,
+        "a repair the app doesn't answer is counted and retried twice as far off");
+  const Placement::ConformanceLease second = *lease();
+  place(Kind::Tiled, Answer::Normally, &second);
+  check(frameAt(target) && lease() && lease()->attempts == 2 && !lease()->repairDueTickMs &&
+            lease()->expiresAtTickMs == first.expiresAtTickMs,
+        "a repair that lands keeps the lease to its deadline, with nothing more due");
+
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u leased placement checks.\n", check.passed);
+}
+
 // A tiled window whose size-limit query times out is asked again after the New
 // Window Retry Delay, at most kMaxConstraintRetries times, rather than waiting
 // for an unrelated arrangement; the answer, once it comes, is used at once.
@@ -3801,24 +3950,17 @@ static void RunUnresponsivePlacementTest() {
 static void RunUnresponsiveFloatingPlacementTests() {
   CheckCounter check;
   FloatingWindowFixture f(check);
-  SlowLimitsWindow busy(f.workArea);
-  check(busy.hwnd != nullptr, "create the window to pause");
-  busy.slow = false;
-  const HWND hwnd = busy.hwnd;
+  ScriptedWindows windows;
+  const HWND hwnd = f.CreateTestWindow(nullptr);
   const RECT start = FloatingWindowFixture::Frame(hwnd);
-  const HANDLE pausedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  const HANDLE resumeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  check(pausedEvent && resumeEvent, "create the pause events");
-  // The window stops pumping for at most 3 s (SlowLimitsWindow::Proc).
+  // The app stops answering, then answers again (ScriptedWindows).
   auto pause = [&] {
-    return PostMessageW(hwnd, WM_APP, reinterpret_cast<WPARAM>(pausedEvent),
-                        reinterpret_cast<LPARAM>(resumeEvent)) &&
-           WaitForSingleObject(pausedEvent, 3000) == WAIT_OBJECT_0;
+    windows[hwnd].answer = ScriptedWindows::Answer::NotAtAll;
+    return true;
   };
   auto resume = [&] {
-    SetEvent(resumeEvent);
-    DWORD_PTR ignored = 0;
-    return SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_BLOCK, 3000, &ignored) != 0;
+    windows[hwnd].answer = ScriptedWindows::Answer::Normally;
+    return true;
   };
   auto record = [&] {
     const Workspace workspace = f.Load();
@@ -3828,13 +3970,21 @@ static void RunUnresponsiveFloatingPlacementTests() {
   };
   auto lease = [&] { return FloatingWindowFixture::Lease(hwnd); };
   auto centered = [&] { return IsCenteredIn(FloatingWindowFixture::Frame(hwnd), f.center); };
+  // The test windows are this thread's: a message check keeps Windows from
+  // calling them hung, which lease repairs skip.
+  auto checkMessages = [] {
+    MSG msg;
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+  };
   // Runs the lease's next repair now, as its timer would.
   auto runRepair = [&] {
+    checkMessages();
     lease()->repairDueTickMs = 1;
     lease()->lastRepairTickMs = 0;
     Placement::ProcessConformanceTimer();
   };
   auto runDeadline = [&] {
+    checkMessages();
     lease()->expiresAtTickMs = 1;
     Placement::ProcessConformanceTimer();
   };
@@ -3944,8 +4094,6 @@ static void RunUnresponsiveFloatingPlacementTests() {
         "a window being dragged keeps waiting instead of being placed");
   Gestures::g_moveSize.Forget(hwnd);
 
-  CloseHandle(resumeEvent);
-  CloseHandle(pausedEvent);
   Reconcile::ForgetManagedWindow(hwnd);
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u floating placement parity checks.\n", check.passed);
@@ -6168,6 +6316,7 @@ int main() {
   RunCommandReleaseTests();
   RunConstraintRetryTests();
   RunUnresponsivePlacementTest();
+  RunLeasedPlacementTests();
   RunUnresponsiveFloatingPlacementTests();
   RunAnswerRecoveryTests();
   RunBspDragTests();

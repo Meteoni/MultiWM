@@ -8,6 +8,22 @@
 
 namespace Placement {
 
+// --- The window's side -------------------------------------------------------
+
+// Where leased placements meet the window: placing it, and asking its size
+// limits, which is also how MultiWM learns whether the app answers. Windows
+// in production (Platform::Windows); tests put a scripted window here
+// (ScriptedWindows in tests/reconciliation_tests.cpp), which can refuse, adjust
+// or not answer on cue. Reading where a window is stays with Windows.
+struct WindowPort {
+  // Platform::Windows::PlaceWindowChecked.
+  PlacementObservation (*place)(HWND hwnd, bool canMove, const RECT& target, bool positionOnly,
+                                const WindowConstraints* limitsQuery);
+  // Platform::Windows::ProbeWindowConstraints.
+  WindowConstraints (*askLimits)(HWND hwnd);
+};
+static WindowPort g_windowPort{Platform::Windows::PlaceWindowChecked, Platform::Windows::ProbeWindowConstraints};
+
 // --- The lease store ---------------------------------------------------------
 
 // Reads lease state without consuming expiry. Expired leases stay present until
@@ -166,7 +182,7 @@ struct ConstraintProbeRefresh {
 // Changes nothing; callers store `merged` with Workspace::UpdateConstraints.
 static ConstraintProbeRefresh ProbeConstraintsAgainstCache(HWND hwnd, WindowConstraints cached) {
   ConstraintProbeRefresh refresh;
-  refresh.fresh = Platform::Windows::ProbeWindowConstraints(hwnd);
+  refresh.fresh = g_windowPort.askLimits(hwnd);
   refresh.merged = Model::MergeConstraintProbeWithCache(cached, refresh.fresh);
   refresh.reportChanged = refresh.fresh.valid && !Model::SameConstraintGeometry(cached, refresh.merged);
   return refresh;
@@ -232,7 +248,7 @@ static LeasedPlacementOutcome PlaceUnderLease(
   const WindowRecord* record = workspace.Find(hwnd);
   if (!record) return {{}, Workspace::PlacementAction::Forget};
   LeasedPlacementOutcome outcome;
-  outcome.observation = Platform::Windows::PlaceWindowChecked(
+  outcome.observation = g_windowPort.place(
       hwnd, record->canMove, request.target, request.positionOnly,
       request.limits ? &request.limits->fresh : nullptr);
   const PlacementResult result = outcome.observation.result;
