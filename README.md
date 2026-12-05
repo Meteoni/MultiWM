@@ -91,9 +91,9 @@ move step through the windows in order. They are off by default because Alt+Left
 Forward in browsers. To leave them to one app, such as a browser, give a window rule the **Leave Arrow Keys to App**
 property; **Leave Close Key to App** does the same for Close Focused Window.
 
-Turn on **Border Color** under Appearance to color window borders: the focused window's in your accent color, and
-windows pinned to all desktops in a second color, even while they have focus. Leave a color blank and MultiWM picks
-it: the second is the first turned to the opposite hue. Windows draws these borders, so a color moves and closes with
+MultiWM colors window borders: the focused window's in your accent color, and windows pinned to all desktops in a
+second color, even while they have focus. Choose the colors, or turn this off, under Appearance > **Border Color**.
+Leave a color blank and MultiWM picks it: the second is the first turned to the opposite hue. Windows draws these borders, so a color moves and closes with
 its window. Turn off other mods that color borders, such as Windows 11 Accent Window Border, as both would write the
 same border. Windows may refuse an elevated window's border unless MultiWM runs in `windhawk-mod-uiaccess.exe`.
 
