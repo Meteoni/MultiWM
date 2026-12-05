@@ -52,27 +52,43 @@ static std::array<double, 3> ToLinearRgb(const Oklab& color) {
           -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s};
 }
 
-// The pinned windows' color when the user chose none: `focused` turned half
-// way round the hue circle, with a little less chroma. Turned in Oklab, which
-// keeps its lightness as people see it (an HSL turn makes yellow far brighter
-// than blue). A grey has no hue to turn, so amber stands in, at a lightness it
-// can show. The chroma is lowered until sRGB can show the color.
+// True for a dark yellow-green, a color people widely dislike, by Material
+// Design's rule (DislikeAnalyzer): hue 90-111 and chroma over 16 in its HCT
+// space, tone (CIELAB L*) under 65. In Oklab the hues are 85-115 degrees,
+// which hold Material's own test colors for the rule (and the mustard a red
+// accent turns to) but not its skin tones; chroma 0.04 stands for its 16. A
+// tone is 116 * lightness - 16, exact for greys and within a fraction of a
+// point for these colors.
+static bool IsDislikedColor(double lightness, double chroma, double hueDegrees) {
+  return hueDegrees >= 85 && hueDegrees <= 115 && chroma > 0.04 && lightness < 81.0 / 116;
+}
+
+// The pinned windows' color when the user chose none: `focused` with its hue
+// turned 60 degrees, keeping its lightness and chroma. Material Design derives
+// its second accent (tertiary) from one seed color this way, so the two look
+// related yet differ. Turned in Oklab, which keeps lightness as people see it
+// (an HSL turn makes yellow far brighter than blue). As in Material, a dark
+// yellow-green is lightened to tone 70 (IsDislikedColor). A grey has no hue to
+// turn, so amber stands in, at a lightness it can show. The chroma is lowered
+// until sRGB can show the color.
 static COLORREF DerivePinnedColor(COLORREF focused) {
   constexpr double kPi = 3.14159265358979323846;
-  constexpr double kGreyChroma = 0.03;     // Below this, a color reads as grey.
-  constexpr double kChromaScale = 0.85;
+  constexpr double kGreyChroma = 0.03;  // Below this, a color reads as grey.
+  constexpr double kTurn = 60.0 * kPi / 180.0;
   constexpr double kAmberHue = 70.0 * kPi / 180.0;
   constexpr double kAmberChroma = 0.13;
   const Oklab lab = ToOklab(focused);
   const double chroma = std::hypot(lab.a, lab.b);
   const bool grey = chroma < kGreyChroma;
-  const double lightness = grey ? std::clamp(lab.l, 0.55, 0.8) : lab.l;
-  const double hue = grey ? kAmberHue : std::atan2(lab.b, lab.a) + kPi;
+  double lightness = grey ? std::clamp(lab.l, 0.55, 0.8) : lab.l;
+  const double hue = grey ? kAmberHue : std::atan2(lab.b, lab.a) + kTurn;
+  double fits = grey ? kAmberChroma : chroma;
+  const double hueDegrees = std::fmod(hue * 180 / kPi + 360, 360);
+  if (IsDislikedColor(lightness, fits, hueDegrees)) lightness = 86.0 / 116;
   auto at = [&](double c) { return Oklab{lightness, c * std::cos(hue), c * std::sin(hue)}; };
   auto shown = [&](double c) {
     return std::ranges::all_of(ToLinearRgb(at(c)), [](double v) { return v >= -1e-9 && v <= 1 + 1e-9; });
   };
-  double fits = grey ? kAmberChroma : chroma * kChromaScale;
   if (!shown(fits)) {
     double low = 0, high = fits;
     for (int i = 0; i < 24; ++i) {

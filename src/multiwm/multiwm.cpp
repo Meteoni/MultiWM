@@ -288,7 +288,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
     - Pinned: ""
       $name: Pinned Windows
       #! $showIf: {Enabled: true}
-      $description: A color such as #D45C00. Leave blank to use the opposite hue of the focused window's color.
+      $description: A color such as #9654BD. Leave blank to use the focused window's color with its hue turned 60 degrees.
     $name: Border Color
     $description: Color the border of the focused window and of windows pinned to all desktops.
   - CustomIcons:

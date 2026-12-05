@@ -5783,15 +5783,16 @@ static void RunWindowBorderTests() {
             !ParseColorSetting(L"#0078D40"),
         "anything else isn't a color");
 
-  // The derived color keeps the lightness and takes the opposite hue.
+  // The derived color turns the hue 60 degrees and keeps the lightness.
   constexpr double kPi = 3.14159265358979323846;
   auto hueOf = [](const WindowBorders::Oklab& lab) { return std::atan2(lab.b, lab.a); };
-  for (const COLORREF accent : {RGB(0x00, 0x78, 0xD4), RGB(0xE8, 0x11, 0x23), RGB(0x10, 0x7C, 0x10),
-                                RGB(0xFF, 0xB9, 0x00), RGB(0x88, 0x17, 0x98)}) {
+  auto degrees = [&](const WindowBorders::Oklab& lab) { return std::fmod(hueOf(lab) * 180 / kPi + 360, 360); };
+  for (const COLORREF accent : {RGB(0x00, 0x78, 0xD4), RGB(0x10, 0x7C, 0x10), RGB(0xFF, 0xB9, 0x00),
+                                RGB(0x88, 0x17, 0x98), RGB(0x00, 0x99, 0xBC)}) {
     const WindowBorders::Oklab from = WindowBorders::ToOklab(accent);
     const WindowBorders::Oklab to = WindowBorders::ToOklab(WindowBorders::DerivePinnedColor(accent));
-    const double turn = std::fabs(std::remainder(hueOf(to) - hueOf(from), 2 * kPi));
-    check(std::fabs(turn - kPi) < 0.1, "the pinned color takes the focused color's opposite hue");
+    check(std::fabs(std::remainder(hueOf(to) - hueOf(from) - kPi / 3, 2 * kPi)) < 0.1,
+          "the pinned color turns the focused color's hue 60 degrees");
     check(std::fabs(to.l - from.l) < 0.02, "and keeps its lightness");
     check(std::hypot(to.a, to.b) > 0.03, "and is no grey");
   }
@@ -5814,6 +5815,32 @@ static void RunWindowBorderTests() {
                                       300, nullptr, nullptr, nullptr, nullptr);
   BOOL cloak = TRUE;
   DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  // Red turns to a mustard, which is lightened, as Material lightens a dark
+  // yellow-green.
+  const WindowBorders::Oklab mustard = WindowBorders::ToOklab(WindowBorders::DerivePinnedColor(RGB(0xE8, 0x11, 0x23)));
+  check(degrees(mustard) > 85 && degrees(mustard) < 115 && mustard.l > 0.73,
+        "a red focused color gives a light yellow, not a mustard");
+  // No focused color gives a disliked one: every hue, at three lightnesses.
+  bool anyDisliked = false;
+  for (int step = 0; step < 72; ++step) {
+    const double hue = step * 5 * kPi / 180;
+    for (const double lightness : {0.45, 0.6, 0.7}) {
+      const WindowBorders::Oklab seed{lightness, 0.1 * std::cos(hue), 0.1 * std::sin(hue)};
+      std::array<double, 3> linear = WindowBorders::ToLinearRgb(seed);
+      auto channel = [](double v) {
+        v = std::clamp(v, 0.0, 1.0);
+        return static_cast<BYTE>(std::lround(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1 / 2.4) - 0.055)));
+      };
+      const WindowBorders::Oklab to = WindowBorders::ToOklab(
+          WindowBorders::DerivePinnedColor(RGB(channel(linear[0]), channel(linear[1]), channel(linear[2]))));
+      // Rounding to 8-bit channels moves a color a little, so half a degree
+      // at the range's edges and a little lightness are allowed.
+      const double turned = degrees(to);
+      anyDisliked |= turned > 85.5 && turned < 114.5 &&
+                     WindowBorders::IsDislikedColor(to.l + 0.005, std::hypot(to.a, to.b), turned);
+    }
+  }
+  check(!anyDisliked, "no focused color gives a dark yellow-green");
   ShowWindow(window, SW_SHOWNOACTIVATE);
   const HWND tool = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, nullptr,
                                     nullptr, nullptr, nullptr);
