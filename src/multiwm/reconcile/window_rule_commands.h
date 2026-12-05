@@ -113,27 +113,87 @@ static void RunRuleCommand(const WindowRule& rule, HWND hwnd, bool admitted) {
   }
 }
 
+// True for a visible window pinned to all desktops, managed or not. Asked of
+// visible windows only: each ask is a call into Explorer, and a window is
+// checked again when it shows (KeepPinnedWindowsOnTopAfterSettledPass).
+static bool IsShownOnAllDesktops(HWND hwnd) {
+  if (!IsWindowVisible(hwnd)) return false;
+  GUID desktop{};
+  return Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktop) &&
+         Platform::VirtualDesktop::IsPinnedDesktopId(desktop);
+}
+
 // Keeps `hwnd` above other windows while a Keep on Top property matches it and
-// MultiWM manages it, putting it back if the app cleared it, and makes it
-// ordinary again once neither holds. Only an "on top" MultiWM set is removed:
-// an app's own (a picture-in-picture window's) stays. WM thread only.
+// MultiWM manages it, or, with Keep Pinned Windows on Top, while it is pinned
+// to all desktops. Puts it back if the app cleared it, and makes it ordinary
+// again once none of that holds. Only an "on top" MultiWM set is removed: an
+// app's own (a picture-in-picture window's) stays. WM thread only.
+static VOID CALLBACK OnNotOnTopAnswered(HWND hwnd, UINT, ULONG_PTR ask, LRESULT) {
+  PostThreadMessageW(GetCurrentThreadId(), WM_APP_NOT_ON_TOP_ANSWERED, ask, reinterpret_cast<LPARAM>(hwnd));
+}
+
 static void ApplyKeepOnTop(HWND hwnd) {
   std::unordered_set<HWND>& ours = g_wm.ruleRuns.onTop;
+  std::unordered_map<HWND, ULONG_PTR>& leaving = g_wm.ruleRuns.leavingTop;
   if (!IsWindow(hwnd)) {
     ours.erase(hwnd);
+    leaving.erase(hwnd);
     return;
   }
-  const bool wanted = g_settings.windowRulesKeepOnTop && Platform::Windows::IsWindowTrackedInAnyState(hwnd) &&
-                      Platform::Windows::FindMatchingWindowRule(hwnd, WindowRuleTreatment::KeepOnTop);
+  const bool wanted =
+      (g_settings.windowRulesKeepOnTop && Platform::Windows::IsWindowTrackedInAnyState(hwnd) &&
+       Platform::Windows::FindMatchingWindowRule(hwnd, WindowRuleTreatment::KeepOnTop)) ||
+      (g_settings.keepPinnedOnTop && IsShownOnAllDesktops(hwnd));
+  // Asked without waiting (SWP_ASYNCWINDOWPOS): an app that is busy, even one
+  // Windows reports hung, applies the change once it handles its messages, in
+  // the order asked. So "not on top" is asked even while the window doesn't
+  // show "on top" yet: an earlier ask may still be waiting. Likewise "on top"
+  // is asked again of a window still showing it while "not on top" may wait.
+  // A WM_NULL sent after "not on top" is answered only once the app applied
+  // it (measured, the app busy or hung inside or outside a handler), so until
+  // that answer (NotOnTopLanded) "on top" is MultiWM's, not the app's own.
   const bool topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
   constexpr UINT kFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
   if (wanted) {
-    if (topmost) return;  // Ours already, or the app's own.
+    if (topmost && !leaving.contains(hwnd)) return;  // Ours already, or the app's own.
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, kFlags);
     ours.insert(hwnd);
-  } else if (ours.erase(hwnd) && topmost) {
+    leaving.erase(hwnd);
+  } else if (ours.erase(hwnd)) {
     SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
+    const ULONG_PTR ask = ++g_wm.ruleRuns.notOnTopAsks;
+    leaving[hwnd] = ask;
+    SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnNotOnTopAnswered, ask);
   }
+}
+
+// WM_APP_NOT_ON_TOP_ANSWERED: `hwnd` applied MultiWM's ask number `ask` to be
+// ordinary. Forgotten unless a later ask is still waiting.
+static void NotOnTopLanded(HWND hwnd, ULONG_PTR ask) {
+  const auto leaving = g_wm.ruleRuns.leavingTop.find(hwnd);
+  if (leaving != g_wm.ruleRuns.leavingTop.end() && leaving->second == ask) g_wm.ruleRuns.leavingTop.erase(leaving);
+}
+
+// After a settled pass, for Keep Pinned Windows on Top: every window when a pin
+// may have changed (no window event says so, ADR 0006), else the windows the
+// pass looked at, so one that opens or shows pinned is caught. With the setting
+// off, only the windows MultiWM put on top are checked, to make them ordinary.
+static void KeepPinnedWindowsOnTopAfterSettledPass(const std::vector<HWND>& dirtyWindows) {
+  std::unordered_set<HWND> windows;
+  if (std::exchange(g_wm.ruleRuns.pinsChanged, false)) {
+    windows.insert(g_wm.ruleRuns.onTop.begin(), g_wm.ruleRuns.onTop.end());
+    if (g_settings.keepPinnedOnTop) {
+      EnumWindows(
+          [](HWND hwnd, LPARAM parameter) WINAPI -> BOOL {
+            reinterpret_cast<std::unordered_set<HWND>*>(parameter)->insert(hwnd);
+            return TRUE;
+          },
+          reinterpret_cast<LPARAM>(&windows));
+    }
+  } else if (g_settings.keepPinnedOnTop) {
+    windows.insert(dirtyWindows.begin(), dirtyWindows.end());
+  }
+  for (HWND hwnd : windows) ApplyKeepOnTop(hwnd);
 }
 
 static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted = false);

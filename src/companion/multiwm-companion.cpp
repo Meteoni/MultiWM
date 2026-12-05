@@ -2,7 +2,7 @@
 // @id              multiwm-companion
 // @name            MultiWM Companion
 // @description     Opens new windows directly in the slot MultiWM will give them, so they don't appear elsewhere first and jump.
-// @version         0.4.0
+// @version         0.5.0
 // @author          meteoni
 // @github          https://github.com/Meteoni
 // @license         MIT
@@ -42,6 +42,8 @@ it, the window opens in its tile directly.
   MultiWM moves the window as usual.
 - Optional **Disable Minimum Size for Windows** to let resizable windows shrink further
   (excluding Avalonia windows).
+- While MultiWM's **Border Color** is on, apps can't set their own border colors,
+  so VS Code and other Electron apps keep MultiWM's.
 
 Placement leaves dialogs, tool windows, excluded windows, and windows that
 open maximized or fullscreen alone.
@@ -62,7 +64,8 @@ Enable logging for this mod in Windhawk to see each placement decision.
 
 | Companion | MultiWM |
 | --------- | ------- |
-| 0.4.0     | 1.17.0+ |
+| 0.5.0     | 1.18.0+ |
+| 0.4.0     | 1.17.0  |
 | 0.3.2     | 1.16.1  |
 */
 // ==/WindhawkModReadme==
@@ -85,7 +88,7 @@ Enable logging for this mod in Windhawk to see each placement decision.
             $description: Leave blank to match any class in the app.
         $name: Match
   $name: Window List
-  $description: Leave empty to turn off the override.
+  $description: In Opt-In, leave empty to turn off the override.
 */
 // ==/WindhawkModSettings==
 
@@ -120,15 +123,20 @@ Enable logging for this mod in Windhawk to see each placement decision.
 #include "restoration.h"
 #include "minimum_size.h"
 #include "show_hooks.h"
+#include "border_colors.h"
 
 BOOL Wh_ModInit() {
   Companion::LoadMinimumSizeSettings();
   if (!Companion::InstallShowHooks()) Wh_Log(L"Some show hooks could not be installed");
+  if (!WindhawkUtils::SetFunctionHook(DwmSetWindowAttribute, Companion::DwmSetWindowAttributeHook,
+                                     &Companion::g_unhookedDwmSetWindowAttribute)) {
+    Wh_Log(L"The border color hook could not be installed");
+  }
   return TRUE;
 }
 
 void Wh_ModAfterInit() {
-  if (!Companion::g_minimumSizeMatches.empty()) EnumWindows(Companion::AttachExistingMinimumSizeOverride, 0);
+  if (Companion::IsMinimumSizeOverrideOn()) EnumWindows(Companion::AttachExistingMinimumSizeOverride, 0);
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* reload) {

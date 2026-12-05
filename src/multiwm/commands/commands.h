@@ -394,8 +394,7 @@ void StepFocusedWindowSize(bool grow) {
   };
 
   if (focused->floating) {
-    const WindowRecord* record = focused->workspace.Find(focused->hwnd);
-    if ((record && !record->canResize) || Platform::Windows::GhostWindowOf(focused->hwnd)) {
+    if (Platform::Windows::GhostWindowOf(focused->hwnd)) {
       TrayUi::ShowCommandFailureToast(L"This window can't be resized", focused->monitor);
     } else if (Placement::StepFloatingWindowSize(focused->key, focused->workspace, focused->hwnd, grow ? 1 : -1)) {
       g_workspaces.Save(focused->key, focused->workspace);
@@ -1140,8 +1139,7 @@ void ResizeToward(Direction direction, HWND foreground = GetForegroundWindow()) 
   }
 
   if (focused->floating) {
-    const WindowRecord* record = focused->workspace.Find(focused->hwnd);
-    if ((record && !record->canResize) || Platform::Windows::GhostWindowOf(focused->hwnd)) {
+    if (Platform::Windows::GhostWindowOf(focused->hwnd)) {
       TrayUi::ShowCommandFailureToast(L"This window can't be resized", focused->monitor);
     } else if (Placement::StepFloatingWindowToward(focused->key, focused->workspace, focused->hwnd, direction, true) ==
                Placement::StepResult::Done) {

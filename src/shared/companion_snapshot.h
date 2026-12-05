@@ -34,7 +34,7 @@ inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v8
 
 inline constexpr uint32_t kMagic = 0x5343574D;  // "MWCS"
 inline constexpr uint16_t kAbiMajor = 8;
-inline constexpr uint16_t kAbiMinor = 0;
+inline constexpr uint16_t kAbiMinor = 1;
 
 inline constexpr uint32_t kMaxWorkspaces = 16;
 inline constexpr uint32_t kMaxTrackedWindows = 2048;
@@ -59,6 +59,8 @@ enum SnapshotFlags : uint32_t {
   // another monitor or desktop instead; they then float where they are. With
   // one display and desktop creation off, monitor-only routing centres directly.
   kFlagOverflowCentersFloat = 1u << 4,
+  // MultiWM colors window borders (Appearance > Border Color is on).
+  kFlagBorderColors = 1u << 5,
 };
 
 // The current desktop's workspace on one monitor. All rectangles are physical
@@ -181,7 +183,10 @@ struct SnapshotBody {
   uint32_t restoreWindowCount;
   // One bit per workspace. Zero from older writers.
   uint16_t bspWorkspaces;  // BSP tile hints may require the full tree to refit.
-  uint16_t reserved0;
+  // How long MultiWM holds a window where it placed it (Keep Windows in Place,
+  // ms; 0 is off). The companion holds a window it placed this long after
+  // MultiWM takes it. Zero from older writers: the hold ends when MultiWM takes it.
+  uint16_t holdMs;
   WorkspaceHint workspaces[kMaxWorkspaces];
   // Every known window, including owners on other desktops. HWND values are
   // 32-bit significant on Windows. Duplicate owners publish Unknown treatment.
@@ -249,9 +254,10 @@ inline void EndWrite(SnapshotSection* section) {
   InterlockedIncrement(&section->sequence);  // Full barrier; the value is even again.
 }
 
-// Copies a consistent body into `*out`. Returns false when the writer was busy
-// on every attempt; `*out` then holds partial data and must be discarded.
-inline bool ReadConsistentBody(const SnapshotSection* section, SnapshotBody* out) {
+// Copies a consistent body into `*out` and optionally its writer's process ID.
+// Returns false when the writer was busy on every attempt; `*out` then holds
+// partial data and must be discarded.
+inline bool ReadConsistentBody(const SnapshotSection* section, SnapshotBody* out, uint32_t* writerPid = nullptr) {
   for (int attempt = 0; attempt < 4; ++attempt) {
     const LONG before = section->sequence;
     std::atomic_thread_fence(std::memory_order_acquire);
@@ -260,8 +266,12 @@ inline bool ReadConsistentBody(const SnapshotSection* section, SnapshotBody* out
       continue;
     }
     std::memcpy(out, &section->body, sizeof(*out));
+    const uint32_t readPid = section->writerPid;
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (section->sequence == before) return true;
+    if (section->sequence == before) {
+      if (writerPid) *writerPid = readPid;
+      return true;
+    }
   }
   return false;
 }

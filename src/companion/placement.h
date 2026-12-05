@@ -530,10 +530,18 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
 // "Taken over" is read from MultiWM itself, never guessed: its snapshot entry
 // for the window changes once it has processed the show (WindowFacts), or its
 // own placement arrives. One window per thread: the last one placed.
+//
+// After the takeover, MultiWM holds the window where it placed it for
+// Keep Windows in Place (SnapshotBody::holdMs), undoing the app's moves.
+// The hold goes on that long, from the takeover or MultiWM's last placement,
+// at the frame MultiWM gave it, so those moves never show (LibreWolf restores
+// its saved position about 270 ms after showing, traced). With holdMs zero
+// (off, or an older MultiWM) the hold ends at the takeover.
 struct HeldWindow {
   HWND hwnd = nullptr;
   RECT windowRect{};  // Physical screen pixels, including resize borders.
-  WindowFacts facts;  // MultiWM's view of the window when it was placed.
+  WindowFacts facts;  // MultiWM's view of the window when placed or last taken.
+  ULONGLONG untilTick = 0;  // When the hold ends; zero until MultiWM takes the window.
   // The frame the app last asked for (physical): its creation or show frame, or
   // the move the companion rewrote, then each move the steering held. Where the
   // window goes when the hold ends because MultiWM won't tile it after all, so
@@ -565,7 +573,40 @@ static void BeginHold(HWND hwnd, const RECT& windowRect, const RECT& appRect) {
     EndHold();
     return;
   }
-  g_held = {hwnd, windowRect, facts, appRect};
+  g_held = {hwnd, windowRect, facts, 0, appRect};
+}
+
+// Whether the hold goes on, MultiWM's view of the window now being `facts`.
+// Unchanged, MultiWM hasn't taken the window yet. Changed, it has: the hold
+// goes on for holdMs if MultiWM tiles or floats the window, as its own does.
+static bool KeepHolding(const WindowFacts& facts) {
+  using CompanionAbi::WindowTreatment;
+  const ULONGLONG now = GetTickCount64();
+  if (!(facts == g_held.facts)) {
+    const WindowTreatment treatment = facts.entry.treatment;
+    if (!facts.holdMs || !facts.entry.hwnd ||
+        (treatment != WindowTreatment::Tiled && treatment != WindowTreatment::Floating)) {
+      return false;
+    }
+    g_held.facts = facts;
+    if (!g_held.untilTick) g_held.untilTick = now + facts.holdMs;
+  }
+  return !g_held.untilTick || now < g_held.untilTick;
+}
+
+// MultiWM placed the held window itself: it has taken it, and holds it at
+// this frame for holdMs from now. Caller holds PhysicalCoordinatesScope.
+static void FollowMultiWmPlacement(HWND hwnd) {
+  WindowFacts facts;
+  RECT windowRect{};
+  if (IsIconic(hwnd) || IsZoomed(hwnd) || !ReadWindowFacts(hwnd, &facts) || !facts.holdMs ||
+      !GetWindowRect(hwnd, &windowRect)) {
+    EndHold();
+    return;
+  }
+  g_held.windowRect = windowRect;
+  g_held.facts = facts;
+  g_held.untilTick = GetTickCount64() + facts.holdMs;
 }
 
 // The app's frame for a window about to be placed at `current`: while it is
@@ -636,8 +677,9 @@ static bool PlaceAtPredictedFrame(HWND hwnd, const char* path) {
                                      Width(placement), Height(placement), flags) != FALSE;
     LogDecision(hwnd, path, placed ? "placed at MultiWM's frame" : "SetWindowPos failed");
   }
-  // A window MultiWM only centres (keepSize) has no exact frame to hold.
-  if (placed && !prediction->keepSize) BeginHold(hwnd, placement, AppFrameBeforePlacing(hwnd, current));
+  // A window MultiWM only centres (keepSize) is centred at its current size,
+  // so `placement` is its exact frame too.
+  if (placed) BeginHold(hwnd, placement, AppFrameBeforePlacing(hwnd, current));
   return placed;
 }
 

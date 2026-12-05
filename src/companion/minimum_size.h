@@ -43,6 +43,12 @@ static void LoadMinimumSizeSettings() {
   }
 }
 
+// Off only with Opt-In and an empty list: Opt-Out with no exceptions overrides
+// every eligible window.
+static bool IsMinimumSizeOverrideOn() {
+  return !g_minimumSizeOptIn || !g_minimumSizeMatches.empty();
+}
+
 static LRESULT CALLBACK MinimumSizeSubclass(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, DWORD_PTR) {
   if (message == WM_NCDESTROY) {
     const std::lock_guard lock(g_minimumSizeWindowsMutex);
@@ -57,7 +63,7 @@ static LRESULT CALLBACK MinimumSizeSubclass(HWND hwnd, UINT message, WPARAM wpar
 }
 
 static void AttachMinimumSizeOverride(HWND hwnd, bool existing = false) {
-  if (g_minimumSizeMatches.empty() || !hwnd) return;
+  if (!IsMinimumSizeOverrideOn() || !hwnd) return;
   DWORD processId = 0;
   const DWORD threadId = GetWindowThreadProcessId(hwnd, &processId);
   if (processId != GetCurrentProcessId() || (threadId != GetCurrentThreadId() && !existing)) return;

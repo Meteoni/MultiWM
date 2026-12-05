@@ -298,7 +298,8 @@ struct LeasedPlacementOutcome {
 
 // Places `hwnd`, a member of `workspace`, as `request` asks, records the result
 // on its record and settles its lease:
-//  - placed where asked: a new placement starts a lease, which holds it there;
+//  - placed where asked: a new placement starts a lease, which holds it there,
+//    also a window's first one that finds it there already;
 //  - not answered, refused, or (a tile) adjusted by the app: the lease retries
 //    it at the repair cadence, backing off while the app doesn't answer;
 //  - a floating window the app adjusted keeps the app's frame: no lease;
@@ -309,6 +310,11 @@ static LeasedPlacementOutcome PlaceUnderLease(
     Workspace& workspace, HWND hwnd, const LeasedPlacementRequest& request) {
   const WindowRecord* record = workspace.Find(hwnd);
   if (!record) return {{}, Workspace::PlacementAction::Forget};
+  // MultiWM never placed it: a new window. Already where it goes (the companion
+  // put it there before it showed), it is held there all the same, as the app
+  // may still move it to where it last closed. A later placement that moves
+  // nothing starts no lease, or a floating window would be held for good.
+  const bool firstPlacement = IsRectEmpty(&record->lastRequestedRect);
   LeasedPlacementOutcome outcome;
   outcome.observation = g_windowPort.place(
       hwnd, record->canMove, request.target, request.positionOnly,
@@ -345,7 +351,7 @@ static LeasedPlacementOutcome PlaceUnderLease(
   const ConformanceLeaseKind kind = *request.lease;
   switch (result) {
     case PlacementResult::Success:
-      if (!request.repairing && outcome.observation.placementIssued) {
+      if (!request.repairing && (outcome.observation.placementIssued || firstPlacement)) {
         BeginConformanceLease(hwnd, request.target, false, request.preferredTiledWindow, kind);
       }
       break;

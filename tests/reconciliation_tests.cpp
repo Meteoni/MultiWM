@@ -1537,6 +1537,23 @@ static void RunArrowKeyCommandTests() {
             frame(first).left == f.workArea.left && frame(first).top == wide.top + stepY,
         "a move keeps the size of a window wider than the work area, at its left edge");
 
+  // A floating member without a resize border is resized by the keys too.
+  {
+    Workspace fixedSize;
+    fixedSize.SetLayout(TileLayout::Floating);
+    WindowRecord record = FloatingWindowFixture::Record(first);
+    record.canResize = false;
+    fixedSize.AdmitTiled(std::move(record));
+    fixedSize.MarkSettled(first);
+    g_workspaces.Save(f.key, fixedSize);
+  }
+  FloatingWindowFixture::ClearLeases();
+  FloatingWindowFixture::AppMove(first, f.workArea.left + 50, f.workArea.top + 20, 400, 300);
+  const LONG fixedWidth = width(first);
+  ResizeToward(Direction::Right, first);
+  check(width(first) == fixedWidth + stepX, "a floating window without a resize border is resized too");
+  FloatingWindowFixture::ClearLeases();
+
   // `second` is no member now: it moves directly.
   FloatingWindowFixture::AppMove(second, f.workArea.left + 20, f.workArea.top + 20, 400, 300);
   const RECT unmanaged = frame(second);
@@ -1548,9 +1565,11 @@ static void RunArrowKeyCommandTests() {
             Placement::StepWindowDirectlyToward(second, secondMonitor, Direction::Down, false) ==
                 Placement::StepResult::Unchanged,
         "at the edge, its move changes nothing rather than failing, so it stays silent");
+  const LONG secondWidth = width(second);
   check(Placement::StepWindowDirectlyToward(second, secondMonitor, Direction::Right, true) ==
-            Placement::StepResult::Failed,
-        "resizing a fixed-size window fails");
+                Placement::StepResult::Done &&
+            width(second) == secondWidth + stepX,
+        "a window without a resize border is resized too");
 
 
   // Alt+Tab's list keeps its arrow keys. Arrow modifiers and the close key are
@@ -3737,6 +3756,91 @@ struct SlowLimitsWindow {
   }
 };
 
+// Lets the test windows apply what was asked of them, then hands MultiWM their
+// answers to "not on top" (Reconcile::NotOnTopLanded). A test window answers
+// WM_NULL at once (same thread), before it applies a queued "not on top"; an
+// app answers after. So answers are taken only once the thread checked its
+// messages, as the WM thread gets them from an app.
+static void TakeNotOnTopAnswers() {
+  CheckTestThreadMessages();
+  MSG msg;
+  while (PeekMessageW(&msg, nullptr, WM_APP_NOT_ON_TOP_ANSWERED, WM_APP_NOT_ON_TOP_ANSWERED, PM_REMOVE)) {
+    Reconcile::NotOnTopLanded(reinterpret_cast<HWND>(msg.lParam), msg.wParam);
+  }
+}
+
+// Keep Pinned Windows on Top: any visible window pinned to all desktops,
+// managed or not, is put on top once a pin may have changed or when a pass
+// looks at it, and made ordinary again once unpinned or with the setting off.
+// "On top" is asked without waiting (SWP_ASYNCWINDOWPOS): a test window on this
+// thread applies it when the thread checks its messages.
+static void RunKeepPinnedOnTopTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.CreateTestWindow(nullptr);
+  const GUID windowPin{0xC2DDEA68, 0x66F2, 0x4CF9, {0x82, 0x64, 0x1B, 0xFD, 0x00, 0xFB, 0xBB, 0xAC}};
+  auto topmost = [](HWND window) {
+    CheckTestThreadMessages();
+    return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+  };
+  auto afterPass = [](const std::vector<HWND>& dirty) {
+    TakeNotOnTopAnswers();
+    Reconcile::KeepPinnedWindowsOnTopAfterSettledPass(dirty);
+  };
+  auto pinChanged = [&] {
+    g_wm.ruleRuns.pinsChanged = true;
+    afterPass({});
+  };
+
+  check(!g_workspaces.IsTracked(hwnd), "MultiWM doesn't manage the window");
+  f.SetWindowDesktop(windowPin, hwnd);
+  pinChanged();
+  check(topmost(hwnd), "a pinned window MultiWM doesn't manage is put on top");
+  f.SetWindowDesktop(f.key.desktopId, hwnd);
+  pinChanged();
+  check(!topmost(hwnd), "and taken off the top once unpinned");
+
+  f.SetWindowDesktop(windowPin, hwnd);
+  afterPass({hwnd});
+  check(topmost(hwnd), "a pinned window a pass looks at is put on top");
+  g_settings.keepPinnedOnTop = false;
+  pinChanged();  // As after a settings reload.
+  check(!topmost(hwnd) && !g_wm.ruleRuns.onTop.contains(hwnd), "turning the setting off takes it off the top");
+
+  g_settings.keepPinnedOnTop = true;
+  SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // The app's own.
+  pinChanged();
+  f.SetWindowDesktop(f.key.desktopId, hwnd);
+  pinChanged();
+  check(topmost(hwnd), "an app's own on top stays after unpinning");
+  SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  CheckTestThreadMessages();
+
+  // Unpinned and pinned again before the app handles "not on top": the window
+  // still shows "on top", but "on top" is asked again and lands after it.
+  f.SetWindowDesktop(windowPin, hwnd);
+  pinChanged();
+  check(topmost(hwnd), "pinned again, it is on top");
+  f.SetWindowDesktop(f.key.desktopId, hwnd);
+  g_wm.ruleRuns.pinsChanged = true;
+  Reconcile::KeepPinnedWindowsOnTopAfterSettledPass({});  // "Not on top" waits.
+  f.SetWindowDesktop(windowPin, hwnd);
+  g_wm.ruleRuns.pinsChanged = true;
+  Reconcile::KeepPinnedWindowsOnTopAfterSettledPass({});
+  check(topmost(hwnd), "pinned again before the app catches up, it stays on top");
+  f.SetWindowDesktop(f.key.desktopId, hwnd);
+  pinChanged();
+  check(!topmost(hwnd), "and leaves the top once unpinned");
+  pinChanged();
+  check(!g_wm.ruleRuns.leavingTop.contains(hwnd), "a landed \"not on top\" is forgotten");
+  g_wm.ruleRuns.leavingTop[hwnd] = 2;
+  Reconcile::NotOnTopLanded(hwnd, 1);
+  check(g_wm.ruleRuns.leavingTop.contains(hwnd), "an answer to an older \"not on top\" leaves a later one waiting");
+  Reconcile::NotOnTopLanded(hwnd, 2);
+  check(!g_wm.ruleRuns.leavingTop.contains(hwnd), "and the answer to the latest one forgets it");
+  std::printf("Passed %u keep pinned on top checks.\n", check.passed);
+}
+
 // The window side of leased placements (Placement::g_windowPort) with a scripted
 // app behind it: a scripted window answers placements and size-limit queries as
 // told, at once, where a real app would need a paused thread and a timeout.
@@ -3864,6 +3968,29 @@ static void RunLeasedPlacementTests() {
         "a tile the app adjusts is retried");
   place(Kind::Floating, Answer::AdjustsTo);
   check(frameAt(windows[hwnd].adjustedFrame) && !lease(), "a floating window the app adjusts keeps the app's frame");
+
+  // A new window the companion already put where MultiWM places it: nothing
+  // moves, yet the first placement holds it, as the app may still move it.
+  for (const Kind kind : {Kind::Tiled, Kind::Floating}) {
+    f.Seed(kind == Kind::Floating ? TileLayout::Floating : TileLayout::Columns);
+    FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, target.left, target.top, Layout::RectWidth(target), Layout::RectHeight(target));
+    windows[hwnd].answer = Answer::Normally;
+    auto placeInPlace = [&] {
+      Workspace workspace = f.Load();
+      const Placement::ConstraintProbeRefresh limits = Placement::AskSizeLimits(workspace, hwnd);
+      const auto outcome = Placement::PlaceUnderLease(workspace, hwnd, {.target = target, .lease = kind, .limits = &limits});
+      g_workspaces.Save(f.key, workspace);
+      return outcome;
+    };
+    const auto first = placeInPlace();
+    check(!first.observation.placementIssued && lease() && lease()->kind == kind &&
+              EqualRect(&lease()->expectedRect, &target),
+          "a new window already where it goes is held there by its first placement");
+    FloatingWindowFixture::ClearLeases();
+    placeInPlace();
+    check(!lease(), "a later placement that moves nothing starts no lease");
+  }
 
   // Repairs count their attempts, back off while the app doesn't answer, and
   // never move the deadline.
@@ -4812,6 +4939,7 @@ static void RunFloatingPlacementTests() {
   g_settings.windowRules.clear();
   Reconcile::ApplyKeepOnTop(hwnd);
   check(!topmost(), "and undoes it once no rule matches");
+  TakeNotOnTopAnswers();
   SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   g_settings.windowRules = {onTop};
   Reconcile::ApplyKeepOnTop(hwnd);
@@ -5855,6 +5983,9 @@ static void RunWindowBorderTests() {
   const auto savedBorders = g_wm.borders;
   const bool savedEnabled = g_settings.borderColorsEnabled;
   g_settings.borderColorsEnabled = true;
+  auto snapshot = std::make_unique<CompanionAbi::SnapshotBody>();
+  CompanionSnapshot::BuildBody(GUID{}, snapshot.get());
+  check(snapshot->flags & CompanionAbi::kFlagBorderColors, "the snapshot advertises enabled border colors");
   g_wm.borders.focusedColor = focusedColor;
   g_wm.borders.pinnedColor = pinnedColor;
   g_wm.borders.unfocusedColor = unfocusedColor;
@@ -5873,6 +6004,10 @@ static void RunWindowBorderTests() {
              return reinterpret_cast<HWND>(answer.lParam) == hwnd && answer.wParam == asksLeft;
            }) == 1;
   };
+  // The window in front, as the checks below choose it. While none is, each
+  // foreground event is taken as it comes.
+  static HWND inFront = nullptr;
+  WindowBorders::g_foregroundWindow = [] { return inFront; };
   takeAnswers();
   WindowBorders::FollowFocus(window);
   check(g_wm.borders.colored.contains(window), "focusing a window colors its border");
@@ -5886,13 +6021,50 @@ static void RunWindowBorderTests() {
   g_wm.borders.colored.erase(tool);
   for (const MSG& answer : answers) WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answer.lParam), answer.wParam);
   check(g_wm.borders.colored.contains(tool), "an answer writes the window's color again");
+  check(!g_wm.timers.borders && g_wm.borders.pendingRewrites.empty(), "the first answers leave the border timer idle");
   answers = takeAnswers();
   check(answers.size() == 2 && answeredBy(answers, window, 0) && answeredBy(answers, tool, 0),
         "and asks each window once more");
-  for (const MSG& answer : answers) WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answer.lParam), answer.wParam);
+  WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answers.front().lParam), answers.front().wParam);
+  const UINT_PTR borderTimer = g_wm.timers.borders;
+  check(borderTimer && g_wm.borders.pendingRewrites.contains(reinterpret_cast<HWND>(answers.front().lParam)),
+        "the last answer arms a timer for the final border rewrite");
+  WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answers.back().lParam), answers.back().wParam);
+  check(g_wm.timers.borders == borderTimer && g_wm.borders.pendingRewrites.contains(window) &&
+            g_wm.borders.pendingRewrites.contains(tool),
+        "another last answer joins the pending border rewrites on the same timer");
   check(takeAnswers().empty(), "the second answer is the last");
+  g_wm.borders.colored.erase(window);
+  g_wm.borders.colored.erase(tool);
+  check(RuntimeLifecycle::DispatchActorTimer(borderTimer) && g_wm.borders.colored.contains(window) &&
+            g_wm.borders.colored.contains(tool) && g_wm.borders.pendingRewrites.empty() && !g_wm.timers.borders,
+        "the border timer rewrites both colors and clears the pending work");
+
+  // Alt+Tab's switcher, closing, sends its foreground event after the window
+  // it switched to has come to the front (traced): that window keeps focus.
+  inFront = window;
+  WindowBorders::FollowFocus(window);
+  WindowBorders::FollowFocus(tool);
+  check(g_wm.borders.focused == window, "a late foreground event leaves the focus color on the window in front");
+  // Handled while Windows reports no window in front, the late event is taken
+  // as it came; the final rewrite then finds the window really in front.
+  inFront = nullptr;
+  WindowBorders::FollowFocus(tool);
+  check(g_wm.borders.focused == tool, "with no window in front, a foreground event is taken as it came");
+  inFront = window;
+  takeAnswers();
+  WindowBorders::RewriteAnswered(tool, 0);
+  check(g_wm.timers.borders && RuntimeLifecycle::DispatchActorTimer(g_wm.timers.borders) &&
+            g_wm.borders.focused == window,
+        "the final rewrite moves the focus color to the window really in front");
+  check(takeAnswers().size() == 2, "and asks both windows to answer again, as a focus change does");
+  inFront = nullptr;
+  takeAnswers();
+
   WindowBorders::FollowFocus(window);
   g_settings.borderColorsEnabled = false;
+  CompanionSnapshot::BuildBody(GUID{}, snapshot.get());
+  check(!(snapshot->flags & CompanionAbi::kFlagBorderColors), "the snapshot clears the flag when border colors are off");
   WindowBorders::FollowFocus(tool);
   check(g_wm.borders.colored.contains(window), "with colors off, focus changes color nothing");
   WindowBorders::RefreshAll();
@@ -5903,6 +6075,14 @@ static void RunWindowBorderTests() {
   WindowBorders::RestoreAll();
   check(g_wm.borders.colored.empty(), "unloading gives back every border MultiWM colored");
 
+  WindowBorders::RewriteAnswered(window, 0);
+  const UINT_PTR timerBeforeReset = g_wm.timers.borders;
+  g_wm.ResetSession();
+  check(timerBeforeReset && !g_wm.timers.borders && g_wm.borders.pendingRewrites.empty() &&
+            !KillTimer(nullptr, timerBeforeReset),
+        "reset drops the pending border rewrites and cancels their timer");
+  WindowBorders::RestoreAll();
+  WindowBorders::g_foregroundWindow = [] { return GetForegroundWindow(); };
   g_settings.borderColorsEnabled = savedEnabled;
   g_wm.borders = savedBorders;
   takeAnswers();
@@ -6513,6 +6693,7 @@ int main() {
   RunHiddenArrivalTests();
   RunFloatingArrivalTests();
   RunPinnedWindowTests();
+  RunKeepPinnedOnTopTests();
   RunFloatingPlacementTests();
   RunOverflowDestinationProbeTests();
   RunOverflowDestinationFitTests();

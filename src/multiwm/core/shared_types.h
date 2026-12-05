@@ -260,6 +260,9 @@ constexpr UINT WM_APP_ACCENT_COLOR_CHANGED = WM_APP + 15;
 // lParam: a window that answered after a focus change; wParam: asks left
 // (WindowBorders::RewriteAfterAnswer).
 constexpr UINT WM_APP_BORDER_ANSWERED = WM_APP + 16;
+// lParam: a window that answered after MultiWM asked it to be ordinary, not
+// on top; wParam: that ask's number (Reconcile::NotOnTopLanded).
+constexpr UINT WM_APP_NOT_ON_TOP_ANSWERED = WM_APP + 17;
 enum class WmMessageDisposition {
   Handled,
   DispatchToWindows,
@@ -514,6 +517,7 @@ struct SettingsState {
   bool windowRulesWatchTitles = false;
   bool windowRulesWatchFocus = false;  // Some rule runs when a window is focused.
   bool windowRulesKeepOnTop = false;   // Some rule has the Keep on Top property.
+  bool keepPinnedOnTop = true;         // Windows pinned to all desktops stay on top.
   bool windowRulesLeaveKeysByTitle = false;  // Some Leave ... to App property matches a title.
   size_t automaticWindowLimit = 0;
   bool overflowCreateDesktop = false;

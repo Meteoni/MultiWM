@@ -116,18 +116,13 @@ static bool RefreshBodyLocked() {
       generation == g_reader.bodyGeneration && writerPid == g_reader.bodyWriterPid) {
     return true;
   }
-  if (!CompanionAbi::ReadConsistentBody(section, g_reader.body.get())) {
+  if (!CompanionAbi::ReadConsistentBody(section, g_reader.body.get(), &g_reader.bodyWriterPid)) {
     g_reader.bodyCurrent = false;
     return false;
   }
   RefreshRulesLocked(*g_reader.body);
-  // Remember which publish this copy is. If another write landed in between,
-  // use the copy for this check but don't trust it for the next one.
-  const uint64_t copied = g_reader.body->generation;
-  g_reader.bodyCurrent = CompanionAbi::ReadConsistentGeneration(section, &generation, &writerPid) &&
-                         generation == copied;
-  g_reader.bodyGeneration = copied;
-  g_reader.bodyWriterPid = writerPid;
+  g_reader.bodyCurrent = true;
+  g_reader.bodyGeneration = g_reader.body->generation;
   return true;
 }
 
@@ -223,6 +218,7 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
 struct WindowFacts {
   CompanionAbi::TrackedWindowHint entry{};
   bool restoreEntry = false;
+  uint16_t holdMs = 0;  // SnapshotBody::holdMs. A setting, not about the window: not compared.
 
   bool operator==(const WindowFacts& other) const {
     return restoreEntry == other.restoreEntry && std::memcmp(&entry, &other.entry, sizeof(entry)) == 0;
@@ -233,6 +229,7 @@ struct WindowFacts {
 static bool ReadWindowFacts(HWND hwnd, WindowFacts* out) {
   return ReadCurrentBody([&](const CompanionAbi::SnapshotBody& body) {
     *out = {};
+    out->holdMs = body.holdMs;
     if (const auto* window = FindTrackedWindow(body, hwnd)) out->entry = *window;
     const uint32_t windowValue = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd));
     const uint32_t restoreCount = std::min(body.restoreWindowCount, CompanionAbi::kMaxRestoreWindows);

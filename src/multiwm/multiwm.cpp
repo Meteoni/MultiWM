@@ -2,7 +2,7 @@
 // @id              multiwm
 // @name            MultiWM
 // @description     Lightweight, low-cortisol window manager with true per-virtual-desktop layouts. 
-// @version         1.17.0
+// @version         1.18.0
 // @author          meteoni
 // @github          https://github.com/Meteoni
 // @license         MIT
@@ -43,25 +43,16 @@ continuous polling.
 - **Monocle**: every window fills the screen.
 - **Dwindle**: each new window takes half of the previous window's space.
 - **BSP**: a new window splits a specified tile in half.
-  - Drag a window onto a tile's edge to split, or onto its center to swap. For two windows sharing a divider, a perpendicular edge rotates their split.
-  - Alt+, / . rotate the focused window's split counter-clockwise / clockwise.
+  - Drag a window onto a tile's edge to split, or onto its center to swap. For two windows sharing a divider, a perpendicular edge rotates their split and a parallel edge swaps them.
 
 ## Getting Started
-Move a tiled window to **float it** or **swap it with the window underneath**. In BSP, drop near an edge to split the target tile or in the center to swap. Windows sharing a divider swap on center and parallel edge drops, and rotate on perpendicular edge drops. The preview fills the destination of the dragged window and outlines the destination of the other window.
+Drag a tiled window to **float it** or **swap it with the window underneath**. The preview fills the destination of the dragged window and outlines the destination of the other window.
 
-By default, hotkeys are available for tiling (Alt+T), pausing a workspace (Alt+P), changing layouts (Alt+L), setting the master window (Alt+M),
-moving windows through the logical order (Alt+, / .; in BSP, rotating the focused split), resizing the focused window (Alt+= / - / 0),
-floating a window (Alt+F), and switching between Automatic and Manual management (Alt+R).
-If another program already uses one of these shortcuts, a toast names it. A hotkey that can't act,
-such as promoting the first window, says why in a toast.
+Hotkeys tile, pause and float windows, change layouts, and move and resize the focused window. They are listed under **Hotkeys** at the end.
 
-In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts the windows
-back where they were and dims the tray icon until you tile again.
+In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts the windows back where they were and dims the tray icon until you tile again.
 
-Turn on **Arrow Key Shortcuts** under Hotkeys to focus (Alt+Arrow), move (Alt+Shift+Arrow) and resize (Alt+Shift+Win+Arrow)
-windows by where they are on screen, tiled or floating. They are off by default because Alt+Left and Alt+Right are Back and Forward in browsers.
-
-MultiWM colors the focused window's border, and the borders of windows pinned to all desktops in a second color. Choose the colors, or turn this off, under Appearance > **Border Color**.
+MultiWM colors the focused window's border, and the borders of windows pinned to all desktops in a second color. Choose the colors, or turn this off, under Appearance > **Border Color**. With the companion installed, apps can't replace these colors.
 
 A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
 
@@ -73,6 +64,27 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 - [Virtual Desktop Helper by u2x1](https://windhawk.net/mods/virtual-desktop-helper)
 - [Taskbar Desktop Indicator by Simon Benedict](https://windhawk.net/mods/taskbar-desktop-indicator)
 - [GNOME-like dynamic virtual desktops by Giggig](https://windhawk.net/mods/gnome-dynamic-desktops)
+
+## Hotkeys
+
+| Hotkey | Action |
+|---|---|
+| Alt+T | Tile the workspace |
+| Alt+P | Pause or resume tiling on this workspace |
+| Alt+L | Change layout |
+| Alt+M | Make the focused window the master |
+| Alt+, / Alt+. | Move the focused window back / forward in the order (BSP: rotate its split counter-clockwise / clockwise) |
+| Alt+= / Alt+- | Grow / shrink the focused window |
+| Alt+0 | Reset its size |
+| Alt+F | Float the focused window |
+| Alt+R | Switch between Automatic and Manual mode |
+| Alt+Arrow | Move focus |
+| Alt+Shift+Arrow | Move the focused window |
+| Alt+Shift+Win+Arrow | Resize the focused window |
+
+The arrow-key hotkeys are off by default. Turn on **Arrow Key Shortcuts** under Hotkeys to use them.
+
+If another program already uses one of these shortcuts, a toast names it.
 
 */
 // ==/WindhawkModReadme==
@@ -439,6 +451,9 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
   - FloatingDefaultSize: "960, 640"
     $name: Floating Default Size (DPI-scaled pixels)
     $description: Size of a window the first time it floats. Enter width, height (100-4000).
+  - KeepPinnedOnTop: true
+    $name: Keep Pinned Windows on Top
+    $description: Windows pinned to all desktops stay above other windows.
   $name: Window Behavior
 
 - rules:

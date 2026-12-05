@@ -192,22 +192,20 @@ static void RefreshAll() {
 
 // --- Writing again once the app has handled its focus change -----------------
 //
-// An app may set its own border color as it activates or deactivates, after
-// MultiWM's write, and keep it. The accent-border mod stops such writes from
-// inside the app, which MultiWM's process can't. Instead, after a focus change
-// each of the two windows gets a WM_NULL through SendMessageCallback (as
-// Placement::WatchForAnswer does). The app answers it only after handling the
-// activation messages sent before it, however long that takes, and then its
-// color is written again. A second WM_NULL is answered on the app's next turn
-// through its messages, so a color it set from a message it posted itself is
-// written over too. An answer that comes late is harmless: Refresh writes the
-// color for focus as it is then. The callback can run inside any message
-// retrieval on this thread, so it only posts WM_APP_BORDER_ANSWERED; Refresh,
-// which asks Explorer about pins, runs from the WM thread's own loop.
+// Each window gets a WM_NULL through SendMessageCallback (as
+// Placement::WatchForAnswer does). The answers cover work the app does while
+// handling its activation messages, however long that takes. Posted work
+// (Electron's border write, for example) can run after both asks. The last
+// answer schedules a final write on a shared 50 ms timer, as in GlazeWM.
+// The companion, when installed, blocks apps' own writes while colors are on.
+// Refresh uses current focus, so late answers are harmless. The callback can
+// run inside any message retrieval, so it only posts WM_APP_BORDER_ANSWERED;
+// Refresh, which asks Explorer about pins, runs from the WM thread's own loop.
 
 // How many times, after a focus change, a window is asked to answer and its
 // color is written again.
 constexpr ULONG_PTR kAnswerRewrites = 2;
+constexpr UINT kLateRewriteDelayMs = 50;
 
 static VOID CALLBACK OnBorderAnswer(HWND hwnd, UINT, ULONG_PTR asksLeft, LRESULT) {
   PostThreadMessageW(GetCurrentThreadId(), WM_APP_BORDER_ANSWERED, asksLeft, reinterpret_cast<LPARAM>(hwnd));
@@ -218,17 +216,45 @@ static void RewriteAfterAnswer(HWND hwnd, ULONG_PTR asks) {
   if (hwnd && asks) SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnBorderAnswer, asks - 1);
 }
 
-// WM_APP_BORDER_ANSWERED: `hwnd` answered; writes its color and asks again if
-// an ask is left.
+// WM_APP_BORDER_ANSWERED: writes the color and either asks again or queues the
+// final rewrite. Answers received while the timer is armed share its wakeup.
 static void RewriteAnswered(HWND hwnd, ULONG_PTR asksLeft) {
   Refresh(hwnd);
-  RewriteAfterAnswer(hwnd, asksLeft);
+  if (asksLeft) {
+    RewriteAfterAnswer(hwnd, asksLeft);
+  } else if (IsWindow(hwnd)) {
+    if (!g_wm.timers.borders) g_wm.timers.borders = SetTimer(nullptr, 0, kLateRewriteDelayMs, nullptr);
+    if (g_wm.timers.borders) g_wm.borders.pendingRewrites.insert(hwnd);
+  }
+}
+
+// The window in front: GetForegroundWindow in production. Tests choose it, as
+// theirs is whatever window is in front on the machine running them.
+static HWND (*g_foregroundWindow)() = [] { return GetForegroundWindow(); };
+
+// The window that has focus, told that `hwnd` came to the front: the window in
+// front now (a ghost's hung window for a ghost), or `hwnd` while Windows
+// reports none, as it does for a moment during a switch. Nothing while
+// MultiWM's own window is in front: those never take the focus color.
+static std::optional<HWND> WindowInFront(HWND hwnd) {
+  const HWND now = g_foregroundWindow();
+  if (!now || now == hwnd) return hwnd;
+  const HWND hung = Platform::Windows::HungWindowOfGhost(now);
+  if (hung == hwnd) return hwnd;
+  if (Platform::WindowEvents::IsOwnWindow(now)) return std::nullopt;
+  return hung ? hung : now;
 }
 
 // Moves the focused color from the window that had focus to `hwnd`, and writes
-// both again once each app has handled the change.
+// both again once each app has handled the change. A foreground event can come
+// after a later change: Alt+Tab's switcher, closing, sends one after the
+// window it switched to has come to the front, and none follows for that
+// window (traced). So the window in front now is followed, not the event's.
 static void FollowFocus(HWND hwnd) {
   if (!g_settings.borderColorsEnabled) return;
+  const std::optional<HWND> inFront = WindowInFront(hwnd);
+  if (!inFront) return;
+  hwnd = *inFront;
   const HWND previous = std::exchange(g_wm.borders.focused, hwnd);
   if (previous != hwnd) {
     Refresh(previous);
@@ -236,6 +262,19 @@ static void FollowFocus(HWND hwnd) {
   }
   Refresh(hwnd);
   RewriteAfterAnswer(hwnd, kAnswerRewrites);
+}
+
+// The final rewrite. Also a safety net: a foreground event handled while
+// Windows reported no window in front was taken as it came (WindowInFront),
+// so focus moves now if another window turned out to be in front.
+static void ProcessBorderRewriteTimer() {
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
+  const auto pending = std::exchange(g_wm.borders.pendingRewrites, {});
+  const HWND focused = g_wm.borders.focused;
+  if (const std::optional<HWND> inFront = WindowInFront(focused); inFront && *inFront != focused) {
+    FollowFocus(focused);
+  }
+  for (HWND hwnd : pending) Refresh(hwnd);
 }
 
 // After a settled pass: every window when a pin may have changed, else the

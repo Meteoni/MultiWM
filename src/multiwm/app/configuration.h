@@ -999,6 +999,7 @@ void LoadSettings() {
       ? MouseMoveBehavior::Swap : MouseMoveBehavior::Float;
   g_settings.bspSplitEdgePercent =
       ReadBoundedIntSetting(L"windowBehavior.BspSplitEdgePercent", L"BSP Split Edge Size", 0, 50, 25);
+  g_settings.keepPinnedOnTop = Wh_GetIntSetting(L"windowBehavior.KeepPinnedOnTop") != 0;
   g_settings.dragPreviewFillOpacity =
       ReadBoundedIntSetting(L"appearance.DragPreview.FillOpacity", L"Drag Preview Fill Opacity", 0, 100, 25);
   g_settings.dragPreviewOutlineOpacity =

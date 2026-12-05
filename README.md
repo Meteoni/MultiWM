@@ -63,33 +63,13 @@ glossary, and testing.
 - Monocle
 
 ## Getting Started
-Move a tiled window to **float it** or **swap it with the window underneath**. In BSP, drop near an edge to split the target tile in that direction, or in the center to swap. Adaptive dividers can make room as long as the dragged pane overlaps the requested edge of the original tile. The preview fills the destination of the dragged window and outlines the destination of the other window. App icons identify each destination, and App Icon Size controls their size. When a drop would snap the dragged window back, both shapes mark its original tile. Adjust **BSP Split Edge Size** under Window Behavior and customize the hint under **Appearance > Drag Preview** in Windhawk. With edge zones enabled, windows sharing a divider rotate the split on perpendicular edge drops. The rest of the tile swaps them. Each window carries its saved share.
+Drag a tiled window to **float it** or **swap it with the window underneath**. In BSP, drop near an edge to split the target tile in that direction, or in the center to swap. Adaptive dividers can make room as long as the dragged pane overlaps the requested edge of the original tile. The preview fills the destination of the dragged window and outlines the destination of the other window. App icons identify each destination, and App Icon Size controls their size. When a drop would snap the dragged window back, both shapes mark its original tile. Adjust **BSP Split Edge Size** under Window Behavior and customize the hint under **Appearance > Drag Preview** in Windhawk. With edge zones enabled, windows sharing a divider rotate the split on perpendicular edge drops. The rest of the tile swaps them. Each window carries its saved share.
 
-By default, hotkeys are available for tiling (Alt+T), pausing a workspace (Alt+P), changing layouts (Alt+L), setting the master window (Alt+M),
-moving windows through the logical order (Alt+, / .; in BSP, rotating the focused split counter-clockwise / clockwise), resizing the focused window (Alt+= / - / 0), floating a
-window (Alt+F), and switching between Automatic and Manual management (Alt+R). If another program already uses
-one of these shortcuts, a toast names it; choose a different key or modifier in the hotkey settings. Closing the
-focused window, as Alt+F4 does, is off until you choose a key for **Close Focused Window**.
+Hotkeys tile, pause and float windows, change layouts, and move and resize the focused window. See [Hotkeys](#hotkeys) for the full list.
 
-Alt+P pauses tiling on the current workspace. You can move windows freely, and in Automatic mode new windows
-are centered as in the Floating layout. The tray icon shows the layout dimmed. Alt+P again resumes tiling with
-the remembered order and sizes. The next pause puts each window back where you left it, so Alt+P switches between
-the tiles and your own arrangement. The first pause leaves windows where they are. In Manual mode, it restores
-their positions from before Alt+T tiled them. While paused or in the Floating layout, Alt+F leaves a window where
-it is and marks it to stay floating when tiling resumes. On a tiled window, Alt+F in Manual mode puts it back
-where it was before Alt+T tiled it; in Automatic mode it centers the window.
+Alt+P pauses tiling on the current workspace. You can move windows freely, and in Automatic mode new windows are centered as in the Floating layout. The tray icon shows the layout dimmed. Alt+P again resumes tiling with the remembered order and sizes. The next pause puts each window back where you left it, so Alt+P switches between the tiles and your own arrangement. The first pause leaves windows where they are. In Manual mode, it restores their positions from before Alt+T tiled them. While paused or in the Floating layout, Alt+F leaves a window where it is and marks it to stay floating when tiling resumes. On a tiled window, Alt+F in Manual mode puts it back where it was before Alt+T tiled it; in Automatic mode it centers the window.
 
-In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts
-the windows back where they were, and the tray icon shows the layout dimmed. The next Alt+T tiles them again in that
-layout; changing layout (Alt+L or the tray menu) also tiles them, in the layout you pick.
-
-Turn on **Arrow Key Shortcuts** under Hotkeys to focus (Alt+Arrow), move (Alt+Shift+Arrow) and resize
-(Alt+Shift+Win+Arrow) windows by where they are on screen. They work the same on tiled and floating windows.
-Focus goes to the nearest window that way, on any monitor. A tiled window swaps with its neighbor; a floating
-one moves by one step. Right and Down make a window bigger; Left and Up make it smaller. In Monocle, focus and
-move step through the windows in order. They are off by default because Alt+Left and Alt+Right are Back and
-Forward in browsers. To leave them to one app, such as a browser, give a window rule the **Leave Arrow Keys to App**
-property; **Leave Close Key to App** does the same for Close Focused Window.
+In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts the windows back where they were, and the tray icon shows the layout dimmed. The next Alt+T tiles them again in that layout; changing layout (Alt+L or the tray menu) also tiles them, in the layout you pick.
 
 MultiWM colors window borders: the focused window's in your accent color, and windows pinned to all desktops in a
 second color, even while they have focus. Other windows' borders are black, or Windows' inactive accent color
@@ -99,6 +79,7 @@ Leave a color blank and MultiWM picks it: the second is the first with its hue t
 derives a second accent, so the two look related yet differ (blue gives purple). Windows draws these borders, so a color moves and closes with
 its window. Turn off other mods that color borders, such as Windows 11 Accent Window Border, as both would write the
 same border. Windows may refuse an elevated window's border unless MultiWM runs in `windhawk-mod-uiaccess.exe`.
+With the companion installed, apps can't replace these colors.
 
 A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
 
@@ -119,8 +100,8 @@ follow the configured destination insertion position, including after focus.
 A new window the companion moves onto its tile keeps the frame the app asked for
 on the window, so floating it later (Alt+F, a drag, the Floating layout) still uses
 the app's own size rather than the tile.
-Both mods must use snapshot ABI major 7: update MultiWM to 1.17.0 and Companion to
-0.4.0 together. Older major versions give no companion hints.
+Both mods must use snapshot ABI major 8: update MultiWM to 1.18.0 and Companion to
+0.5.0 together. Older major versions give no companion hints.
 
 Build the companion separately; WHAM produces
 `output/companion/multiwm-companion.wh.cpp`. The companion requires a running
@@ -136,3 +117,26 @@ and the remaining live-check checklist.
 - [Virtual Desktop Helper by u2x1](https://windhawk.net/mods/virtual-desktop-helper)
 - [Taskbar Desktop Indicator by Simon Benedict](https://windhawk.net/mods/taskbar-desktop-indicator)
 - [GNOME-like dynamic virtual desktops by Giggig](https://windhawk.net/mods/gnome-dynamic-desktops)
+
+## Hotkeys
+
+| Hotkey | Action |
+|---|---|
+| Alt+T | Tile the workspace |
+| Alt+P | Pause or resume tiling on this workspace |
+| Alt+L | Change layout |
+| Alt+M | Make the focused window the master |
+| Alt+, / Alt+. | Move the focused window back / forward in the order (BSP: rotate its split counter-clockwise / clockwise) |
+| Alt+= / Alt+- | Grow / shrink the focused window |
+| Alt+0 | Reset its size |
+| Alt+F | Float the focused window |
+| Alt+R | Switch between Automatic and Manual mode |
+| Alt+Arrow | Move focus |
+| Alt+Shift+Arrow | Move the focused window: a tiled window swaps with its neighbor; a floating one moves by one step |
+| Alt+Shift+Win+Arrow | Resize the focused window: Right and Down make it bigger; Left and Up make it smaller |
+
+The arrow-key hotkeys are off by default. Turn on **Arrow Key Shortcuts** under Hotkeys to use them. A window rule with **Leave Arrow Keys to App** leaves them to that app.
+
+If another program already uses one of these shortcuts, a toast names it.
+
+**Close Focused Window** (as Alt+F4) has no key until you choose one. **Leave Close Key to App** leaves it to an app.

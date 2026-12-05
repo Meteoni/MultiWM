@@ -377,6 +377,7 @@ struct WmRuntime {
     UINT_PTR conformance = 0;     // Next conformance-lease repair or deadline.
     UINT_PTR titleChanges = 0;    // Handles a batch of title changes (ReconcileDelayMs).
     UINT_PTR taskSwitcher = 0;    // Re-checks the task switcher while arrow keys are paused.
+    UINT_PTR borders = 0;         // Writes border colors again after the apps answer.
   } timers;
 
   // Work collected from window events, processed by the settled lifecycle pass.
@@ -438,7 +439,15 @@ struct WmRuntime {
     // Windows MultiWM made always-on-top for a Keep on Top property; only
     // these does it make ordinary again.
     std::unordered_set<HWND> onTop;
+    // Windows MultiWM asked to be ordinary whose app hasn't answered since:
+    // the ask may be waiting in a busy app's queue. Each with the number of
+    // its latest ask, so an answer to an older one is ignored.
+    std::unordered_map<HWND, ULONG_PTR> leavingTop;
+    ULONG_PTR notOnTopAsks = 0;  // Numbers the asks in leavingTop.
     bool onTopChecked = false;  // Every managed window checked this session.
+    // A pin may have changed, or the session just started: every window is
+    // checked for Keep Pinned Windows on Top after the next settled pass.
+    bool pinsChanged = true;
     // Unmanaged windows whose title changed, and whether MultiWM could manage
     // each then: a later change looks again only if that becomes true. When
     // true at admission, its title-change actions run then.
@@ -460,6 +469,7 @@ struct WmRuntime {
       discovered.erase(hwnd);
       ran.erase(hwnd);
       onTop.erase(hwnd);
+      leavingTop.erase(hwnd);
       titleManageable.erase(hwnd);
       managedBeforeReload.erase(hwnd);
       pendingEvents.erase(hwnd);
@@ -492,6 +502,7 @@ struct WmRuntime {
   // window is forgotten.
   struct Borders {
     std::unordered_set<HWND> colored;  // Given a color by MultiWM.
+    std::unordered_set<HWND> pendingRewrites;  // Answered and waiting for a final rewrite.
     HWND focused = nullptr;            // The foreground window, as last told.
     COLORREF focusedColor = 0;         // The colors in use, set by WindowBorders::RefreshAll.
     COLORREF pinnedColor = 0;
@@ -538,7 +549,7 @@ struct WmRuntime {
   void ResetSession() {
     for (UINT_PTR* timer : {&timers.lifecycle, &timers.discoveryRetry, &timers.overflow,
                             &timers.maintenance, &timers.conformance, &timers.titleChanges,
-                            &timers.taskSwitcher}) {
+                            &timers.taskSwitcher, &timers.borders}) {
       RuntimeLifecycle::CancelActorTimer(*timer);
     }
     lifecycle = {};
@@ -549,6 +560,8 @@ struct WmRuntime {
     ghosts.clear();
     ruleRuns.RediscoverAfterReload();
     ruleRuns.onTopChecked = false;
+    ruleRuns.pinsChanged = true;
+    borders.pendingRewrites.clear();
     borders.focused = nullptr;
     borders.pinsChanged = false;
     arrowHotkeysPaused = false;

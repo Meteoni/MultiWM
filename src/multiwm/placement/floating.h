@@ -325,13 +325,14 @@ using FloatingStepPlanner = std::function<std::optional<RECT>(
 enum class StepResult { Done, Unchanged, Failed };
 
 // Places a member of `workspace` sized as a floating window where `plan` says.
-// Failed when it can't be moved (or `resizes` and resized). A step the app
-// didn't answer, or refused, is Done: the window remembers the step's frame and
-// a lease retries it, as for any other floating placement.
+// Failed when it can't be moved. One without a resize border is resized too:
+// the step is the user's, and it stays within the window's size limits. A step
+// the app didn't answer, or refused, is Done: the window remembers the step's
+// frame and a lease retries it, as for any other floating placement.
 static StepResult StepFloatingWindow(
     const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd, bool resizes, const FloatingStepPlanner& plan) {
   const WindowRecord* record = workspace.Find(hwnd);
-  if (!record || !record->canMove || (resizes && !record->canResize) || !IsWindow(hwnd) ||
+  if (!record || !record->canMove || !IsWindow(hwnd) ||
       Platform::Windows::GhostWindowOf(hwnd) ||
       Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) {
     return StepResult::Failed;
@@ -362,7 +363,7 @@ static StepResult StepFloatingWindow(
   return StepResult::Done;
 }
 
-// False when it can't be resized, or nothing changed.
+// False when it can't be placed, or nothing changed.
 static bool StepFloatingWindowSize(
     const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd, int direction) {
   return StepFloatingWindow(key, workspace, hwnd, true, [direction](const RECT& current, const auto& metrics,
@@ -381,12 +382,13 @@ static StepResult StepFloatingWindowToward(
 }
 
 // Places a window outside any workspace where `plan` says, on `monitor`'s work
-// area. Failed when it can't be moved (or `resizes` and resized).
+// area. Failed when it can't be moved; one without a resize border is resized
+// too (StepFloatingWindow).
 static StepResult StepWindowDirectly(HWND hwnd, HMONITOR monitor, bool resizes, const FloatingStepPlanner& plan) {
   const WindowRecord window = Platform::Windows::MakeWindowRecord(hwnd);
   Platform::Monitors::WorkspaceMetrics metrics;
   RECT current{};
-  if (!window.canMove || (resizes && !window.canResize) || Platform::Windows::GhostWindowOf(hwnd) ||
+  if (!window.canMove || Platform::Windows::GhostWindowOf(hwnd) ||
       !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics) ||
       !Platform::Windows::GetWindowFrameRect(hwnd, &current)) {
     return StepResult::Failed;

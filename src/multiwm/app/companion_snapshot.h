@@ -251,6 +251,8 @@ static void BuildBody(const GUID& desktop, CompanionAbi::SnapshotBody* body) {
   std::memset(body, 0, sizeof(*body));
   body->desktopId = desktop;
   body->flags = CompanionAbi::kFlagRunning;
+  if (g_settings.borderColorsEnabled) body->flags |= CompanionAbi::kFlagBorderColors;
+  body->holdMs = static_cast<uint16_t>(std::min<UINT>(g_settings.conformanceLeaseMs, UINT16_MAX));
   if (RuntimeLifecycle::IsAutomaticMode()) {
     body->flags |= CompanionAbi::kFlagAutomaticMode;
     if (!Placement::AutomaticOverflowRoutes()) body->flags |= CompanionAbi::kFlagOverflowCentersFloat;
