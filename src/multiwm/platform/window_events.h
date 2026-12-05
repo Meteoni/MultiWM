@@ -129,7 +129,6 @@ static void OnWindowDestroyed(HWND hwnd, bool tracked) {
   g_wm.ruleRuns.Forget(hwnd);
   g_wm.borders.colored.erase(hwnd);
   if (g_wm.borders.focused == hwnd) g_wm.borders.focused = nullptr;
-  if (g_wm.borders.unfocused == hwnd) g_wm.borders.unfocused = nullptr;
   std::erase(g_wm.lifecycle.titleChanges, hwnd);
   Platform::Windows::ForgetWindowProcessName(hwnd);
   const bool routingKnown = g_wm.routing.evaluated.erase(hwnd) != 0;

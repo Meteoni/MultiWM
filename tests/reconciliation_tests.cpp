@@ -5858,19 +5858,39 @@ static void RunWindowBorderTests() {
   g_wm.borders.focusedColor = focusedColor;
   g_wm.borders.pinnedColor = pinnedColor;
   g_wm.borders.unfocusedColor = unfocusedColor;
+  // The test windows are this thread's, so each WM_NULL is answered at once and
+  // its answer is posted here, where the WM thread's loop would take it.
+  auto takeAnswers = [] {
+    std::vector<MSG> answers;
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, WM_APP_BORDER_ANSWERED, WM_APP_BORDER_ANSWERED, PM_REMOVE)) {
+      answers.push_back(msg);
+    }
+    return answers;
+  };
+  auto answeredBy = [](const std::vector<MSG>& answers, HWND hwnd, WPARAM asksLeft) {
+    return std::ranges::count_if(answers, [&](const MSG& answer) {
+             return reinterpret_cast<HWND>(answer.lParam) == hwnd && answer.wParam == asksLeft;
+           }) == 1;
+  };
+  takeAnswers();
   WindowBorders::FollowFocus(window);
   check(g_wm.borders.colored.contains(window), "focusing a window colors its border");
+  takeAnswers();
   WindowBorders::FollowFocus(tool);
   check(g_wm.borders.colored.contains(window) && g_wm.borders.colored.contains(tool),
         "focus moving on keeps a color on it (the unfocused one), and colors the tool window");
-  check(g_wm.borders.unfocused == window && g_wm.borders.rewrites == 2 && g_wm.timers.borders,
-        "and both are written again later");
-  WindowBorders::RewriteAfterFocus();
-  check(g_wm.borders.rewrites == 1 && g_wm.timers.borders && g_wm.borders.colored.contains(tool) &&
-            g_wm.borders.colored.contains(window),
-        "the first rewrite keeps the colors and arms the second");
-  WindowBorders::RewriteAfterFocus();
-  check(g_wm.borders.rewrites == 0 && !g_wm.timers.borders, "and the second is the last");
+  std::vector<MSG> answers = takeAnswers();
+  check(answers.size() == 2 && answeredBy(answers, window, 1) && answeredBy(answers, tool, 1),
+        "both windows are asked to answer, with a second ask left");
+  g_wm.borders.colored.erase(tool);
+  for (const MSG& answer : answers) WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answer.lParam), answer.wParam);
+  check(g_wm.borders.colored.contains(tool), "an answer writes the window's color again");
+  answers = takeAnswers();
+  check(answers.size() == 2 && answeredBy(answers, window, 0) && answeredBy(answers, tool, 0),
+        "and asks each window once more");
+  for (const MSG& answer : answers) WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answer.lParam), answer.wParam);
+  check(takeAnswers().empty(), "the second answer is the last");
   WindowBorders::FollowFocus(window);
   g_settings.borderColorsEnabled = false;
   WindowBorders::FollowFocus(tool);
@@ -5885,7 +5905,7 @@ static void RunWindowBorderTests() {
 
   g_settings.borderColorsEnabled = savedEnabled;
   g_wm.borders = savedBorders;
-  RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
+  takeAnswers();
   DestroyWindow(popup);
   DestroyWindow(tool);
   DestroyWindow(window);

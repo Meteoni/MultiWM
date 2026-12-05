@@ -289,7 +289,6 @@ static bool DispatchActorTimer(UINT_PTR timerId) {
       {g_wm.timers.conformance, Placement::ProcessConformanceTimer},
       {g_wm.timers.titleChanges, Reconcile::ProcessTitleChangeTimer},
       {g_wm.timers.taskSwitcher, [] { FollowForegroundKeys(); }},
-      {g_wm.timers.borders, WindowBorders::RewriteAfterFocus},
   };
   for (const auto& timer : actorTimers) {
     if (timer.id && timer.id == timerId) {
@@ -418,6 +417,9 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
 
     case WM_APP_ACCENT_COLOR_CHANGED:
       WindowBorders::RefreshAll();
+      return WmMessageDisposition::Handled;
+    case WM_APP_BORDER_ANSWERED:
+      WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(msg.lParam), msg.wParam);
       return WmMessageDisposition::Handled;
     case WM_TIMER:
       // Actor timers are created with SetTimer(nullptr, ...). A window timer can

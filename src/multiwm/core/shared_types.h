@@ -257,6 +257,9 @@ constexpr UINT WM_APP_PAUSE_WORKSPACE = WM_APP + 13;  // wParam: the HMONITOR.
 constexpr UINT WM_APP_WINDOW_ANSWERED = WM_APP + 14;
 // Windows' accent color changed: window borders are colored again.
 constexpr UINT WM_APP_ACCENT_COLOR_CHANGED = WM_APP + 15;
+// lParam: a window that answered after a focus change; wParam: asks left
+// (WindowBorders::RewriteAfterAnswer).
+constexpr UINT WM_APP_BORDER_ANSWERED = WM_APP + 16;
 enum class WmMessageDisposition {
   Handled,
   DispatchToWindows,

@@ -190,46 +190,52 @@ static void RefreshAll() {
   for (HWND hwnd : windows) Refresh(hwnd);
 }
 
-// When, after a focus change, the two windows' colors are written again. An
-// app may set its own border color as it activates or deactivates, after
+// --- Writing again once the app has handled its focus change -----------------
+//
+// An app may set its own border color as it activates or deactivates, after
 // MultiWM's write, and keep it. The accent-border mod stops such writes from
-// inside the app, which MultiWM's process can't; GlazeWM writes again once,
-// after 50 ms. Apps that handle activation late (WebView2, Avalonia) get a
-// second write. In ms from the focus change.
-constexpr UINT kRewriteDelaysMs[] = {50, 250};
+// inside the app, which MultiWM's process can't. Instead, after a focus change
+// each of the two windows gets a WM_NULL through SendMessageCallback (as
+// Placement::WatchForAnswer does). The app answers it only after handling the
+// activation messages sent before it, however long that takes, and then its
+// color is written again. A second WM_NULL is answered on the app's next turn
+// through its messages, so a color it set from a message it posted itself is
+// written over too. An answer that comes late is harmless: Refresh writes the
+// color for focus as it is then. The callback can run inside any message
+// retrieval on this thread, so it only posts WM_APP_BORDER_ANSWERED; Refresh,
+// which asks Explorer about pins, runs from the WM thread's own loop.
 
-// Arms the timer for the next rewrite, if one is left.
-static void ArmRewrite() {
-  RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
-  if (!g_wm.borders.rewrites) return;
-  const size_t next = std::size(kRewriteDelaysMs) - g_wm.borders.rewrites;
-  const UINT after = kRewriteDelaysMs[next] - (next ? kRewriteDelaysMs[next - 1] : 0);
-  g_wm.timers.borders = SetTimer(nullptr, 0, after, nullptr);
+// How many times, after a focus change, a window is asked to answer and its
+// color is written again.
+constexpr ULONG_PTR kAnswerRewrites = 2;
+
+static VOID CALLBACK OnBorderAnswer(HWND hwnd, UINT, ULONG_PTR asksLeft, LRESULT) {
+  PostThreadMessageW(GetCurrentThreadId(), WM_APP_BORDER_ANSWERED, asksLeft, reinterpret_cast<LPARAM>(hwnd));
 }
 
-// The rewrite timer: the focused window and the one that lost focus get their
-// colors again.
-static void RewriteAfterFocus() {
-  RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
-  if (!g_wm.borders.rewrites) return;
-  --g_wm.borders.rewrites;
-  Refresh(g_wm.borders.unfocused);
-  Refresh(g_wm.borders.focused);
-  ArmRewrite();
+// Asks `hwnd` to answer, `asks` times in turn; each answer writes its color again.
+static void RewriteAfterAnswer(HWND hwnd, ULONG_PTR asks) {
+  if (hwnd && asks) SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnBorderAnswer, asks - 1);
+}
+
+// WM_APP_BORDER_ANSWERED: `hwnd` answered; writes its color and asks again if
+// an ask is left.
+static void RewriteAnswered(HWND hwnd, ULONG_PTR asksLeft) {
+  Refresh(hwnd);
+  RewriteAfterAnswer(hwnd, asksLeft);
 }
 
 // Moves the focused color from the window that had focus to `hwnd`, and writes
-// both again shortly after (kRewriteDelaysMs).
+// both again once each app has handled the change.
 static void FollowFocus(HWND hwnd) {
   if (!g_settings.borderColorsEnabled) return;
   const HWND previous = std::exchange(g_wm.borders.focused, hwnd);
   if (previous != hwnd) {
-    g_wm.borders.unfocused = previous;
     Refresh(previous);
+    RewriteAfterAnswer(previous, kAnswerRewrites);
   }
   Refresh(hwnd);
-  g_wm.borders.rewrites = static_cast<unsigned>(std::size(kRewriteDelaysMs));
-  ArmRewrite();
+  RewriteAfterAnswer(hwnd, kAnswerRewrites);
 }
 
 // After a settled pass: every window when a pin may have changed, else the
