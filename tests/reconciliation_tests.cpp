@@ -5828,13 +5828,14 @@ static void RunWindowBorderTests() {
           "a grey focused color gives an amber pinned color");
   }
 
-  const COLORREF focusedColor = RGB(1, 2, 3), pinnedColor = RGB(4, 5, 6);
-  check(WindowBorders::ChooseColor(true, true, focusedColor, pinnedColor) == pinnedColor &&
-            WindowBorders::ChooseColor(true, false, focusedColor, pinnedColor) == pinnedColor,
+  const COLORREF focusedColor = RGB(1, 2, 3), pinnedColor = RGB(4, 5, 6), unfocusedColor = RGB(7, 8, 9);
+  check(WindowBorders::ChooseColor(true, true, focusedColor, pinnedColor, unfocusedColor) == pinnedColor &&
+            WindowBorders::ChooseColor(true, false, focusedColor, pinnedColor, unfocusedColor) == pinnedColor,
         "a pinned window shows the pinned color, focused or not");
-  check(WindowBorders::ChooseColor(false, true, focusedColor, pinnedColor) == focusedColor,
+  check(WindowBorders::ChooseColor(false, true, focusedColor, pinnedColor, unfocusedColor) == focusedColor,
         "the focused window shows the focused color");
-  check(!WindowBorders::ChooseColor(false, false, focusedColor, pinnedColor), "any other window keeps Windows' border");
+  check(WindowBorders::ChooseColor(false, false, focusedColor, pinnedColor, unfocusedColor) == unfocusedColor,
+        "any other window shows the unfocused color");
 
   // A cloaked window, so the desktop running the tests doesn't change.
   const HWND window = CreateWindowExW(0, L"STATIC", L"MultiWM border color test", WS_OVERLAPPEDWINDOW, 100, 100, 400,
@@ -5856,16 +5857,17 @@ static void RunWindowBorderTests() {
   g_settings.borderColorsEnabled = true;
   g_wm.borders.focusedColor = focusedColor;
   g_wm.borders.pinnedColor = pinnedColor;
+  g_wm.borders.unfocusedColor = unfocusedColor;
   WindowBorders::FollowFocus(window);
   check(g_wm.borders.colored.contains(window), "focusing a window colors its border");
   WindowBorders::FollowFocus(tool);
-  check(!g_wm.borders.colored.contains(window) && g_wm.borders.colored.contains(tool),
-        "focus moving on gives it Windows' border back, and colors the tool window");
+  check(g_wm.borders.colored.contains(window) && g_wm.borders.colored.contains(tool),
+        "focus moving on keeps a color on it (the unfocused one), and colors the tool window");
   check(g_wm.borders.unfocused == window && g_wm.borders.rewrites == 2 && g_wm.timers.borders,
         "and both are written again later");
   WindowBorders::RewriteAfterFocus();
   check(g_wm.borders.rewrites == 1 && g_wm.timers.borders && g_wm.borders.colored.contains(tool) &&
-            !g_wm.borders.colored.contains(window),
+            g_wm.borders.colored.contains(window),
         "the first rewrite keeps the colors and arms the second");
   WindowBorders::RewriteAfterFocus();
   check(g_wm.borders.rewrites == 0 && !g_wm.timers.borders, "and the second is the last");

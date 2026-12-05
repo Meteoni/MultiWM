@@ -92,7 +92,9 @@ Forward in browsers. To leave them to one app, such as a browser, give a window 
 property; **Leave Close Key to App** does the same for Close Focused Window.
 
 MultiWM colors window borders: the focused window's in your accent color, and windows pinned to all desktops in a
-second color, even while they have focus. Choose the colors, or turn this off, under Appearance > **Border Color**.
+second color, even while they have focus. Other windows' borders are black, or Windows' inactive accent color
+(`AccentColorInactive` under `HKCU\Software\Microsoft\Windows\DWM`) if you set one, as the Windows 11 Accent Window
+Border mod does. Choose the colors, or turn this off, under Appearance > **Border Color**.
 Leave a color blank and MultiWM picks it: the second is the first with its hue turned 60 degrees, as Material Design
 derives a second accent, so the two look related yet differ (blue gives purple). Windows draws these borders, so a color moves and closes with
 its window. Turn off other mods that color borders, such as Windows 11 Accent Window Border, as both would write the

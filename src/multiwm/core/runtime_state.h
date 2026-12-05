@@ -492,12 +492,13 @@ struct WmRuntime {
   // unloading, can give those windows Windows' own border back. A destroyed
   // window is forgotten.
   struct Borders {
-    std::unordered_set<HWND> colored;  // Given a color other than Windows' default.
+    std::unordered_set<HWND> colored;  // Given a color by MultiWM.
     HWND focused = nullptr;            // The foreground window, as last told.
     HWND unfocused = nullptr;          // The window that had focus before it.
     unsigned rewrites = 0;             // Rewrites left after the last focus change (WindowBorders).
     COLORREF focusedColor = 0;         // The colors in use, set by WindowBorders::RefreshAll.
     COLORREF pinnedColor = 0;
+    COLORREF unfocusedColor = 0;
     // A pin may have changed (no window event says so, ADR 0006): every window
     // is recolored after the next settled pass.
     bool pinsChanged = false;

@@ -1212,11 +1212,13 @@ static void DumpConfigurationSnapshot(ReportBuilder& report) {
                 g_settings.dragPreviewOutlineRadiusDip, g_settings.dragPreviewIconSizeDip, g_settings.dragPreviewFadeMs);
   }
   if (g_settings.borderColorsEnabled) {
-    const COLORREF focused = g_wm.borders.focusedColor, pinned = g_wm.borders.pinnedColor;
-    report.Line(L"Border colors: focused=#%02X%02X%02X%ls pinned=#%02X%02X%02X%ls colored windows=%zu",
-                GetRValue(focused), GetGValue(focused), GetBValue(focused),
-                g_settings.focusedBorderColor ? L"" : L" (accent)", GetRValue(pinned), GetGValue(pinned),
-                GetBValue(pinned), g_settings.pinnedBorderColor ? L"" : L" (derived)", g_wm.borders.colored.size());
+    const COLORREF focused = g_wm.borders.focusedColor, pinned = g_wm.borders.pinnedColor,
+                   unfocused = g_wm.borders.unfocusedColor;
+    report.Line(
+        L"Border colors: focused=#%02X%02X%02X%ls pinned=#%02X%02X%02X%ls unfocused=#%02X%02X%02X colored windows=%zu",
+        GetRValue(focused), GetGValue(focused), GetBValue(focused), g_settings.focusedBorderColor ? L"" : L" (accent)",
+        GetRValue(pinned), GetGValue(pinned), GetBValue(pinned), g_settings.pinnedBorderColor ? L"" : L" (derived)",
+        GetRValue(unfocused), GetGValue(unfocused), GetBValue(unfocused), g_wm.borders.colored.size());
   } else {
     report.Line(L"Border colors: off");
   }

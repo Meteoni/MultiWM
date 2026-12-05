@@ -1,6 +1,6 @@
-// Window border colors: the focused window's, and pinned windows' (shown on
-// every desktop), on every window that has a border, in colors the user
-// chooses or MultiWM derives from Windows' accent color. Windows draws the
+// Window border colors: the focused window's, pinned windows' (shown on every
+// desktop), and the rest's, on every window that has a border, in colors the
+// user chooses or MultiWM derives from Windows' accent color. Windows draws the
 // border (DWMWA_BORDER_COLOR), so a color moves and closes with its window and
 // is never left behind on screen. MultiWM sets it on other apps' windows from
 // its own process, as komorebi and GlazeWM do. A call Windows refuses (likely
@@ -20,6 +20,19 @@ static COLORREF ReadAccentColor() {
     return RGB(0x00, 0x78, 0xD4);
   }
   return value & 0x00FFFFFF;  // Stored as 0xAABBGGRR; a COLORREF is 0x00BBGGRR.
+}
+
+// The border of windows that are neither focused nor pinned: Windows' inactive
+// accent color when one is set (AccentColorInactive, which has no Settings
+// page), else black, as the accent-border mod does.
+static COLORREF ReadInactiveColor() {
+  DWORD value = 0;
+  DWORD size = sizeof(value);
+  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AccentColorInactive",
+                   RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS) {
+    return RGB(0x00, 0x00, 0x00);
+  }
+  return value & 0x00FFFFFF;
 }
 
 // A color in Oklab, where equal steps look equally far apart.
@@ -108,12 +121,12 @@ static COLORREF DerivePinnedColor(COLORREF focused) {
 
 // The color a window's border gets: the pinned color on a pinned window,
 // focused or not, so a pin stays recognizable; the focused color on the
-// focused window; else none, and Windows draws its own.
-static std::optional<COLORREF> ChooseColor(bool pinned, bool focused, COLORREF focusedColor,
-                                           COLORREF pinnedColor) {
+// focused window; else the unfocused color.
+static COLORREF ChooseColor(bool pinned, bool focused, COLORREF focusedColor, COLORREF pinnedColor,
+                            COLORREF unfocusedColor) {
   if (pinned) return pinnedColor;
   if (focused) return focusedColor;
-  return std::nullopt;
+  return unfocusedColor;
 }
 
 // True for a top-level window whose border MultiWM colors: one with a caption,
@@ -140,21 +153,17 @@ static bool SetBorderColor(HWND hwnd, COLORREF color) {
 }
 
 // Gives `hwnd` the border it should have now. Written even when it should have
-// it already, so a color an app or another mod wrote over is put right. While
-// colors are on, every bordered window MultiWM looks at gets Windows' default
-// unless it should have a color, which also clears a color left by a MultiWM
-// that didn't unload cleanly.
+// it already, so a color an app or another mod wrote over is put right. A
+// window MultiWM colored that no longer should be (colors off, or its style
+// changed) gets Windows' border back.
 static void Refresh(HWND hwnd) {
   if (!hwnd) return;
   std::unordered_set<HWND>& colored = g_wm.borders.colored;
-  const bool bordered = g_settings.borderColorsEnabled && IsWindow(hwnd) && HasColorableBorder(hwnd);
-  const std::optional<COLORREF> color =
-      bordered ? ChooseColor(IsPinned(hwnd), hwnd == g_wm.borders.focused, g_wm.borders.focusedColor,
-                             g_wm.borders.pinnedColor)
-               : std::nullopt;
-  if (color) {
-    if (SetBorderColor(hwnd, *color)) colored.insert(hwnd);
-  } else if (bordered || colored.contains(hwnd)) {
+  if (g_settings.borderColorsEnabled && IsWindow(hwnd) && HasColorableBorder(hwnd)) {
+    const COLORREF color = ChooseColor(IsPinned(hwnd), hwnd == g_wm.borders.focused, g_wm.borders.focusedColor,
+                                       g_wm.borders.pinnedColor, g_wm.borders.unfocusedColor);
+    if (SetBorderColor(hwnd, color)) colored.insert(hwnd);
+  } else if (colored.contains(hwnd)) {
     SetBorderColor(hwnd, DWMWA_COLOR_DEFAULT);
     colored.erase(hwnd);
   }
@@ -168,6 +177,7 @@ static void RefreshAll() {
   g_wm.borders.focused = GetForegroundWindow();
   g_wm.borders.focusedColor = g_settings.focusedBorderColor.value_or(ReadAccentColor());
   g_wm.borders.pinnedColor = g_settings.pinnedBorderColor.value_or(DerivePinnedColor(g_wm.borders.focusedColor));
+  g_wm.borders.unfocusedColor = ReadInactiveColor();
   std::unordered_set<HWND> windows(g_wm.borders.colored.begin(), g_wm.borders.colored.end());
   if (g_settings.borderColorsEnabled) {
     EnumWindows(
