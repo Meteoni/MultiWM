@@ -380,12 +380,9 @@ static void RunWinEventRoutingTests() {
   check(ownWindow != nullptr, "create an own drag-preview window");
   send(EVENT_OBJECT_SHOW, ownWindow);
   send(EVENT_OBJECT_LOCATIONCHANGE, ownWindow);
-  check(g_wm.lifecycle.dirtyWindows.empty() && !g_wm.timers.lifecycle && drain().empty(),
-        "own preview events queue no lifecycle pass or message");
   send(EVENT_SYSTEM_FOREGROUND, ownWindow);
-  check(postedOnly(WM_APP_FOREGROUND_CHANGED, reinterpret_cast<WPARAM>(ownWindow), 1) &&
-            g_wm.lifecycle.dirtyWindows.empty() && !g_wm.timers.lifecycle,
-        "an own window in front is posted for border colors only");
+  check(g_wm.lifecycle.dirtyWindows.empty() && !g_wm.timers.lifecycle && drain().empty(),
+        "own preview events queue no lifecycle pass or foreground message");
   DestroyWindow(ownWindow);
 
   HWND tracked = nullptr, untracked = nullptr, child = nullptr;
@@ -3841,6 +3838,11 @@ static void RunKeepPinnedOnTopTests() {
   check(g_wm.ruleRuns.leavingTop.contains(hwnd), "an answer to an older \"not on top\" leaves a later one waiting");
   Reconcile::NotOnTopLanded(hwnd, 2);
   check(!g_wm.ruleRuns.leavingTop.contains(hwnd), "and the answer to the latest one forgets it");
+  // A reload's old WM thread took its answers along: the entry is asked again.
+  g_wm.ruleRuns.leavingTop[hwnd] = 3;
+  pinChanged();
+  TakeNotOnTopAnswers();
+  check(!g_wm.ruleRuns.leavingTop.contains(hwnd), "a \"not on top\" whose answer was lost is asked again");
   std::printf("Passed %u keep pinned on top checks.\n", check.passed);
 }
 

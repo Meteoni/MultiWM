@@ -172,6 +172,11 @@ static void NotOnTopLanded(HWND hwnd, ULONG_PTR ask) {
 static void KeepPinnedWindowsOnTopAfterSettledPass(const std::vector<HWND>& dirtyWindows) {
   std::unordered_set<HWND> windows;
   if (std::exchange(g_wm.ruleRuns.pinsChanged, false)) {
+    // Also set after a settings reload, whose old WM thread took the answers
+    // still due to it along: ask again, from this one.
+    for (const auto& [hwnd, ask] : g_wm.ruleRuns.leavingTop) {
+      SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnNotOnTopAnswered, ask);
+    }
     windows.insert(g_wm.ruleRuns.onTop.begin(), g_wm.ruleRuns.onTop.end());
     if (g_settings.keepPinnedOnTop) {
       EnumWindows(

@@ -351,10 +351,6 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
 
     case WM_APP_FOREGROUND_CHANGED: {
       HWND hwnd = reinterpret_cast<HWND>(msg.wParam);
-      if (msg.lParam) {  // MultiWM's own window: borders only.
-        WindowBorders::FollowFocus(hwnd);
-        return WmMessageDisposition::Handled;
-      }
       FollowForegroundKeys();
       WindowBorders::FollowFocus(hwnd);
       RememberManagedForeground(hwnd);

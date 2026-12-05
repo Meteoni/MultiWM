@@ -664,6 +664,9 @@ static void ShowContextMenu() {
 
   // Required for reliable dismissal of notification-area popup menus.
   SetForegroundWindow(g_session.trayWindow);
+  // MultiWM's WinEvent hooks skip its own process, so no foreground event says
+  // so: as with the Start menu, the window that had focus loses its focus color.
+  WindowBorders::FollowFocus(g_session.trayWindow);
   const UINT command = TrackPopupMenuEx(
       menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
       point.x, point.y, g_session.trayWindow, nullptr);
