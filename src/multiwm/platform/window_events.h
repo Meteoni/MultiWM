@@ -69,10 +69,11 @@ static bool IsMoveSizeEvent(DWORD event) {
 // Unknown HWNDs deliberately do not clear managed focus: a just-created window
 // can become foreground before Automatic discovery admits it, matching FancyWM's
 // race-safe focus semantics. The WM thread decides what the change means.
-static void PostForegroundChanged(HWND hwnd) {
+// `ownWindow`: MultiWM's own window came to the front; only border colors follow it.
+static void PostForegroundChanged(HWND hwnd, bool ownWindow = false) {
   const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire);
   if (threadId) {
-    PostThreadMessage(threadId, WM_APP_FOREGROUND_CHANGED, reinterpret_cast<WPARAM>(hwnd), 0);
+    PostThreadMessage(threadId, WM_APP_FOREGROUND_CHANGED, reinterpret_cast<WPARAM>(hwnd), ownWindow);
   }
 }
 
@@ -240,7 +241,12 @@ static bool IsOwnWindow(HWND hwnd) {
 void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
   RuntimeLifecycle::AssertWmThread(L"WinEventProc");
   if (!IsSubscribedWinEvent(event)) return;
-  if (hwnd && IsOwnWindow(hwnd)) return;
+  if (hwnd && IsOwnWindow(hwnd)) {
+    // As with the Start menu, the window that had focus loses its focus color
+    // while MultiWM's (the tray menu's) is in front.
+    if (event == EVENT_SYSTEM_FOREGROUND) PostForegroundChanged(hwnd, true);
+    return;
+  }
   if (event == EVENT_SYSTEM_FOREGROUND) {
     // A ghost in front means its hung window is.
     const HWND hung = ResolveGhost(event, hwnd);

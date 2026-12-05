@@ -185,6 +185,15 @@ inline bool IsWindowOnDesktop(HWND hwnd, const GUID& desktopId) {
   GUID owner{};
   return GetWindowDesktopIdSafe(hwnd, &owner) && IsEqualGUID(owner, desktopId);
 }
+
+// True for a visible window pinned to all desktops, managed or not. Asked of
+// visible windows only: each ask is a COM call into Explorer, and a window is
+// checked again when it shows (border colors, Keep Pinned Windows on Top).
+inline bool IsVisibleWindowPinned(HWND hwnd) {
+  if (!IsWindowVisible(hwnd)) return false;
+  GUID desktop{};
+  return GetWindowDesktopIdSafe(hwnd, &desktop) && IsPinnedDesktopId(desktop);
+}
 }  // namespace Platform::VirtualDesktop
 
 namespace RuntimeLifecycle {
@@ -392,7 +401,6 @@ namespace Placement {
 // record can hold one it waits for (WindowRecord::pendingFloatingPlacement).
 enum class FloatingPlacementIntent {
   PassiveRestore,          // Reuse the remembered floating frame when it is on this monitor.
-  RestoreWorkspaceFrame,   // Restore a reachable saved frame on returning to the Floating layout.
   PreserveAnchor,          // Keep the window centered on `anchor` (where the user dropped it).
   CenterWithFloatingSize,  // Center on the workspace at the remembered/default floating size.
   NewWindowCenter,         // Center at the size a new floating window gets (rules apply).
@@ -403,6 +411,10 @@ enum class FloatingPlacementIntent {
   FailureCenter,           // Fallback after a failed tile: back to the remembered floating
                            // frame, as PassiveRestore; without one (a new window), like
                            // NewWindowCenter, but rules that preserve the app's size are ignored.
+  RestoreWorkspaceFrame,   // Restore the remembered frame exactly, if reachable: on entering the
+                           // Floating layout, Float Focused in Manual mode, and retrying a
+                           // placement an app answered late. Last, so diagnostics keep the
+                           // numbers 1.17.0 printed for the others.
 };
 struct FloatingPlacementHint {
   FloatingPlacementIntent intent = FloatingPlacementIntent::PassiveRestore;

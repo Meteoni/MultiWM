@@ -380,9 +380,12 @@ static void RunWinEventRoutingTests() {
   check(ownWindow != nullptr, "create an own drag-preview window");
   send(EVENT_OBJECT_SHOW, ownWindow);
   send(EVENT_OBJECT_LOCATIONCHANGE, ownWindow);
-  send(EVENT_SYSTEM_FOREGROUND, ownWindow);
   check(g_wm.lifecycle.dirtyWindows.empty() && !g_wm.timers.lifecycle && drain().empty(),
-        "own preview events queue no lifecycle pass or foreground message");
+        "own preview events queue no lifecycle pass or message");
+  send(EVENT_SYSTEM_FOREGROUND, ownWindow);
+  check(postedOnly(WM_APP_FOREGROUND_CHANGED, reinterpret_cast<WPARAM>(ownWindow), 1) &&
+            g_wm.lifecycle.dirtyWindows.empty() && !g_wm.timers.lifecycle,
+        "an own window in front is posted for border colors only");
   DestroyWindow(ownWindow);
 
   HWND tracked = nullptr, untracked = nullptr, child = nullptr;
@@ -6008,6 +6011,8 @@ static void RunWindowBorderTests() {
   // foreground event is taken as it comes.
   static HWND inFront = nullptr;
   WindowBorders::g_foregroundWindow = [] { return inFront; };
+  // No WM thread, so the test windows aren't MultiWM's own unless a check says so.
+  const DWORD savedWmThread = g_wm.threadId.exchange(0);
   takeAnswers();
   WindowBorders::FollowFocus(window);
   check(g_wm.borders.colored.contains(window), "focusing a window colors its border");
@@ -6058,6 +6063,14 @@ static void RunWindowBorderTests() {
             g_wm.borders.focused == window,
         "the final rewrite moves the focus color to the window really in front");
   check(takeAnswers().size() == 2, "and asks both windows to answer again, as a focus change does");
+
+  // MultiWM's own window in front (the tray menu's), as with the Start menu.
+  g_wm.threadId.store(GetCurrentThreadId());  // The test windows count as MultiWM's own.
+  inFront = tool;
+  WindowBorders::FollowFocus(tool);
+  check(!g_wm.borders.focused && takeAnswers().size() == 1,
+        "MultiWM's own window in front takes the focus color off the window that had it, and never takes it");
+  g_wm.threadId.store(0);
   inFront = nullptr;
   takeAnswers();
 
@@ -6069,6 +6082,25 @@ static void RunWindowBorderTests() {
   check(g_wm.borders.colored.contains(window), "with colors off, focus changes color nothing");
   WindowBorders::RefreshAll();
   check(g_wm.borders.colored.empty(), "turning colors off gives back every border MultiWM colored");
+  // A hung app's ghost in front: its window, not the ghost, is the focused one.
+  {
+    Platform::Windows::GhostApi& api = Platform::Windows::Ghosts();
+    const Platform::Windows::GhostApi savedApi = api;
+    api = {TestGhostFromHung, TestHungFromGhost};
+    const HWND savedHung = std::exchange(g_testHung, window);
+    const HWND savedGhost = std::exchange(g_testGhost, tool);
+    inFront = tool;
+    WindowBorders::RefreshAll();
+    check(g_wm.borders.focused == window, "with a ghost in front, a refresh takes its hung window as focused");
+    g_wm.threadId.store(GetCurrentThreadId());  // The test windows count as MultiWM's own.
+    WindowBorders::RefreshAll();
+    check(!g_wm.borders.focused, "with MultiWM's own window in front, a refresh takes no window as focused");
+    g_wm.threadId.store(0);
+    inFront = nullptr;
+    g_testHung = savedHung;
+    g_testGhost = savedGhost;
+    api = savedApi;
+  }
 
   g_settings.borderColorsEnabled = true;
   WindowBorders::FollowFocus(window);
@@ -6083,6 +6115,7 @@ static void RunWindowBorderTests() {
         "reset drops the pending border rewrites and cancels their timer");
   WindowBorders::RestoreAll();
   WindowBorders::g_foregroundWindow = [] { return GetForegroundWindow(); };
+  g_wm.threadId.store(savedWmThread);
   g_settings.borderColorsEnabled = savedEnabled;
   g_wm.borders = savedBorders;
   takeAnswers();

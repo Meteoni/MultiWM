@@ -113,16 +113,6 @@ static void RunRuleCommand(const WindowRule& rule, HWND hwnd, bool admitted) {
   }
 }
 
-// True for a visible window pinned to all desktops, managed or not. Asked of
-// visible windows only: each ask is a call into Explorer, and a window is
-// checked again when it shows (KeepPinnedWindowsOnTopAfterSettledPass).
-static bool IsShownOnAllDesktops(HWND hwnd) {
-  if (!IsWindowVisible(hwnd)) return false;
-  GUID desktop{};
-  return Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktop) &&
-         Platform::VirtualDesktop::IsPinnedDesktopId(desktop);
-}
-
 // Keeps `hwnd` above other windows while a Keep on Top property matches it and
 // MultiWM manages it, or, with Keep Pinned Windows on Top, while it is pinned
 // to all desktops. Puts it back if the app cleared it, and makes it ordinary
@@ -143,7 +133,8 @@ static void ApplyKeepOnTop(HWND hwnd) {
   const bool wanted =
       (g_settings.windowRulesKeepOnTop && Platform::Windows::IsWindowTrackedInAnyState(hwnd) &&
        Platform::Windows::FindMatchingWindowRule(hwnd, WindowRuleTreatment::KeepOnTop)) ||
-      (g_settings.keepPinnedOnTop && IsShownOnAllDesktops(hwnd));
+      // A hidden window is checked again when it shows (KeepPinnedWindowsOnTopAfterSettledPass).
+      (g_settings.keepPinnedOnTop && Platform::VirtualDesktop::IsVisibleWindowPinned(hwnd));
   // Asked without waiting (SWP_ASYNCWINDOWPOS): an app that is busy, even one
   // Windows reports hung, applies the change once it handles its messages, in
   // the order asked. So "not on top" is asked even while the window doesn't

@@ -139,15 +139,6 @@ static bool HasColorableBorder(HWND hwnd) {
   return (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) || !(style & WS_POPUP);
 }
 
-// Asked of visible windows only: each ask is a call into Explorer, and a
-// hidden window is recolored when it shows (RefreshAfterSettledPass).
-static bool IsPinned(HWND hwnd) {
-  if (!IsWindowVisible(hwnd)) return false;
-  GUID desktop{};
-  return Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktop) &&
-         Platform::VirtualDesktop::IsPinnedDesktopId(desktop);
-}
-
 static bool SetBorderColor(HWND hwnd, COLORREF color) {
   return SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color, sizeof(color)));
 }
@@ -160,7 +151,9 @@ static void Refresh(HWND hwnd) {
   if (!hwnd) return;
   std::unordered_set<HWND>& colored = g_wm.borders.colored;
   if (g_settings.borderColorsEnabled && IsWindow(hwnd) && HasColorableBorder(hwnd)) {
-    const COLORREF color = ChooseColor(IsPinned(hwnd), hwnd == g_wm.borders.focused, g_wm.borders.focusedColor,
+    // A hidden window is recolored when it shows (RefreshAfterSettledPass).
+    const COLORREF color = ChooseColor(Platform::VirtualDesktop::IsVisibleWindowPinned(hwnd),
+                                       hwnd == g_wm.borders.focused, g_wm.borders.focusedColor,
                                        g_wm.borders.pinnedColor, g_wm.borders.unfocusedColor);
     if (SetBorderColor(hwnd, color)) colored.insert(hwnd);
   } else if (colored.contains(hwnd)) {
@@ -169,12 +162,30 @@ static void Refresh(HWND hwnd) {
   }
 }
 
+// The window in front: GetForegroundWindow in production. Tests choose it, as
+// theirs is whatever window is in front on the machine running them.
+static HWND (*g_foregroundWindow)() = [] { return GetForegroundWindow(); };
+
+// The window that has focus, told that `hwnd` came to the front: the window in
+// front now, or `hwnd` while Windows reports none, as it does for a moment
+// during a switch. A ghost stands for its hung window: Windows sends no
+// foreground event when the window comes back (traced). None while MultiWM's
+// own window (the tray menu's) is in front: as with the Start menu, the window
+// that had focus loses the focus color, and MultiWM's never takes it.
+static HWND WindowInFront(HWND hwnd) {
+  const HWND now = g_foregroundWindow();
+  const HWND front = now ? now : hwnd;
+  if (!front || Platform::WindowEvents::IsOwnWindow(front)) return nullptr;
+  const HWND hung = Platform::Windows::HungWindowOfGhost(front);
+  return hung ? hung : front;
+}
+
 // Recolors every window: at startup and after a settings change (which may
 // have turned colors off, giving the windows MultiWM colored Windows' border
 // back), when the accent color changes, and after a pin may have changed.
 static void RefreshAll() {
   g_wm.borders.pinsChanged = false;
-  g_wm.borders.focused = GetForegroundWindow();
+  g_wm.borders.focused = WindowInFront(nullptr);
   g_wm.borders.focusedColor = g_settings.focusedBorderColor.value_or(ReadAccentColor());
   g_wm.borders.pinnedColor = g_settings.pinnedBorderColor.value_or(DerivePinnedColor(g_wm.borders.focusedColor));
   g_wm.borders.unfocusedColor = ReadInactiveColor();
@@ -228,23 +239,6 @@ static void RewriteAnswered(HWND hwnd, ULONG_PTR asksLeft) {
   }
 }
 
-// The window in front: GetForegroundWindow in production. Tests choose it, as
-// theirs is whatever window is in front on the machine running them.
-static HWND (*g_foregroundWindow)() = [] { return GetForegroundWindow(); };
-
-// The window that has focus, told that `hwnd` came to the front: the window in
-// front now (a ghost's hung window for a ghost), or `hwnd` while Windows
-// reports none, as it does for a moment during a switch. Nothing while
-// MultiWM's own window is in front: those never take the focus color.
-static std::optional<HWND> WindowInFront(HWND hwnd) {
-  const HWND now = g_foregroundWindow();
-  if (!now || now == hwnd) return hwnd;
-  const HWND hung = Platform::Windows::HungWindowOfGhost(now);
-  if (hung == hwnd) return hwnd;
-  if (Platform::WindowEvents::IsOwnWindow(now)) return std::nullopt;
-  return hung ? hung : now;
-}
-
 // Moves the focused color from the window that had focus to `hwnd`, and writes
 // both again once each app has handled the change. A foreground event can come
 // after a later change: Alt+Tab's switcher, closing, sends one after the
@@ -252,9 +246,7 @@ static std::optional<HWND> WindowInFront(HWND hwnd) {
 // window (traced). So the window in front now is followed, not the event's.
 static void FollowFocus(HWND hwnd) {
   if (!g_settings.borderColorsEnabled) return;
-  const std::optional<HWND> inFront = WindowInFront(hwnd);
-  if (!inFront) return;
-  hwnd = *inFront;
+  hwnd = WindowInFront(hwnd);
   const HWND previous = std::exchange(g_wm.borders.focused, hwnd);
   if (previous != hwnd) {
     Refresh(previous);
@@ -271,9 +263,7 @@ static void ProcessBorderRewriteTimer() {
   RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
   const auto pending = std::exchange(g_wm.borders.pendingRewrites, {});
   const HWND focused = g_wm.borders.focused;
-  if (const std::optional<HWND> inFront = WindowInFront(focused); inFront && *inFront != focused) {
-    FollowFocus(focused);
-  }
+  if (WindowInFront(focused) != focused) FollowFocus(focused);
   for (HWND hwnd : pending) Refresh(hwnd);
 }
 
