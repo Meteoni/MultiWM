@@ -289,6 +289,7 @@ static bool DispatchActorTimer(UINT_PTR timerId) {
       {g_wm.timers.conformance, Placement::ProcessConformanceTimer},
       {g_wm.timers.titleChanges, Reconcile::ProcessTitleChangeTimer},
       {g_wm.timers.taskSwitcher, [] { FollowForegroundKeys(); }},
+      {g_wm.timers.borders, WindowBorders::RewriteAfterFocus},
   };
   for (const auto& timer : actorTimers) {
     if (timer.id && timer.id == timerId) {

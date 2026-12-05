@@ -377,6 +377,7 @@ struct WmRuntime {
     UINT_PTR conformance = 0;     // Next conformance-lease repair or deadline.
     UINT_PTR titleChanges = 0;    // Handles a batch of title changes (ReconcileDelayMs).
     UINT_PTR taskSwitcher = 0;    // Re-checks the task switcher while arrow keys are paused.
+    UINT_PTR borders = 0;         // Writes border colors again after a focus change.
   } timers;
 
   // Work collected from window events, processed by the settled lifecycle pass.
@@ -493,6 +494,8 @@ struct WmRuntime {
   struct Borders {
     std::unordered_set<HWND> colored;  // Given a color other than Windows' default.
     HWND focused = nullptr;            // The foreground window, as last told.
+    HWND unfocused = nullptr;          // The window that had focus before it.
+    unsigned rewrites = 0;             // Rewrites left after the last focus change (WindowBorders).
     COLORREF focusedColor = 0;         // The colors in use, set by WindowBorders::RefreshAll.
     COLORREF pinnedColor = 0;
     // A pin may have changed (no window event says so, ADR 0006): every window
@@ -537,7 +540,7 @@ struct WmRuntime {
   void ResetSession() {
     for (UINT_PTR* timer : {&timers.lifecycle, &timers.discoveryRetry, &timers.overflow,
                             &timers.maintenance, &timers.conformance, &timers.titleChanges,
-                            &timers.taskSwitcher}) {
+                            &timers.taskSwitcher, &timers.borders}) {
       RuntimeLifecycle::CancelActorTimer(*timer);
     }
     lifecycle = {};
@@ -548,7 +551,8 @@ struct WmRuntime {
     ghosts.clear();
     ruleRuns.RediscoverAfterReload();
     ruleRuns.onTopChecked = false;
-    borders.focused = nullptr;
+    borders.focused = borders.unfocused = nullptr;
+    borders.rewrites = 0;
     borders.pinsChanged = false;
     arrowHotkeysPaused = false;
     closeHotkeyPaused = false;

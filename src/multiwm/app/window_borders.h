@@ -116,18 +116,20 @@ static std::optional<COLORREF> ChooseColor(bool pinned, bool focused, COLORREF f
   return std::nullopt;
 }
 
-// True for a window the user sees as a window, with a border Windows draws:
-// visible and top-level, with a caption or a sizing frame (as the accent-border
-// mod picks them), and not a tool or shell window.
+// True for a top-level window whose border MultiWM colors: one with a caption,
+// a sizing frame, or no popup style, as the accent-border mod picks them with
+// "Target special windows" on. Tool windows count (Flow Launcher's is one), and
+// so do hidden ones, which then have their color when they show.
 static bool HasColorableBorder(HWND hwnd) {
-  if (!IsWindowVisible(hwnd)) return false;
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   if (style & WS_CHILD) return false;
-  return ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME)) &&
-         !SharedRules::RejectToolOrShellWindow(hwnd);
+  return (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) || !(style & WS_POPUP);
 }
 
+// Asked of visible windows only: each ask is a call into Explorer, and a
+// hidden window is recolored when it shows (RefreshAfterSettledPass).
 static bool IsPinned(HWND hwnd) {
+  if (!IsWindowVisible(hwnd)) return false;
   GUID desktop{};
   return Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktop) &&
          Platform::VirtualDesktop::IsPinnedDesktopId(desktop);
@@ -178,12 +180,46 @@ static void RefreshAll() {
   for (HWND hwnd : windows) Refresh(hwnd);
 }
 
-// Moves the focused color from the window that had focus to `hwnd`.
+// When, after a focus change, the two windows' colors are written again. An
+// app may set its own border color as it activates or deactivates, after
+// MultiWM's write, and keep it. The accent-border mod stops such writes from
+// inside the app, which MultiWM's process can't; GlazeWM writes again once,
+// after 50 ms. Apps that handle activation late (WebView2, Avalonia) get a
+// second write. In ms from the focus change.
+constexpr UINT kRewriteDelaysMs[] = {50, 250};
+
+// Arms the timer for the next rewrite, if one is left.
+static void ArmRewrite() {
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
+  if (!g_wm.borders.rewrites) return;
+  const size_t next = std::size(kRewriteDelaysMs) - g_wm.borders.rewrites;
+  const UINT after = kRewriteDelaysMs[next] - (next ? kRewriteDelaysMs[next - 1] : 0);
+  g_wm.timers.borders = SetTimer(nullptr, 0, after, nullptr);
+}
+
+// The rewrite timer: the focused window and the one that lost focus get their
+// colors again.
+static void RewriteAfterFocus() {
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
+  if (!g_wm.borders.rewrites) return;
+  --g_wm.borders.rewrites;
+  Refresh(g_wm.borders.unfocused);
+  Refresh(g_wm.borders.focused);
+  ArmRewrite();
+}
+
+// Moves the focused color from the window that had focus to `hwnd`, and writes
+// both again shortly after (kRewriteDelaysMs).
 static void FollowFocus(HWND hwnd) {
   if (!g_settings.borderColorsEnabled) return;
   const HWND previous = std::exchange(g_wm.borders.focused, hwnd);
-  if (previous != hwnd) Refresh(previous);
+  if (previous != hwnd) {
+    g_wm.borders.unfocused = previous;
+    Refresh(previous);
+  }
   Refresh(hwnd);
+  g_wm.borders.rewrites = static_cast<unsigned>(std::size(kRewriteDelaysMs));
+  ArmRewrite();
 }
 
 // After a settled pass: every window when a pin may have changed, else the

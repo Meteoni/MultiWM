@@ -5796,25 +5796,6 @@ static void RunWindowBorderTests() {
     check(std::fabs(to.l - from.l) < 0.02, "and keeps its lightness");
     check(std::hypot(to.a, to.b) > 0.03, "and is no grey");
   }
-  for (const COLORREF grey : {RGB(0x80, 0x80, 0x80), RGB(0xFF, 0xFF, 0xFF), RGB(0x00, 0x00, 0x00)}) {
-    const WindowBorders::Oklab to = WindowBorders::ToOklab(WindowBorders::DerivePinnedColor(grey));
-    check(std::hypot(to.a, to.b) > 0.05 && std::fabs(hueOf(to) - 70.0 * kPi / 180.0) < 0.1,
-          "a grey focused color gives an amber pinned color");
-  }
-
-  const COLORREF focusedColor = RGB(1, 2, 3), pinnedColor = RGB(4, 5, 6);
-  check(WindowBorders::ChooseColor(true, true, focusedColor, pinnedColor) == pinnedColor &&
-            WindowBorders::ChooseColor(true, false, focusedColor, pinnedColor) == pinnedColor,
-        "a pinned window shows the pinned color, focused or not");
-  check(WindowBorders::ChooseColor(false, true, focusedColor, pinnedColor) == focusedColor,
-        "the focused window shows the focused color");
-  check(!WindowBorders::ChooseColor(false, false, focusedColor, pinnedColor), "any other window keeps Windows' border");
-
-  // A cloaked window, so the desktop running the tests doesn't change.
-  const HWND window = CreateWindowExW(0, L"STATIC", L"MultiWM border color test", WS_OVERLAPPEDWINDOW, 100, 100, 400,
-                                      300, nullptr, nullptr, nullptr, nullptr);
-  BOOL cloak = TRUE;
-  DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak));
   // Red turns to a mustard, which is lightened, as Material lightens a dark
   // yellow-green.
   const WindowBorders::Oklab mustard = WindowBorders::ToOklab(WindowBorders::DerivePinnedColor(RGB(0xE8, 0x11, 0x23)));
@@ -5841,13 +5822,34 @@ static void RunWindowBorderTests() {
     }
   }
   check(!anyDisliked, "no focused color gives a dark yellow-green");
+  for (const COLORREF grey : {RGB(0x80, 0x80, 0x80), RGB(0xFF, 0xFF, 0xFF), RGB(0x00, 0x00, 0x00)}) {
+    const WindowBorders::Oklab to = WindowBorders::ToOklab(WindowBorders::DerivePinnedColor(grey));
+    check(std::hypot(to.a, to.b) > 0.05 && std::fabs(hueOf(to) - 70.0 * kPi / 180.0) < 0.1,
+          "a grey focused color gives an amber pinned color");
+  }
+
+  const COLORREF focusedColor = RGB(1, 2, 3), pinnedColor = RGB(4, 5, 6);
+  check(WindowBorders::ChooseColor(true, true, focusedColor, pinnedColor) == pinnedColor &&
+            WindowBorders::ChooseColor(true, false, focusedColor, pinnedColor) == pinnedColor,
+        "a pinned window shows the pinned color, focused or not");
+  check(WindowBorders::ChooseColor(false, true, focusedColor, pinnedColor) == focusedColor,
+        "the focused window shows the focused color");
+  check(!WindowBorders::ChooseColor(false, false, focusedColor, pinnedColor), "any other window keeps Windows' border");
+
+  // A cloaked window, so the desktop running the tests doesn't change.
+  const HWND window = CreateWindowExW(0, L"STATIC", L"MultiWM border color test", WS_OVERLAPPEDWINDOW, 100, 100, 400,
+                                      300, nullptr, nullptr, nullptr, nullptr);
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak));
   ShowWindow(window, SW_SHOWNOACTIVATE);
   const HWND tool = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, nullptr,
                                     nullptr, nullptr, nullptr);
   DwmSetWindowAttribute(tool, DWMWA_CLOAK, &cloak, sizeof(cloak));
   ShowWindow(tool, SW_SHOWNOACTIVATE);
-  check(WindowBorders::HasColorableBorder(window) && !WindowBorders::HasColorableBorder(tool),
-        "an app window has a border to color; a tool window doesn't");
+  const HWND popup = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 100, 100, 400, 300, nullptr, nullptr, nullptr, nullptr);
+  check(WindowBorders::HasColorableBorder(window) && WindowBorders::HasColorableBorder(tool) &&
+            !WindowBorders::HasColorableBorder(popup),
+        "app and tool windows have a border to color, as the accent-border mod picks them; a bare popup doesn't");
 
   const auto savedBorders = g_wm.borders;
   const bool savedEnabled = g_settings.borderColorsEnabled;
@@ -5857,8 +5859,16 @@ static void RunWindowBorderTests() {
   WindowBorders::FollowFocus(window);
   check(g_wm.borders.colored.contains(window), "focusing a window colors its border");
   WindowBorders::FollowFocus(tool);
-  check(!g_wm.borders.colored.contains(window) && !g_wm.borders.colored.contains(tool),
-        "focus moving on gives it Windows' border back; a tool window isn't colored");
+  check(!g_wm.borders.colored.contains(window) && g_wm.borders.colored.contains(tool),
+        "focus moving on gives it Windows' border back, and colors the tool window");
+  check(g_wm.borders.unfocused == window && g_wm.borders.rewrites == 2 && g_wm.timers.borders,
+        "and both are written again later");
+  WindowBorders::RewriteAfterFocus();
+  check(g_wm.borders.rewrites == 1 && g_wm.timers.borders && g_wm.borders.colored.contains(tool) &&
+            !g_wm.borders.colored.contains(window),
+        "the first rewrite keeps the colors and arms the second");
+  WindowBorders::RewriteAfterFocus();
+  check(g_wm.borders.rewrites == 0 && !g_wm.timers.borders, "and the second is the last");
   WindowBorders::FollowFocus(window);
   g_settings.borderColorsEnabled = false;
   WindowBorders::FollowFocus(tool);
@@ -5873,6 +5883,8 @@ static void RunWindowBorderTests() {
 
   g_settings.borderColorsEnabled = savedEnabled;
   g_wm.borders = savedBorders;
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
+  DestroyWindow(popup);
   DestroyWindow(tool);
   DestroyWindow(window);
   std::printf("Passed %u window border checks.\n", checks);
