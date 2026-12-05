@@ -196,13 +196,14 @@ exist than fit in the snapshot, the companion gives no hint instead.
 General routed-overflow destinations and full geometry-based admission prediction
 remain deferred (see [the plan](VFX_COMPANION_PLAN.md)).
 
-ABI 8.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
+ABI 9.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
 are 16 workspaces, 2048 tracked HWNDs, 128 restore hints and 32 KiB of encoded rules.
 Encoded rules carry their match groups and events.
 The reader caches the body by generation and writer PID and decodes rules only
-when their bytes change. ABI 8 uses 64-byte tracked entries and 32-byte restore
+when their bytes change. ABI 9 uses 72-byte tracked entries, each with the
+deadline of MultiWM's hold on the window, and 32-byte restore
 entries, and adds each workspace's BSP arrival tiles (up to 16 tiles of up to 16
-splits, 6552 bytes per workspace); its fixed snapshot section is 273992 bytes. Ownership publication walks
+splits, 6552 bytes per workspace); its fixed snapshot section is 290376 bytes. Ownership publication walks
 repository metadata and validates cached borders, without planning inactive
 workspaces. The larger body is copied only on generation/writer changes.
 A major-version mismatch gives no hint; both mods must be updated together.

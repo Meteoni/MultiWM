@@ -27,14 +27,14 @@ namespace CompanionAbi {
 
 // The section exists while MultiWM or any reader holds a handle, so it outlives a
 // MultiWM restart; a restarted MultiWM reopens it and rewrites the header.
-inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v8";
+inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v9";
 // Held open by MultiWM only. Readers probe it to tell a live MultiWM from a
 // section that only their own handles keep alive.
-inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v8";
+inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v9";
 
 inline constexpr uint32_t kMagic = 0x5343574D;  // "MWCS"
-inline constexpr uint16_t kAbiMajor = 8;
-inline constexpr uint16_t kAbiMinor = 1;
+inline constexpr uint16_t kAbiMajor = 9;
+inline constexpr uint16_t kAbiMinor = 0;
 
 inline constexpr uint32_t kMaxWorkspaces = 16;
 inline constexpr uint32_t kMaxTrackedWindows = 2048;
@@ -101,6 +101,10 @@ struct TrackedWindowHint {
   // DPI means unavailable; readers must also match the destination's DPI.
   RECT frameMargins;
   uint32_t marginsDpi;
+  // When MultiWM's hold on the window where it placed it ends (its conformance
+  // lease; GetTickCount64, the same clock in every process), or zero without
+  // one. The companion holds a window it placed until then (placement.h).
+  uint64_t leaseUntilTick;
 };
 
 // A suspended member of a published workspace, and its planned restore tile.
@@ -184,8 +188,9 @@ struct SnapshotBody {
   // One bit per workspace. Zero from older writers.
   uint16_t bspWorkspaces;  // BSP tile hints may require the full tree to refit.
   // How long MultiWM holds a window where it placed it (Keep Windows in Place,
-  // ms; 0 is off). The companion holds a window it placed this long after
-  // MultiWM takes it. Zero from older writers: the hold ends when MultiWM takes it.
+  // ms; 0 is off). The companion holds a window it placed until MultiWM's
+  // hold on it ends (TrackedWindowHint::leaseUntilTick), and this long at most
+  // for a window MultiWM hasn't taken yet.
   uint16_t holdMs;
   WorkspaceHint workspaces[kMaxWorkspaces];
   // Every known window, including owners on other desktops. HWND values are
@@ -212,8 +217,9 @@ struct SnapshotSection {
 
 static_assert(kMaxWorkspaces <= 16, "Workspace masks use 16 bits");
 static_assert(sizeof(WorkspaceHint) == 72, "WorkspaceHint layout");
-static_assert(sizeof(TrackedWindowHint) == 64, "TrackedWindowHint layout");
+static_assert(sizeof(TrackedWindowHint) == 72, "TrackedWindowHint layout");
 static_assert(offsetof(TrackedWindowHint, frameMargins) == 44, "TrackedWindowHint margins");
+static_assert(offsetof(TrackedWindowHint, leaseUntilTick) == 64, "TrackedWindowHint lease");
 static_assert(sizeof(RestoreWindowHint) == 32, "RestoreWindowHint layout");
 static_assert(sizeof(BspArrivalTile) == 24 + sizeof(SharedSplits::BspPathSplit) * kMaxBspPathSplits, "BspArrivalTile layout");
 static_assert(offsetof(BspArrivalTiles, tiles) == 24, "BspArrivalTiles layout");

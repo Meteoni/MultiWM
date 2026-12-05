@@ -218,7 +218,9 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
 struct WindowFacts {
   CompanionAbi::TrackedWindowHint entry{};
   bool restoreEntry = false;
-  uint16_t holdMs = 0;  // SnapshotBody::holdMs. A setting, not about the window: not compared.
+  // Settings, not about the window: not compared.
+  uint16_t holdMs = 0;     // SnapshotBody::holdMs.
+  bool automatic = false;  // kFlagAutomaticMode: MultiWM takes in new windows.
 
   bool operator==(const WindowFacts& other) const {
     return restoreEntry == other.restoreEntry && std::memcmp(&entry, &other.entry, sizeof(entry)) == 0;
@@ -230,6 +232,7 @@ static bool ReadWindowFacts(HWND hwnd, WindowFacts* out) {
   return ReadCurrentBody([&](const CompanionAbi::SnapshotBody& body) {
     *out = {};
     out->holdMs = body.holdMs;
+    out->automatic = (body.flags & CompanionAbi::kFlagAutomaticMode) != 0;
     if (const auto* window = FindTrackedWindow(body, hwnd)) out->entry = *window;
     const uint32_t windowValue = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd));
     const uint32_t restoreCount = std::min(body.restoreWindowCount, CompanionAbi::kMaxRestoreWindows);

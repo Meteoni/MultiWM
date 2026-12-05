@@ -123,6 +123,10 @@ static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
   CompanionAbi::TrackedWindowHint hint{};
   hint.hwnd = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(record.hwnd));
   hint.processId = record.pid;
+  Placement::ConformanceLease lease;
+  if (Placement::ReadConformanceLease(record.hwnd, &lease) == Placement::ConformanceLeaseReadResult::Active) {
+    hint.leaseUntilTick = lease.expiresAtTickMs;
+  }
   using CompanionAbi::WindowTreatment;
   if (record.pinned) {
     hint.treatment = WindowTreatment::Floating;

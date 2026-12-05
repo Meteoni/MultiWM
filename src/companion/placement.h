@@ -532,16 +532,21 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
 // own placement arrives. One window per thread: the last one placed.
 //
 // After the takeover, MultiWM holds the window where it placed it for
-// Keep Windows in Place (SnapshotBody::holdMs), undoing the app's moves.
-// The hold goes on that long, from the takeover or MultiWM's last placement,
-// at the frame MultiWM gave it, so those moves never show (LibreWolf restores
-// its saved position about 270 ms after showing, traced). With holdMs zero
-// (off, or an older MultiWM) the hold ends at the takeover.
+// Keep Windows in Place (its conformance lease), undoing the app's moves. The
+// companion holds it at MultiWM's frame until that lease ends, read from the
+// snapshot (TrackedWindowHint::leaseUntilTick), never longer, so those moves
+// never show (LibreWolf restores its saved position about 270 ms after
+// showing, traced) and MultiWM still judges the window when its lease ends.
+// Before the takeover the hold lasts Keep Windows in Place at most, and ends
+// once MultiWM won't take the window (Manual mode). With the setting off
+// (holdMs zero) it lasts until the takeover and ends there.
 struct HeldWindow {
   HWND hwnd = nullptr;
   RECT windowRect{};  // Physical screen pixels, including resize borders.
   WindowFacts facts;  // MultiWM's view of the window when placed or last taken.
-  ULONGLONG untilTick = 0;  // When the hold ends; zero until MultiWM takes the window.
+  ULONGLONG placedTick = 0;  // When the companion placed it.
+  bool taken = false;        // MultiWM has taken the window.
+  ULONGLONG untilTick = 0;   // Once taken: when MultiWM's hold, and so this one, ends.
   // The frame the app last asked for (physical): its creation or show frame, or
   // the move the companion rewrote, then each move the steering held. Where the
   // window goes when the hold ends because MultiWM won't tile it after all, so
@@ -573,29 +578,39 @@ static void BeginHold(HWND hwnd, const RECT& windowRect, const RECT& appRect) {
     EndHold();
     return;
   }
-  g_held = {hwnd, windowRect, facts, 0, appRect};
+  g_held = {hwnd, windowRect, facts, GetTickCount64(), false, 0, appRect};
 }
 
 // Whether the hold goes on, MultiWM's view of the window now being `facts`.
-// Unchanged, MultiWM hasn't taken the window yet. Changed, it has: the hold
-// goes on for holdMs if MultiWM tiles or floats the window, as its own does.
+// Unchanged, MultiWM hasn't taken the window yet. Changed, it has, and the
+// hold lasts as long as MultiWM's own if it tiles or floats the window: no
+// published lease then means it ended. Only a takeover published before its
+// lease is held to Keep Windows in Place from the companion's placement, never
+// from when the change is seen.
 static bool KeepHolding(const WindowFacts& facts) {
   using CompanionAbi::WindowTreatment;
   const ULONGLONG now = GetTickCount64();
   if (!(facts == g_held.facts)) {
     const WindowTreatment treatment = facts.entry.treatment;
-    if (!facts.holdMs || !facts.entry.hwnd ||
-        (treatment != WindowTreatment::Tiled && treatment != WindowTreatment::Floating)) {
+    if (!facts.entry.hwnd || (treatment != WindowTreatment::Tiled && treatment != WindowTreatment::Floating)) {
       return false;
     }
+    g_held.untilTick = facts.entry.leaseUntilTick ? facts.entry.leaseUntilTick
+                       : g_held.taken          ? 0
+                                               : g_held.placedTick + facts.holdMs;
     g_held.facts = facts;
-    if (!g_held.untilTick) g_held.untilTick = now + facts.holdMs;
+    g_held.taken = true;
   }
-  return !g_held.untilTick || now < g_held.untilTick;
+  if (g_held.taken) return now < g_held.untilTick;
+  // An untracked window in Manual mode: MultiWM won't take it.
+  if (!facts.automatic && !facts.entry.hwnd) return false;
+  return !facts.holdMs || now < g_held.placedTick + facts.holdMs;
 }
 
 // MultiWM placed the held window itself: it has taken it, and holds it at
-// this frame for holdMs from now. Caller holds PhysicalCoordinatesScope.
+// this frame. Its lease for this placement is published after it: until
+// then, the published one if it still runs, else holdMs from now, as MultiWM
+// starts it. Caller holds PhysicalCoordinatesScope.
 static void FollowMultiWmPlacement(HWND hwnd) {
   WindowFacts facts;
   RECT windowRect{};
@@ -604,9 +619,11 @@ static void FollowMultiWmPlacement(HWND hwnd) {
     EndHold();
     return;
   }
+  const ULONGLONG now = GetTickCount64();
   g_held.windowRect = windowRect;
   g_held.facts = facts;
-  g_held.untilTick = GetTickCount64() + facts.holdMs;
+  g_held.taken = true;
+  g_held.untilTick = facts.entry.leaseUntilTick > now ? facts.entry.leaseUntilTick : now + facts.holdMs;
 }
 
 // The app's frame for a window about to be placed at `current`: while it is

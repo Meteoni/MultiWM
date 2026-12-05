@@ -59,6 +59,14 @@ static BOOL WINAPI RecordPosition(HWND hwnd, HWND after, int x, int y, int width
   return nativeResult;
 }
 
+// SetWindowPos as Windows runs it for an app whose procedure changes the
+// position in WM_WINDOWPOSCHANGING, then passes the message on to DefWindowProc.
+static BOOL WINAPI AdjustingSetWindowPos(HWND hwnd, HWND after, int x, int y, int width, int height, UINT flags) {
+  WINDOWPOS position{hwnd, after, x + 37, y, width, height, flags};  // The app's own change.
+  Companion::DefWindowProcWHook(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&position));
+  return RecordPosition(hwnd, after, position.x, position.y, position.cx, position.cy, position.flags);
+}
+
 static BOOL WINAPI RecordMove(HWND hwnd, int x, int y, int width, int height, BOOL) {
   positionCalls.push_back({hwnd, nullptr, x, y, width, height, 0});
   return nativeResult;
@@ -948,12 +956,77 @@ int main() {
     check(unchanged(appMove(hwnd)), "once holdMs has passed, the app's moves are its own");
     check(unchanged(appMove(hwnd)), "the hold stays ended after holdMs");
 
+    // Once MultiWM has taken the window, the hold ends when MultiWM's own does:
+    // its lease as published, not Keep Windows in Place counted from the takeover.
+    auto trackLeased = [&](ULONGLONG leaseUntil) {
+      body.trackedCount = 1;
+      body.trackedWindows[0] = {static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd)), GetCurrentProcessId(),
+                                GUID{1}, workspace.monitorRect, CompanionAbi::WindowTreatment::Tiled, {}, 0,
+                                leaseUntil};
+      ++body.generation;
+    };
+    // A new show from where the window started, untracked, so it is placed again.
+    auto reshow = [&] {
+      untrack();
+      SetWindowPos(hwnd, nullptr, before.left, before.top, Companion::Width(before), Companion::Height(before),
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+      showPlaced();
+    };
+    body.holdMs = 5000;
+    reshow();
+    landHeld();
+    trackLeased(GetTickCount64() + 100);
+    check(heldAt(appMove(hwnd), testMargins), "while MultiWM's lease runs, the hold goes on");
+    Sleep(150);
+    check(unchanged(appMove(hwnd)), "the hold ends with MultiWM's lease, though Keep Windows in Place is longer");
+    reshow();
+    landHeld();
+    trackLeased(GetTickCount64() + 5000);
+    check(heldAt(appMove(hwnd), testMargins), "the hold goes on while a long lease runs");
+    body.trackedWindows[0].leaseUntilTick = 0;
+    ++body.generation;
+    check(unchanged(appMove(hwnd)), "MultiWM's lease ending early ends the hold");
+
+    // Before the takeover the hold lasts Keep Windows in Place at most, from the
+    // companion's placement; a takeover seen later starts no hold of its own.
+    body.holdMs = 100;
+    reshow();
+    Sleep(150);
+    check(unchanged(appMove(hwnd)), "before the takeover, the hold lasts Keep Windows in Place at most");
+    reshow();
+    landHeld();
+    Sleep(150);
+    track(CompanionAbi::WindowTreatment::Tiled);
+    check(unchanged(appMove(hwnd)), "a takeover first seen after Keep Windows in Place has passed starts no hold");
+    // In Manual mode MultiWM takes no new window, so it lets go of one it hasn't.
+    body.holdMs = 5000;
+    reshow();
+    body.flags = completeFlags & ~CompanionAbi::kFlagAutomaticMode;
+    ++body.generation;
+    check(unchanged(appMove(hwnd)), "in Manual mode, a window MultiWM hasn't taken is released");
+    body.flags = completeFlags;
+    ++body.generation;
+
+    // An app may change the position in its own WM_WINDOWPOSCHANGING before
+    // passing it on: the steering in DefWindowProc holds that too.
+    reshow();
+    landHeld();
+    {
+      const RECT held = Companion::g_held.windowRect;
+      Companion::g_unhookedSetWindowPos = AdjustingSetWindowPos;
+      positionCalls.clear();
+      Companion::SetWindowPosHook(hwnd, nullptr, 900, 900, 600, 500, moveFlags);
+      Companion::g_unhookedSetWindowPos = RecordPosition;
+      check(positionCalls.size() == 1 && positionCalls[0].x == held.left && positionCalls[0].y == held.top &&
+                positionCalls[0].width == Companion::Width(held),
+            "an app's own change in WM_WINDOWPOSCHANGING is held too");
+    }
+
     // Firefox handles both WM_WINDOWPOS messages without DefWindowProc. Its
     // SetWindowPos calls are steered as made, and MultiWM's placements are
     // read from the window's frame.
     body.holdMs = 5000;
-    untrack();
-    showPlaced();
+    reshow();
     landHeld();
     auto steeredCall = [&](LONG x, LONG y, LONG w, LONG h) {
       positionCalls.clear();

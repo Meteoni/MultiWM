@@ -135,7 +135,7 @@ static void SteerHeldMove(HWND hwnd, WINDOWPOS& position, bool fromOtherThread, 
   }
   // Once taken, a frame other than the held one is MultiWM's placement. Seen
   // here for apps that keep WM_WINDOWPOSCHANGED from DefWindowProc (Firefox).
-  if (g_held.untilTick) {
+  if (g_held.taken) {
     PhysicalCoordinatesScope physical;
     RECT now{};
     if (GetWindowRect(hwnd, &now) && !EqualRect(&now, &g_held.windowRect)) FollowMultiWmPlacement(hwnd);
@@ -164,7 +164,7 @@ static void SteerHeldMove(HWND hwnd, WINDOWPOS& position, bool fromOtherThread, 
   position.cx = Width(*target);
   position.cy = Height(*target);
   position.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
-  LogDecision(hwnd, path, g_held.untilTick ? "held where MultiWM placed it"
+  LogDecision(hwnd, path, g_held.taken ? "held where MultiWM placed it"
                                            : "held at the companion's frame until MultiWM takes the window");
 }
 
@@ -178,10 +178,11 @@ static void SteerHeldMove(HWND hwnd, WINDOWPOS& position, bool fromOtherThread, 
 // DeferWindowPosHook, SetWindowPlacementHook). The hold ends:
 //  - when MultiWM has taken the window (its snapshot entry changed, or its own
 //    placement arrived: WM_WINDOWPOSCHANGED from another thread; MultiWM uses
-//    SWP_NOSENDCHANGING, so its moves never reach the steering) and holdMs has
-//    passed since (placement.h, KeepHolding). Each outside placement (taken as
-//    MultiWM's) moves the held frame to where it put the window, and starts
-//    holdMs again; with holdMs zero, it ends the hold;
+//    SWP_NOSENDCHANGING, so its moves never reach the steering) and its lease
+//    on the window has ended (placement.h, KeepHolding). Each outside
+//    placement (taken as MultiWM's) moves the held frame to where it put the
+//    window; with holdMs zero, it ends the hold;
+//  - before the takeover, after holdMs, or once MultiWM won't take the window;
 //  - when the app's thread is not the one asking, the user moves or resizes
 //    it, or it is minimized, maximized, hidden or destroyed;
 //  - when an untracked window turns ineligible (HoldIneligibility), or the
@@ -318,8 +319,9 @@ static std::optional<RECT> AdjustPositionForHint(WINDOWPOS& position, const char
 static BOOL WINAPI SetWindowPosHook(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags) {
   // The held window's own move (g_held is this thread's), steered before the
   // app's procedure, which may keep WM_WINDOWPOSCHANGING from DefWindowProc.
+  // One that passes it on is steered there again (SteerHeldWindow), after the
+  // procedure, which may have changed the position: no PlacementScope here.
   if (!g_placing && hwnd && hwnd == g_held.hwnd && !NeedsPositionHint(hwnd, flags)) {
-    PlacementScope placing;  // Its WM_WINDOWPOSCHANGING isn't steered again.
     WINDOWPOS position{hwnd, after, x, y, cx, cy, flags};
     SteerHeldMove(hwnd, position, false, "SetWindowPos");
     return g_unhookedSetWindowPos(hwnd, after, position.x, position.y, position.cx, position.cy, position.flags);
@@ -346,7 +348,6 @@ static BOOL WINAPI SetWindowPosHook(HWND hwnd, HWND after, int x, int y, int cx,
 // Only a held window's own moves are steered, as in SetWindowPosHook.
 static BOOL WINAPI MoveWindowHook(HWND hwnd, int x, int y, int cx, int cy, BOOL repaint) {
   if (g_placing || !hwnd || hwnd != g_held.hwnd) return g_unhookedMoveWindow(hwnd, x, y, cx, cy, repaint);
-  PlacementScope placing;
   WINDOWPOS position{hwnd, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE};
   SteerHeldMove(hwnd, position, false, "MoveWindow");
   return g_unhookedMoveWindow(hwnd, position.x, position.y, position.cx, position.cy, repaint);
@@ -383,7 +384,6 @@ static BOOL SetHeldWindowPlacement(HWND hwnd, const WINDOWPLACEMENT* placement) 
     EndHold();
     return g_unhookedSetWindowPlacement(hwnd, placement);
   }
-  PlacementScope placing;
   // Non-tool top-level windows store rcNormalPosition in workspace coordinates.
   const bool tool = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
   MONITORINFO monitorInfo{sizeof(monitorInfo)};

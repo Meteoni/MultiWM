@@ -1988,6 +1988,22 @@ static void RunTrackedWindowPublicationTests() {
         "explicit floating treatment is distinguishable from tiled arrivals");
   check(Diagnostics::g_runtime.counters.layoutPlansBuilt == plans && (body->flags & CompanionAbi::kFlagTrackedComplete),
         "ownership publication is complete without additional layout plans");
+  check(hidden->leaseUntilTick == 0 && floated->leaseUntilTick == 0, "a window without a lease publishes none");
+  // The companion's hold after MultiWM takes a window ends with this lease.
+  const ULONGLONG leaseStart = GetTickCount64();
+  Placement::BeginConformanceLease(tiled.hwnd, RECT{0, 0, 800, 600});
+  body = std::make_unique<CompanionAbi::SnapshotBody>();
+  CompanionSnapshot::AppendTrackedWindows(body.get());
+  hidden = find(tiled.hwnd);
+  check(hidden && hidden->leaseUntilTick >= leaseStart + g_settings.conformanceLeaseMs &&
+            hidden->leaseUntilTick <= GetTickCount64() + g_settings.conformanceLeaseMs,
+        "a leased window publishes when its lease ends");
+  Placement::CancelConformanceLease(tiled.hwnd);
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.conformance);
+  body = std::make_unique<CompanionAbi::SnapshotBody>();
+  CompanionSnapshot::AppendTrackedWindows(body.get());
+  hidden = find(tiled.hwnd);
+  floated = find(floating.hwnd);
   Workspace migrated;
   migrated.AdmitMigrated(*workspace.Find(floating.hwnd));
   check(migrated.Find(floating.hwnd)->state == ManageState::Floating && migrated.ActiveCount() == 0 &&
