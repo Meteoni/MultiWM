@@ -76,7 +76,8 @@ are centered as in the Floating layout. The tray icon shows the layout dimmed. A
 the remembered order and sizes. The next pause puts each window back where you left it, so Alt+P switches between
 the tiles and your own arrangement. The first pause leaves windows where they are. In Manual mode, it restores
 their positions from before Alt+T tiled them. While paused or in the Floating layout, Alt+F leaves a window where
-it is and marks it to stay floating when tiling resumes.
+it is and marks it to stay floating when tiling resumes. On a tiled window, Alt+F in Manual mode puts it back
+where it was before Alt+T tiled it; in Automatic mode it centers the window.
 
 In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts
 the windows back where they were, and the tray icon shows the layout dimmed. The next Alt+T tiles them again in that

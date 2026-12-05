@@ -229,6 +229,16 @@ void DemoteFocusedWindow(HWND foreground = GetForegroundWindow()) {
   if (!RotateFocusedSplit(true, foreground)) MoveFocusedWindowOneSlot(false, foreground);
 }
 
+// Where Float Focused puts a tiled window. In Manual mode, back where the user
+// left it before tiling (its remembered frame, if still on this monitor and
+// reachable), as a second Tile Workspace would: the user placed it there.
+// In Automatic mode the remembered frame may be old or one the app chose, so
+// the window is centered at its floating size.
+static Placement::FloatingPlacementHint FloatFocusedPlacement() {
+  using Intent = Placement::FloatingPlacementIntent;
+  return {RuntimeLifecycle::IsAutomaticMode() ? Intent::CenterWithFloatingSize : Intent::RestoreWorkspaceFrame};
+}
+
 void FloatFocusedWindow() {
   ++Diagnostics::g_runtime.counters.floatFocusedCommands;
   auto current = LoadForegroundWorkspace();
@@ -248,11 +258,7 @@ void FloatFocusedWindow() {
   // In the Floating layout (a paused workspace too) the window already floats:
   // it isn't moved, only marked to stay floating when the workspace tiles again.
   const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
-  if (!Reconcile::FloatTiledWindow(
-          key, workspace, tiled,
-          Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::CenterWithFloatingSize})) {
-    return;
-  }
+  if (!Reconcile::FloatTiledWindow(key, workspace, tiled, FloatFocusedPlacement())) return;
   if (floatingLayout) TrayUi::ShowStatusToast(L"Marked as floating", current->monitor);
   Wh_Log(L"Focused window floated %p", tiled);
   Diagnostics::RecordEvent(L"Float Focused hwnd=%p", tiled);

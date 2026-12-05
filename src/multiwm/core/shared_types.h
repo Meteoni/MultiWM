@@ -384,6 +384,7 @@ namespace Placement {
 // record can hold one it waits for (WindowRecord::pendingFloatingPlacement).
 enum class FloatingPlacementIntent {
   PassiveRestore,          // Reuse the remembered floating frame when it is on this monitor.
+  RestoreWorkspaceFrame,   // Restore a reachable saved frame on returning to the Floating layout.
   PreserveAnchor,          // Keep the window centered on `anchor` (where the user dropped it).
   CenterWithFloatingSize,  // Center on the workspace at the remembered/default floating size.
   NewWindowCenter,         // Center at the size a new floating window gets (rules apply).

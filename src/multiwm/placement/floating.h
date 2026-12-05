@@ -102,6 +102,7 @@ static SharedGeometry::FloatingSizeSource FloatingSizeSourceFor(FloatingPlacemen
     case FloatingPlacementIntent::RuleFloatedCenter:
       return SharedGeometry::FloatingSizeSource::Own;
     case FloatingPlacementIntent::PassiveRestore:
+    case FloatingPlacementIntent::RestoreWorkspaceFrame:
     case FloatingPlacementIntent::PreserveAnchor:
     case FloatingPlacementIntent::CenterWithFloatingSize:
     case FloatingPlacementIntent::FailureCenter:
@@ -110,10 +111,36 @@ static SharedGeometry::FloatingSizeSource FloatingSizeSourceFor(FloatingPlacemen
   return SharedGeometry::FloatingSizeSource::Remembered;
 }
 
+// Keep enough of the top edge reachable to drag the window, including a window
+// that spans displays. Use native work areas so insets don't count as obstacles.
+static bool CanGrabFloatingFrame(const RECT& frame, UINT dpi) {
+  const LONG captionHeight = GetSystemMetricsForDpi(SM_CYCAPTION, dpi);
+  const LONG gripY = frame.top + std::min(SharedGeometry::Height(frame), captionHeight) / 2;
+  struct GripCheck {
+    RECT line;
+    LONG minimumWidth;
+    bool reachable = false;
+  } check{{frame.left, gripY, frame.right, gripY + 1},
+          std::min(SharedGeometry::Width(frame), 2 * captionHeight)};
+  EnumDisplayMonitors(
+      nullptr, &check.line,
+      [](HMONITOR monitor, HDC, LPRECT, LPARAM parameter) WINAPI -> BOOL {
+        auto& grip = *reinterpret_cast<GripCheck*>(parameter);
+        MONITORINFO info{sizeof(info)};
+        RECT visible{};
+        grip.reachable = GetMonitorInfoW(monitor, &info) && IntersectRect(&visible, &grip.line, &info.rcWork) &&
+                         SharedGeometry::Width(visible) >= grip.minimumWidth;
+        return !grip.reachable;
+      },
+      reinterpret_cast<LPARAM>(&check));
+  return check.reachable;
+}
+
 // Places a floating window as `hint` asks, by the rule both mods share
 // (SharedGeometry::PlanFloatingPlacement). A drag keeps the user's drop point;
 // a passive restore or a failed tile keeps a remembered frame's center on its
-// own monitor; every other placement is centered on the work area.
+// own monitor. Returning to the Floating layout can reuse a reachable frame
+// outside the work area. Other placements are centered on the work area.
 static bool PlaceFloatingWindowByHint(
     const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
     const FloatingPlacementHint& hint) {
@@ -160,13 +187,18 @@ static bool PlaceFloatingWindowByHint(
       request.rule = SharedGeometry::ResolveFloatingSizeRule(*rule, workArea, targetDpi);
     }
   }
+  const bool restoreWorkspaceFrame = hint.intent == FloatingPlacementIntent::RestoreWorkspaceFrame;
+  std::optional<RECT> savedFrame;
   if (hint.intent == FloatingPlacementIntent::PreserveAnchor) {
     request.center = hint.anchor;
-  } else if ((hint.intent == FloatingPlacementIntent::PassiveRestore ||
+  } else if ((restoreWorkspaceFrame || hint.intent == FloatingPlacementIntent::PassiveRestore ||
               hint.intent == FloatingPlacementIntent::FailureCenter) &&
              record->hasFloatingRect &&
              MonitorFromRect(&record->floatingRect, MONITOR_DEFAULTTONULL) == monitor) {
     request.center = SharedGeometry::RectCenter(record->floatingRect);
+    if (restoreWorkspaceFrame && record->floatingDpi == targetDpi && (request.canResize || request.current)) {
+      savedFrame = record->floatingRect;
+    }
   }
 
   const std::optional<SharedGeometry::FloatingPlacement> placement =
@@ -175,13 +207,24 @@ static bool PlaceFloatingWindowByHint(
   // Fit the app's size limits, asked now (PlacementResizes): SWP_NOSENDCHANGING
   // skips Windows' own clamp, so without this the window is forced past them.
   // Only asked when they apply.
-  RECT target = placement->frame;
   ConstraintProbeRefresh limits;
   const ConstraintProbeRefresh* asked = nullptr;
+  std::optional<SharedGeometry::FrameLimits> frameLimits;
   if (placement->appliesLimits) {
     asked = &limits;
-    if (const auto frameLimits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits)) {
-      target = SharedGeometry::FitFloatingPlacementToLimits(*placement, *frameLimits);
+    frameLimits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits);
+  }
+  RECT target = frameLimits ? SharedGeometry::FitFloatingPlacementToLimits(*placement, *frameLimits)
+                            : placement->frame;
+  bool moveOnly = placement->moveOnly;
+  if (savedFrame) {
+    SIZE size = request.canResize ? *request.remembered : *request.current;
+    if (frameLimits) size = SharedGeometry::ClampSizeToLimits(size, *frameLimits);
+    savedFrame->right = savedFrame->left + size.cx;
+    savedFrame->bottom = savedFrame->top + size.cy;
+    if (CanGrabFloatingFrame(*savedFrame, targetDpi)) {
+      target = *savedFrame;
+      moveOnly = !request.canResize;
     }
   }
   // The window can enter a non-participating physical state while the placement
@@ -190,7 +233,7 @@ static bool PlaceFloatingWindowByHint(
     return false;
   }
   PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target, placement->moveOnly, &result, asked)) return true;
+  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target, moveOnly, &result, asked)) return true;
   // As for a tile, an app that didn't answer or refused is tried again by the
   // lease (PlaceUnderLease); the window waits for this placement meanwhile.
   const WindowRecord* placed = workspace.Find(hwnd);
@@ -460,7 +503,7 @@ static void AwaitRememberedFloatingFrames(Workspace& workspace, UINT dpi) {
   for (HWND hwnd : workspace.TiledWindows()) {
     const WindowRecord* record = workspace.Find(hwnd);
     if (record && record->hasFloatingRect) {
-      workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{});
+      workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{FloatingPlacementIntent::RestoreWorkspaceFrame});
     } else {
       RememberShownFrame(workspace, hwnd, dpi);
     }

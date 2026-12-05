@@ -913,7 +913,7 @@ static void RetryAfterAnswer(HWND hwnd) {
     if (!unplaced && !record->pendingFloatingPlacement && record->constraints.valid) continue;
     if (unplaced && !record->pendingFloatingPlacement && record->hasFloatingRect &&
         IsFloatingPlacementMember(workspace, *record)) {
-      workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{FloatingPlacementIntent::PassiveRestore});
+      workspace.AwaitFloatingPlacement(hwnd, FloatingPlacementHint{FloatingPlacementIntent::RestoreWorkspaceFrame});
       g_workspaces.Save(key, workspace);
     }
     toArrange.push_back(key);

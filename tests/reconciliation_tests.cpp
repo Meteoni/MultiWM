@@ -2007,7 +2007,7 @@ static void RunTileWorkspaceToggleTests() {
   }
 
   // Where the windows are before the first Tile Workspace.
-  FloatingWindowFixture::AppMove(f.hwnd, f.workArea.left + 40, f.workArea.top + 30, 500, 350);
+  FloatingWindowFixture::AppMove(f.hwnd, f.workArea.left - 40, f.workArea.top + 30, 500, 350);
   FloatingWindowFixture::AppMove(second, f.workArea.left + 300, f.workArea.top + 200, 450, 320);
   const RECT firstBefore = FloatingWindowFixture::Frame(f.hwnd);
   const RECT secondBefore = FloatingWindowFixture::Frame(second);
@@ -2040,7 +2040,7 @@ static void RunTileWorkspaceToggleTests() {
   }
   check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstBefore, 1) &&
             Layout::RectsNear(FloatingWindowFixture::Frame(second), secondBefore, 1),
-        "and puts the windows back where they were");
+        "and puts the windows back even if one overhangs the work area");
 
   // Cycle Layout while toggled off tiles again, in the next layout.
   Commands::CycleCurrentWorkspaceLayout(monitor);
@@ -2148,7 +2148,7 @@ static void RunPauseWorkspaceTests() {
         "every window stays where it is");
 
   // The user moves a window while paused; resuming tiles it again as it was.
-  FloatingWindowFixture::AppMove(second, f.workArea.left + 50, f.workArea.top + 60, 400, 300);
+  FloatingWindowFixture::AppMove(second, f.workArea.left - 50, f.workArea.top + 60, 400, 300);
   const RECT moved = FloatingWindowFixture::Frame(second);
   Commands::TogglePauseWorkspace(monitor);
   {
@@ -2167,7 +2167,7 @@ static void RunPauseWorkspaceTests() {
   check(f.Load().PausedLayout() == TileLayout::Columns &&
             Layout::RectsNear(FloatingWindowFixture::Frame(second), moved, 1) &&
             Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstTile, 1),
-        "the next pause puts each window back where it was left");
+        "the next pause restores the old frames even when one overhangs the work area");
   Commands::TogglePauseWorkspace(monitor);
   check(Layout::RectsNear(FloatingWindowFixture::Frame(second), secondTile, 1), "and resuming tiles it again");
 
@@ -2257,17 +2257,44 @@ static void RunPauseWorkspaceTests() {
     tiled.AdmitTiled(FloatingWindowFixture::Record(window));
     tiled.MarkSettled(window);
   }
-  const RECT spot{f.workArea.left + 70, f.workArea.top + 80, f.workArea.left + 570, f.workArea.top + 430};
+  const RECT spot{f.workArea.left - 30, f.workArea.top + 80, f.workArea.right + 130, f.workArea.top + 430};
   tiled.RememberFloatingGeometry(second, spot, f.metrics.dpi);
   g_workspaces.Save(f.key, tiled);
   Placement::ArrangeWorkspace(f.key);
   const RECT stayingTile = FloatingWindowFixture::Frame(f.hwnd);
   Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
   check(Layout::RectsNear(FloatingWindowFixture::Frame(second), spot, 1),
-        "switching to Floating returns a window to its remembered frame");
+        "switching to Floating restores a reachable frame wider than the work area");
   check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), stayingTile, 1) &&
             EqualRect(&f.Load().Find(f.hwnd)->floatingRect, &stayingTile),
         "and leaves one without where it is, remembering that, rather than centring it");
+
+  // The body is still on this monitor, but the top of the window is above
+  // every display and cannot be grabbed after a display change.
+  const LONG offscreenTop = GetSystemMetrics(SM_YVIRTUALSCREEN) - SharedGeometry::ScaleDip(80, f.metrics.dpi);
+  const RECT unreachable{f.workArea.left + 70, offscreenTop, f.workArea.left + 570, f.workArea.top + 350};
+  tiled.RememberFloatingGeometry(second, unreachable, f.metrics.dpi);
+  g_workspaces.Save(f.key, tiled);
+  Placement::ArrangeWorkspace(f.key);
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
+  const RECT recovered = FloatingWindowFixture::Frame(second);
+  const RECT clamped = SharedGeometry::ClampToArea(recovered, f.workArea);
+  check(Layout::RectsNear(recovered, clamped, 1) &&
+            SharedGeometry::Width(recovered) == SharedGeometry::Width(unreachable),
+        "switching to Floating recovers a frame with an unreachable top edge");
+
+  tiled.RememberFloatingGeometry(second, spot, f.metrics.dpi);
+  ShowWindow(second, SW_SHOWMINNOACTIVE);
+  check(tiled.Suspend(second, SuspensionReason::Minimized), "suspend a window before switching to Floating");
+  g_workspaces.Save(f.key, tiled);
+  Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
+  ShowWindow(second, SW_SHOWNOACTIVATE);
+  Workspace floatingWithSuspendedWindow = f.Load();
+  check(floatingWithSuspendedWindow.Restore(second), "return the suspended window to the Floating layout");
+  g_workspaces.Save(f.key, floatingWithSuspendedWindow);
+  Placement::ArrangeWorkspace(f.key);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(second), spot, 1),
+        "a window restored after switching to Floating also gets its reachable saved frame");
 
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u pause workspace checks.\n", check.passed);
@@ -2307,6 +2334,31 @@ static void RunFloatAndTileWindowTests() {
     check(record && record->state == ManageState::Floating && !record->pendingFloatingPlacement &&
               !Layout::RectsNear(FloatingWindowFixture::Frame(second), tile, 1),
           "in a tiled layout it floats and the arrangement places it");
+  }
+
+  // Float Focused in Manual mode puts a tiled window back where the user left
+  // it before tiling, and keeps that frame for a second Tile Workspace; in
+  // Automatic mode it centers the window.
+  {
+    const RECT before{f.workArea.left + 70, f.workArea.top + 80, f.workArea.left + 570, f.workArea.top + 430};
+    seed(TileLayout::Columns);
+    Workspace workspace = f.Load();
+    workspace.RememberFloatingGeometry(second, before, f.metrics.dpi);  // As Tile Workspace records it.
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+    check(!Layout::RectsNear(FloatingWindowFixture::Frame(second), before, 1), "the window is on its tile");
+    workspace = f.Load();
+    check(Reconcile::FloatTiledWindow(f.key, workspace, second, Commands::FloatFocusedPlacement()),
+          "Float Focused in Manual mode");
+    const Workspace floated = f.Load();
+    const WindowRecord* record = floated.Find(second);
+    check(Layout::RectsNear(FloatingWindowFixture::Frame(second), before, 1) && record &&
+              EqualRect(&record->floatingRect, &before),
+          "in Manual mode Float Focused returns the window to its frame from before tiling, and keeps it");
+    g_wm.managementMode = ManagementMode::Automatic;
+    check(Commands::FloatFocusedPlacement().intent == Placement::FloatingPlacementIntent::CenterWithFloatingSize,
+          "in Automatic mode Float Focused centers the window");
+    g_wm.managementMode = ManagementMode::Manual;
   }
 
   // In the Floating layout it already floats: it isn't moved, only marked.
@@ -4139,6 +4191,34 @@ static void RunAnswerRecoveryTests() {
   check(resumeAndDeliverAnswer(), "its answer arrives");
   check(!record().pendingFloatingPlacement && IsCenteredIn(frame(), f.center),
         "once it answers, it is centered");
+  FloatingWindowFixture::ClearLeases();
+
+  // A saved frame past the work area's edge, restored and held: a hold the app
+  // doesn't answer puts back that same frame once it answers, not one moved
+  // inside the work area.
+  const RECT overhang{f.workArea.right - 300, f.workArea.top + 60, f.workArea.right + 100, f.workArea.top + 360};
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Floating);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+    workspace.MarkSettled(hwnd);
+    workspace.RememberFloatingGeometry(hwnd, overhang, f.metrics.dpi);
+    workspace.AwaitFloatingPlacement(
+        hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RestoreWorkspaceFrame});
+    g_workspaces.Save(f.key, workspace);
+  }
+  Placement::ArrangeWorkspace(f.key);
+  check(Layout::RectsNear(frame(), overhang) && FloatingWindowFixture::Lease(hwnd),
+        "returning to the Floating layout restores the frame past the edge, and holds it");
+  offTile();
+  check(pause(), "pause the held window");
+  RunLeaseRepair(hwnd);
+  check(record().lastPlacementResult == PlacementResult::Unresponsive, "putting it back gets no answer");
+  runDeadline();
+  check(!FloatingWindowFixture::Lease(hwnd) && !Layout::RectsNear(frame(), overhang),
+        "the hold ends with the window still where the app put it");
+  check(resumeAndDeliverAnswer(), "its answer arrives");
+  check(Layout::RectsNear(frame(), overhang), "once it answers, it gets the held frame past the edge back");
   FloatingWindowFixture::ClearLeases();
 
   // A keyboard step on a per-window float: the window remembers the step's

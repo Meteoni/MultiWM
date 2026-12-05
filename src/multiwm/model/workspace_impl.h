@@ -940,7 +940,10 @@ bool Workspace::Restore(HWND hwnd) {
   record->hasSavedSlot = false;
   // It may have been suspended before this workspace entered the Floating
   // layout, so it missed that layout's restore of remembered frames.
-  if (layout_ == TileLayout::Floating) record->pendingFloatingPlacement = Placement::FloatingPlacementHint{};
+  if (layout_ == TileLayout::Floating) {
+    record->pendingFloatingPlacement =
+        Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RestoreWorkspaceFrame};
+  }
   SyncLayoutState();
   DebugValidateMutation(L"Workspace::Restore");
   return true;
