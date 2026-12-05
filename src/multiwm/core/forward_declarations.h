@@ -63,6 +63,11 @@ namespace Overlay {
 static bool IsOverlayThread(DWORD threadId);
 }  // namespace Overlay
 
+namespace WindowBorders {
+// Defined in app/window_borders.h.
+static void RefreshAfterSettledPass(const std::vector<HWND>& dirtyWindows);
+}  // namespace WindowBorders
+
 namespace DragPreview {
 // Defined in app/drag_preview.h.
 static void End(HWND source);

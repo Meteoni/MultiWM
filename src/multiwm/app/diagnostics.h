@@ -1211,6 +1211,15 @@ static void DumpConfigurationSnapshot(ReportBuilder& report) {
                 g_settings.dragPreviewFillOpacity, g_settings.dragPreviewOutlineOpacity, g_settings.dragPreviewOutlineWidthDip,
                 g_settings.dragPreviewOutlineRadiusDip, g_settings.dragPreviewIconSizeDip, g_settings.dragPreviewFadeMs);
   }
+  if (g_settings.borderColorsEnabled) {
+    const COLORREF focused = g_wm.borders.focusedColor, pinned = g_wm.borders.pinnedColor;
+    report.Line(L"Border colors: focused=#%02X%02X%02X%ls pinned=#%02X%02X%02X%ls colored windows=%zu",
+                GetRValue(focused), GetGValue(focused), GetBValue(focused),
+                g_settings.focusedBorderColor ? L"" : L" (accent)", GetRValue(pinned), GetGValue(pinned),
+                GetBValue(pinned), g_settings.pinnedBorderColor ? L"" : L" (derived)", g_wm.borders.colored.size());
+  } else {
+    report.Line(L"Border colors: off");
+  }
   report.Line(
       L"Automatic insertion position: %ls",
       g_settings.automaticNewWindowPosition == AutomaticNewWindowPosition::AfterFocused

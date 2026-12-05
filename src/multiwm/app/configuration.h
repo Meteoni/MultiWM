@@ -97,6 +97,29 @@ static std::wstring TrimSettingText(std::wstring_view text) {
   return std::wstring(text.substr(first, last - first));
 }
 
+// A color written as #RRGGBB (the # optional, any letter case), as a COLORREF.
+static std::optional<COLORREF> ParseColorSetting(std::wstring_view text) {
+  if (text.starts_with(L'#')) text.remove_prefix(1);
+  if (text.size() != 6 || !std::ranges::all_of(text, [](wchar_t ch) { return std::iswxdigit(ch) != 0; })) {
+    return std::nullopt;
+  }
+  const unsigned long rgb = std::wcstoul(std::wstring(text).c_str(), nullptr, 16);
+  return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+
+// A Border Color setting: blank for no color of the user's (MultiWM chooses).
+// An unreadable one is noted and treated as blank.
+static std::optional<COLORREF> ReadBorderColorSetting(PCWSTR name, PCWSTR label) {
+  const std::wstring text = TrimSettingText(WindhawkUtils::StringSetting::make(name).get());
+  if (text.empty()) return std::nullopt;
+  const std::optional<COLORREF> color = ParseColorSetting(text);
+  if (!color) {
+    Wh_Log(L"Invalid %ls setting '%ls'; using the default color", name, text.c_str());
+    NoteSettingProblem(L"%ls needs a color like #0078D4; using the default", label);
+  }
+  return color;
+}
+
 UINT ParseHotkeyKey(PCWSTR str) {
   if (!str || !str[0]) return 0;
 
@@ -988,6 +1011,14 @@ void LoadSettings() {
       ReadBoundedIntSetting(L"appearance.DragPreview.AppIconSize", L"Drag Preview App Icon Size", 0, 64, 32);
   g_settings.dragPreviewFadeMs =
       ReadBoundedIntSetting(L"appearance.DragPreview.FadeDurationMs", L"Drag Preview Fade Duration", 0, 500, 96);
+  g_settings.borderColorsEnabled = Wh_GetIntSetting(L"appearance.BorderColor.Enabled") != 0;
+  g_settings.focusedBorderColor = g_settings.pinnedBorderColor = std::nullopt;
+  if (g_settings.borderColorsEnabled) {
+    g_settings.focusedBorderColor =
+        ReadBorderColorSetting(L"appearance.BorderColor.Focused", L"Focused Window Border Color");
+    g_settings.pinnedBorderColor =
+        ReadBorderColorSetting(L"appearance.BorderColor.Pinned", L"Pinned Window Border Color");
+  }
   g_settings.automaticNewWindowPosition =
       StringSettingIs(L"general.AutomaticNewWindowPosition", L"after_focused")
       ? AutomaticNewWindowPosition::AfterFocused : AutomaticNewWindowPosition::LastSlot;

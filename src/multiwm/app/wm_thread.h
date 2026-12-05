@@ -351,6 +351,7 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
     case WM_APP_FOREGROUND_CHANGED: {
       HWND hwnd = reinterpret_cast<HWND>(msg.wParam);
       FollowForegroundKeys();
+      WindowBorders::FollowFocus(hwnd);
       RememberManagedForeground(hwnd);
       if (g_settings.windowRulesWatchFocus && hwnd) {
         if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) {
@@ -412,6 +413,10 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
 
     case WM_APP_RECONCILE_NOW:
       Reconcile::ReconcileDeferredLifecycle();
+      return WmMessageDisposition::Handled;
+
+    case WM_APP_ACCENT_COLOR_CHANGED:
+      WindowBorders::RefreshAll();
       return WmMessageDisposition::Handled;
     case WM_TIMER:
       // Actor timers are created with SetTimer(nullptr, ...). A window timer can
@@ -616,6 +621,7 @@ DWORD WINAPI HotkeyThreadProc(LPVOID) {
   const std::vector<const wchar_t*> unavailableHotkeys = RegisterConfiguredHotkeys();
   FollowForegroundKeys();  // The window focused now may keep some.
   InitializeCurrentDesktopWorkspaces();
+  WindowBorders::RefreshAll();  // Also undoes colors a reload turned off.
 
   if (!TrayUi::Initialize()) {
     Wh_Log(L"Tiling layout tray icon unavailable; window management remains active");

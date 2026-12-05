@@ -61,6 +61,8 @@ back where they were and dims the tray icon until you tile again.
 Turn on **Arrow Key Shortcuts** under Hotkeys to focus (Alt+Arrow), move (Alt+Shift+Arrow) and resize (Alt+Shift+Win+Arrow)
 windows by where they are on screen, tiled or floating. They are off by default because Alt+Left and Alt+Right are Back and Forward in browsers.
 
+Turn on **Border Color** under Appearance to color the focused window's border, and the borders of windows pinned to all desktops in a second color.
+
 A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
 
 ## Contributing
@@ -276,6 +278,19 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
       $description: How long the preview takes to fade (0-500). Set to 0 for instant changes.
     $name: Drag Preview
     $description: Preview a tiled window drag when Tiled Window Drag Action is set to swap.
+  - BorderColor:
+    - Enabled: false
+      $name: Color Window Borders
+      $description: Color the border of the focused window and of windows pinned to all desktops. Turn off other mods that color borders.
+    - Focused: ""
+      $name: Focused Window
+      #! $showIf: {Enabled: true}
+      $description: A color such as #0078D4. Blank uses your accent color.
+    - Pinned: ""
+      $name: Pinned Windows
+      #! $showIf: {Enabled: true}
+      $description: Shown even while the window has focus. Blank uses a color opposite the focused window's.
+    $name: Border Color
   - CustomIcons:
       - - Layout: master_stack
           $name: Layout
@@ -693,6 +708,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 #include "platform/virtual_desktop.h"
 
 // Process lifetime, presentation and the WM thread's message loop.
+#include "app/window_borders.h"
 #include "app/popup_surface.h"
 #include "app/overlay.h"
 #include "app/runtime_lifecycle.h"
@@ -742,6 +758,8 @@ void WhTool_ModUninit() {
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
     g_wm.ruleRuns.onTop.clear();
+    // Give back Windows' own borders; a settings reload recolors instead.
+    WindowBorders::RestoreAll();
   }
   Wh_Log(L"MultiWM mod uninitialized");
 }

@@ -798,6 +798,14 @@ static LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT message, WPARAM wParam,
 
     case WM_SETTINGCHANGE:
       HandleThemeChanged();
+      // The accent color changed. Window borders are recolored from the WM
+      // thread's queue: this message is sent, and while a sent message is
+      // handled, COM (asked whether a window is pinned) can't call out.
+      if (lParam && wcscmp(reinterpret_cast<PCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+        if (const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire)) {
+          PostThreadMessageW(threadId, WM_APP_ACCENT_COLOR_CHANGED, 0, 0);
+        }
+      }
       if (wParam == SPI_SETWORKAREA) {
         RebuildIconsIfResized();
         RuntimeLifecycle::NotifyDisplayTopologyChanged();

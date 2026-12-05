@@ -1200,6 +1200,7 @@ static void HandleViewVirtualDesktopChanged() {
   InterlockedExchange(&g_vd.viewChangeQueued, 0);
   // Pinning an app can change the desktop reported for several known windows.
   RequeueDirtyWindows(g_workspaces.KnownWindows());
+  g_wm.borders.pinsChanged = true;  // Of any window, managed or not.
   ScheduleLifecycleReconcile(nullptr);
 }
 
@@ -1538,6 +1539,7 @@ static void ReconcileDeferredLifecycle() {
   ProcessWindowOverflow();
   FollowInitiallyPlacedWindow();
   RunDiscoveredWindowRules();
+  WindowBorders::RefreshAfterSettledPass(dirtyWindows);
   // Ordinary lifecycle work updates the icon/tooltip for the monitor the tray is
   // already representing. Only a foreground event or explicit workspace command
   // retargets that single shell icon to another monitor.

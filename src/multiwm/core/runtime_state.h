@@ -486,6 +486,20 @@ struct WmRuntime {
     }
   } ruleRuns;
 
+  // Window border colors (WindowBorders). `colored` outlives a settings reload,
+  // as Keep on Top's `onTop` does, so a reload that turns colors off, and
+  // unloading, can give those windows Windows' own border back. A destroyed
+  // window is forgotten.
+  struct Borders {
+    std::unordered_set<HWND> colored;  // Given a color other than Windows' default.
+    HWND focused = nullptr;            // The foreground window, as last told.
+    COLORREF focusedColor = 0;         // The colors in use, set by WindowBorders::RefreshAll.
+    COLORREF pinnedColor = 0;
+    // A pin may have changed (no window event says so, ADR 0006): every window
+    // is recolored after the next settled pass.
+    bool pinsChanged = false;
+  } borders;
+
   // Local space-related floats batched by the current user command, if any.
   std::vector<SpaceFloat>* commandReleases = nullptr;
 
@@ -534,6 +548,8 @@ struct WmRuntime {
     ghosts.clear();
     ruleRuns.RediscoverAfterReload();
     ruleRuns.onTopChecked = false;
+    borders.focused = nullptr;
+    borders.pinsChanged = false;
     arrowHotkeysPaused = false;
     closeHotkeyPaused = false;
   }

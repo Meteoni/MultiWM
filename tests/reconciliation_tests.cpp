@@ -5581,9 +5581,10 @@ static void RunDiagnosticReportShapeTest() {
     digest *= 1099511628211ull;
   }
   // Includes the adaptive split settings measured from saved dividers, and the
-  // recent events of the test before it (RunConformanceLocationTests).
+  // recent events of the test before it (RunConformanceLocationTests), and
+  // the border colors line ("off" here).
   // Intentional report format changes must update this value.
-  if (digest != 0x5edbc256514522adull) {
+  if (digest != 0x3e26067b4a86672full) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
@@ -5765,6 +5766,91 @@ static void RunDeferredRestartTests() {
 
 // A setting problem whose text doesn't fit the toast line is cut off, never
 // dropped, and a quoted user value is shortened so the reason stays visible.
+// Border colors: how a color setting reads, the pinned color derived from the
+// focused one, which color a window gets, and that MultiWM undoes only the
+// colors it wrote. RefreshAll with colors on is left out: it would recolor
+// every window on the desktop running the tests.
+static void RunWindowBorderTests() {
+  unsigned checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  using Configuration::ParseColorSetting;
+  check(ParseColorSetting(L"#0078D4") == RGB(0x00, 0x78, 0xD4) && ParseColorSetting(L"0078d4") == RGB(0x00, 0x78, 0xD4),
+        "a color reads as #RRGGBB, the # optional, in either case");
+  check(!ParseColorSetting(L"") && !ParseColorSetting(L"#0078D") && !ParseColorSetting(L"#GG78D4") &&
+            !ParseColorSetting(L"#0078D40"),
+        "anything else isn't a color");
+
+  // The derived color keeps the lightness and takes the opposite hue.
+  constexpr double kPi = 3.14159265358979323846;
+  auto hueOf = [](const WindowBorders::Oklab& lab) { return std::atan2(lab.b, lab.a); };
+  for (const COLORREF accent : {RGB(0x00, 0x78, 0xD4), RGB(0xE8, 0x11, 0x23), RGB(0x10, 0x7C, 0x10),
+                                RGB(0xFF, 0xB9, 0x00), RGB(0x88, 0x17, 0x98)}) {
+    const WindowBorders::Oklab from = WindowBorders::ToOklab(accent);
+    const WindowBorders::Oklab to = WindowBorders::ToOklab(WindowBorders::DerivePinnedColor(accent));
+    const double turn = std::fabs(std::remainder(hueOf(to) - hueOf(from), 2 * kPi));
+    check(std::fabs(turn - kPi) < 0.1, "the pinned color takes the focused color's opposite hue");
+    check(std::fabs(to.l - from.l) < 0.02, "and keeps its lightness");
+    check(std::hypot(to.a, to.b) > 0.03, "and is no grey");
+  }
+  for (const COLORREF grey : {RGB(0x80, 0x80, 0x80), RGB(0xFF, 0xFF, 0xFF), RGB(0x00, 0x00, 0x00)}) {
+    const WindowBorders::Oklab to = WindowBorders::ToOklab(WindowBorders::DerivePinnedColor(grey));
+    check(std::hypot(to.a, to.b) > 0.05 && std::fabs(hueOf(to) - 70.0 * kPi / 180.0) < 0.1,
+          "a grey focused color gives an amber pinned color");
+  }
+
+  const COLORREF focusedColor = RGB(1, 2, 3), pinnedColor = RGB(4, 5, 6);
+  check(WindowBorders::ChooseColor(true, true, focusedColor, pinnedColor) == pinnedColor &&
+            WindowBorders::ChooseColor(true, false, focusedColor, pinnedColor) == pinnedColor,
+        "a pinned window shows the pinned color, focused or not");
+  check(WindowBorders::ChooseColor(false, true, focusedColor, pinnedColor) == focusedColor,
+        "the focused window shows the focused color");
+  check(!WindowBorders::ChooseColor(false, false, focusedColor, pinnedColor), "any other window keeps Windows' border");
+
+  // A cloaked window, so the desktop running the tests doesn't change.
+  const HWND window = CreateWindowExW(0, L"STATIC", L"MultiWM border color test", WS_OVERLAPPEDWINDOW, 100, 100, 400,
+                                      300, nullptr, nullptr, nullptr, nullptr);
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  ShowWindow(window, SW_SHOWNOACTIVATE);
+  const HWND tool = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 100, 100, 400, 300, nullptr,
+                                    nullptr, nullptr, nullptr);
+  DwmSetWindowAttribute(tool, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  ShowWindow(tool, SW_SHOWNOACTIVATE);
+  check(WindowBorders::HasColorableBorder(window) && !WindowBorders::HasColorableBorder(tool),
+        "an app window has a border to color; a tool window doesn't");
+
+  const auto savedBorders = g_wm.borders;
+  const bool savedEnabled = g_settings.borderColorsEnabled;
+  g_settings.borderColorsEnabled = true;
+  g_wm.borders.focusedColor = focusedColor;
+  g_wm.borders.pinnedColor = pinnedColor;
+  WindowBorders::FollowFocus(window);
+  check(g_wm.borders.colored.contains(window), "focusing a window colors its border");
+  WindowBorders::FollowFocus(tool);
+  check(!g_wm.borders.colored.contains(window) && !g_wm.borders.colored.contains(tool),
+        "focus moving on gives it Windows' border back; a tool window isn't colored");
+  WindowBorders::FollowFocus(window);
+  g_settings.borderColorsEnabled = false;
+  WindowBorders::FollowFocus(tool);
+  check(g_wm.borders.colored.contains(window), "with colors off, focus changes color nothing");
+  WindowBorders::RefreshAll();
+  check(g_wm.borders.colored.empty(), "turning colors off gives back every border MultiWM colored");
+
+  g_settings.borderColorsEnabled = true;
+  WindowBorders::FollowFocus(window);
+  WindowBorders::RestoreAll();
+  check(g_wm.borders.colored.empty(), "unloading gives back every border MultiWM colored");
+
+  g_settings.borderColorsEnabled = savedEnabled;
+  g_wm.borders = savedBorders;
+  DestroyWindow(tool);
+  DestroyWindow(window);
+  std::printf("Passed %u window border checks.\n", checks);
+}
+
 static void RunSettingProblemTextTests() {
   unsigned checks = 0;
   auto check = [&](bool passed, const char* message) {
@@ -6348,6 +6434,7 @@ int main() {
   RunComRefOwnershipTests();
   RunCompanionObjectSecurityTests();
   RunSettingProblemTextTests();
+  RunWindowBorderTests();
   RunDeferredRestartTests();
   RunDesktopReconciliationTests();
   RunDiscoveryResultTests();

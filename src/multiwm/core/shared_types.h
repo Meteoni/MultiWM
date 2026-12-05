@@ -255,6 +255,8 @@ constexpr UINT WM_APP_CONVERT_OLD_WINDOW_RULES = WM_APP + 12;  // Old rule forma
 constexpr UINT WM_APP_PAUSE_WORKSPACE = WM_APP + 13;  // wParam: the HMONITOR.
 // lParam: a window that answered after it didn't (Placement::WatchForAnswer).
 constexpr UINT WM_APP_WINDOW_ANSWERED = WM_APP + 14;
+// Windows' accent color changed: window borders are colored again.
+constexpr UINT WM_APP_ACCENT_COLOR_CHANGED = WM_APP + 15;
 enum class WmMessageDisposition {
   Handled,
   DispatchToWindows,
@@ -491,6 +493,11 @@ struct SettingsState {
   LONG dragPreviewOutlineRadiusDip = 8;
   LONG dragPreviewIconSizeDip = 32;
   UINT dragPreviewFadeMs = 96;
+  // Window border colors (WindowBorders). No color chosen means the accent
+  // color for the focused window and one derived from it for pinned windows.
+  bool borderColorsEnabled = false;
+  std::optional<COLORREF> focusedBorderColor;
+  std::optional<COLORREF> pinnedBorderColor;
   AutomaticNewWindowPosition automaticNewWindowPosition =
       AutomaticNewWindowPosition::LastSlot;
   TileLayout defaultLayout = TileLayout::MasterStack;
