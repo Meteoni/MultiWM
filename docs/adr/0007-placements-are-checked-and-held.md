@@ -6,7 +6,7 @@ status: accepted
 
 MultiWM places a workspace's window synchronously and keeps watching the result. Before a placement that resizes the window, it asks for the window's size limits (`WM_GETMINMAXINFO`, `PlacementResizes`). The reply also shows whether the app answers. The placement then gets a lease that retries it if it was refused and holds it if it landed (`PlaceUnderLease`). A window that didn't answer gets one `WM_NULL` through `SendMessageCallback` and is retried when it answers, however late (`WatchForAnswer`). The rules are numbered at the top of `placement/conformance.h`, and tiled and floating windows follow the same ones. The rule was set after WinRAR on a Floating workspace never got centered: its first placement went unanswered and nothing tried again. A lease is only safe if its target is one the app can accept and it ends only for a real reason, so every part of this is needed.
 
-During a lease, only a drag counts as the user's move. Every other move is treated as the app's and is put back, even onto another monitor. Users move and resize windows with the mouse, so a keyboard move within the lease's few seconds is rare, and undoing it once is accepted (see `docs/KNOWN_ISSUES.md`).
+During a lease, only a drag counts as the user's move. Every other move is treated as the app's and is put back, even onto another monitor. Users move and resize windows with the mouse, so a keyboard move within the lease's few seconds is rare, and undoing it, each time until the lease ends, is accepted (see `docs/KNOWN_ISSUES.md`).
 
 ## Considered Options
 

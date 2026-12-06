@@ -2,7 +2,7 @@
 
 Behavior that is understood but not yet resolved.
 
-## A keyboard or tool move right after a placement is undone once
+## A keyboard or tool move right after a placement is undone
 
 For a few seconds after MultiWM places a window (Keep Windows in Place, 3 s by
 default), it puts the window back if the window moves, because many apps restore
@@ -13,7 +13,8 @@ other move, so it looks exactly like the app snapping back: Win+Arrow and
 Win+Shift+Arrow (measured: Win+Left raises only location changes), probably the
 Snap Layouts flyout, and the hotkeys of snapping tools and scripts (FancyZones'
 keyboard snapping, AltSnap's keyboard step, an AutoHotkey WinMove). Inside
-that time such a move is undone once; repeating it afterwards works.
+that time such a move is undone however often it is repeated; once the time is
+up, it works.
 
 In practice this affects floating windows, just after they are centered, reset
 or stepped, and a tiled window sent to another monitor in that time. MultiWM
@@ -23,26 +24,16 @@ A possible refinement: take a move as Windows' own keyboard move when the Win ke
 is held as it arrives. That is a heuristic: events are handled a moment after
 the move, when the key may already be up, and it covers no other tool.
 
-## Switching to the Floating layout stacks windows that have never floated
+## An app's batched move can be lost when the companion's hold ends
 
-A window has no remembered floating frame until it has been floated once (by
-Float Focused, a drag that floats it, or an earlier time in the Floating
-layout). When a workspace switches to the Floating layout, each member waits for
-its remembered frame (`AwaitRememberedFloatingFrames`), and arrangement centers
-every such window at the same frame:
-a matching rule's Floating Size, or the configured default floating size. Several
-never-floated windows therefore land on exactly the same rectangle, one on top of
-another. A suspended member restored into a Floating workspace is centered the
-same way.
+If an app queues a move with `DeferWindowPos` while the companion is holding
+the window, the companion can replace the requested frame with the held frame.
+If the app calls `EndDeferWindowPos` after the hold ends, Windows still applies
+the frame stored in the batch. The window can stay on its tile despite the
+app's move.
 
-MultiWM deliberately records no floating frame when it first admits a window. The
-frame a window has at that moment is often a placeholder (some apps show at the
-system minimum size and resize afterwards) or, with the companion, already its
-tile. Floating sizes come only from window rules, the configured default, or a
-frame the window has actually floated at.
-
-Possible resolutions: keep each window at its current frame when the layout
-switches, or cascade them.
+A possible fix is to keep the app's original request and decide whether to
+substitute the held frame when the batch is applied.
 
 ## A new window can jump when its minimum size exceeds the predicted tile
 
@@ -90,6 +81,16 @@ settling, the companion therefore uses only the first published tile, which need
 no turn; a window that doesn't fit that one gets no hint and shows where the app
 puts it, then MultiWM moves it.
 
+## An elevated app can lose its custom border color
+
+With Border Color enabled and the companion running inside an elevated app,
+Windows can refuse MultiWM's border color write. The companion still blocks
+the app's own `DWMWA_BORDER_COLOR` writes because it checks the global setting.
+The window can keep its default or previous border color.
+
+A possible fix is to have the companion block an app's writes only for windows
+where MultiWM has successfully set and still owns the border color.
+
 ## Foreground tracking can lag a handoff Windows doesn't announce
 
 An app can activate a window while Start, Search or Quick Settings still holds
@@ -117,3 +118,5 @@ instead of the switcher.
 
 The classic switcher (`TaskSwitcherWnd`, selected through the registry) still
 needs a trace.
+
+## Does Alt 0 Have Stricter Limits than Alt - and +?

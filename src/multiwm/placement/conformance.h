@@ -7,7 +7,7 @@
 //     that lands is held against the app moving the window away, also to
 //     another monitor, until the deadline's verdict. Only a drag is the
 //     user's: users move and resize windows with the mouse, and a keyboard
-//     move within the lease is rare enough to be undone once.
+//     move within the lease is rare enough to be undone, each time.
 //  2. A lease ends early only for a reason: the window closed, left its
 //     desktop, changed state, or was dragged; its
 //     layout or its tile changed, and it is placed again; the displays or the
