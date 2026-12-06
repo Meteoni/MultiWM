@@ -139,8 +139,10 @@ static bool HasColorableBorder(HWND hwnd) {
   return (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) || !(style & WS_POPUP);
 }
 
+static decltype(&DwmSetWindowAttribute) g_setWindowAttribute = DwmSetWindowAttribute;
+
 static bool SetBorderColor(HWND hwnd, COLORREF color) {
-  return SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color, sizeof(color)));
+  return SUCCEEDED(g_setWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color, sizeof(color)));
 }
 
 // Gives `hwnd` the border it should have now. Written even when it should have
@@ -162,30 +164,12 @@ static void Refresh(HWND hwnd) {
   }
 }
 
-// The window in front: GetForegroundWindow in production. Tests choose it, as
-// theirs is whatever window is in front on the machine running them.
-static HWND (*g_foregroundWindow)() = [] { return GetForegroundWindow(); };
-
-// The window that has focus, told that `hwnd` came to the front: the window in
-// front now, or `hwnd` while Windows reports none, as it does for a moment
-// during a switch. A ghost stands for its hung window: Windows sends no
-// foreground event when the window comes back (traced). None while MultiWM's
-// own window (the tray menu's) is in front: as with the Start menu, the window
-// that had focus loses the focus color, and MultiWM's never takes it.
-static HWND WindowInFront(HWND hwnd) {
-  const HWND now = g_foregroundWindow();
-  const HWND front = now ? now : hwnd;
-  if (!front || Platform::WindowEvents::IsOwnWindow(front)) return nullptr;
-  const HWND hung = Platform::Windows::HungWindowOfGhost(front);
-  return hung ? hung : front;
-}
-
 // Recolors every window: at startup and after a settings change (which may
 // have turned colors off, giving the windows MultiWM colored Windows' border
 // back), when the accent color changes, and after a pin may have changed.
 static void RefreshAll() {
   g_wm.borders.pinsChanged = false;
-  g_wm.borders.focused = WindowInFront(nullptr);
+  g_wm.borders.focused = g_wm.front;
   g_wm.borders.focusedColor = g_settings.focusedBorderColor.value_or(ReadAccentColor());
   g_wm.borders.pinnedColor = g_settings.pinnedBorderColor.value_or(DerivePinnedColor(g_wm.borders.focusedColor));
   g_wm.borders.unfocusedColor = ReadInactiveColor();
@@ -207,7 +191,8 @@ static void RefreshAll() {
 // Placement::WatchForAnswer does). The answers cover work the app does while
 // handling its activation messages, however long that takes. Posted work
 // (Electron's border write, for example) can run after both asks. The last
-// answer schedules a final write on a shared 50 ms timer, as in GlazeWM.
+// answer gives its window 50 ms before the final write. One timer wakes for
+// the pending windows' deadlines.
 // The companion, when installed, blocks apps' own writes while colors are on.
 // Refresh uses current focus, so late answers are harmless. The callback can
 // run inside any message retrieval, so it only posts WM_APP_BORDER_ANSWERED;
@@ -216,7 +201,8 @@ static void RefreshAll() {
 // How many times, after a focus change, a window is asked to answer and its
 // color is written again.
 constexpr ULONG_PTR kAnswerRewrites = 2;
-constexpr UINT kLateRewriteDelayMs = 50;
+constexpr std::chrono::milliseconds kLateRewriteDelay{50};
+static std::chrono::steady_clock::time_point (*g_borderClock)() = std::chrono::steady_clock::now;
 
 static VOID CALLBACK OnBorderAnswer(HWND hwnd, UINT, ULONG_PTR asksLeft, LRESULT) {
   PostThreadMessageW(GetCurrentThreadId(), WM_APP_BORDER_ANSWERED, asksLeft, reinterpret_cast<LPARAM>(hwnd));
@@ -228,25 +214,25 @@ static void RewriteAfterAnswer(HWND hwnd, ULONG_PTR asks) {
 }
 
 // WM_APP_BORDER_ANSWERED: writes the color and either asks again or queues the
-// final rewrite. Answers received while the timer is armed share its wakeup.
+// final rewrite. A new answer can only extend a deadline or add a later one,
+// so an already armed timer can keep its wakeup.
 static void RewriteAnswered(HWND hwnd, ULONG_PTR asksLeft) {
   Refresh(hwnd);
   if (asksLeft) {
     RewriteAfterAnswer(hwnd, asksLeft);
   } else if (IsWindow(hwnd)) {
-    if (!g_wm.timers.borders) g_wm.timers.borders = SetTimer(nullptr, 0, kLateRewriteDelayMs, nullptr);
-    if (g_wm.timers.borders) g_wm.borders.pendingRewrites.insert(hwnd);
+    const auto due = g_borderClock() + kLateRewriteDelay;
+    if (!g_wm.timers.borders) {
+      g_wm.timers.borders = SetTimer(nullptr, 0, static_cast<UINT>(kLateRewriteDelay.count()), nullptr);
+    }
+    if (g_wm.timers.borders) g_wm.borders.pendingRewrites.insert_or_assign(hwnd, due);
   }
 }
 
-// Moves the focused color from the window that had focus to `hwnd`, and writes
-// both again once each app has handled the change. A foreground event can come
-// after a later change: Alt+Tab's switcher, closing, sends one after the
-// window it switched to has come to the front, and none follows for that
-// window (traced). So the window in front now is followed, not the event's.
+// Paints the foreground chosen by the WM thread and rewrites both affected
+// borders once the apps have handled the change.
 static void FollowFocus(HWND hwnd) {
   if (!g_settings.borderColorsEnabled) return;
-  hwnd = WindowInFront(hwnd);
   const HWND previous = std::exchange(g_wm.borders.focused, hwnd);
   if (previous != hwnd) {
     Refresh(previous);
@@ -256,15 +242,27 @@ static void FollowFocus(HWND hwnd) {
   RewriteAfterAnswer(hwnd, kAnswerRewrites);
 }
 
-// The final rewrite. Also a safety net: a foreground event handled while
-// Windows reported no window in front was taken as it came (WindowInFront),
-// so focus moves now if another window turned out to be in front.
+// The final rewrite uses the foreground already chosen by the WM thread.
 static void ProcessBorderRewriteTimer() {
   RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
-  const auto pending = std::exchange(g_wm.borders.pendingRewrites, {});
-  const HWND focused = g_wm.borders.focused;
-  if (WindowInFront(focused) != focused) FollowFocus(focused);
-  for (HWND hwnd : pending) Refresh(hwnd);
+  auto& pending = g_wm.borders.pendingRewrites;
+  const auto now = g_borderClock();
+  auto nextDue = std::chrono::steady_clock::time_point::max();
+  std::vector<HWND> ready;
+  for (auto rewrite = pending.begin(); rewrite != pending.end();) {
+    if (rewrite->second <= now) {
+      ready.push_back(rewrite->first);
+      rewrite = pending.erase(rewrite);
+    } else {
+      nextDue = std::min(nextDue, rewrite->second);
+      ++rewrite;
+    }
+  }
+  if (!pending.empty()) {
+    const auto delay = std::chrono::ceil<std::chrono::milliseconds>(nextDue - now);
+    g_wm.timers.borders = SetTimer(nullptr, 0, static_cast<UINT>(delay.count()), nullptr);
+  }
+  for (HWND hwnd : ready) Refresh(hwnd);
 }
 
 // After a settled pass: every window when a pin may have changed, else the

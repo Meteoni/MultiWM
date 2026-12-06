@@ -117,6 +117,10 @@ native min/max restores using app-cloaked windows on a private Win32 desktop.
 None of the suites switches the input desktop or real virtual desktops, or moves
 other apps. Executables go under `output/tests/`.
 
+On an active Windows desktop, set `MULTIWM_TEST_VISIBLE_BORDER=1` before running
+the reconciliation suite to also check the rendered border color. This opt-in
+check briefly shows a test window without activating it.
+
 `run.ps1` builds a small isolated launcher and starts each test with
 `PROCESS_CREATION_MITIGATION_POLICY_BLOCK_NON_MICROSOFT_BINARIES_ALWAYS_ON`.
 The launcher verifies the child's Microsoft-signed-only policy while it is

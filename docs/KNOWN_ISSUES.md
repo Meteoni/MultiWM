@@ -89,3 +89,31 @@ later arrival, which the published tiles don't model. While another arrival is
 settling, the companion therefore uses only the first published tile, which needs
 no turn; a window that doesn't fit that one gets no hint and shows where the app
 puts it, then MultiWM moves it.
+
+## Foreground tracking can lag a handoff Windows doesn't announce
+
+An app can activate a window while Start, Search or Quick Settings still holds
+the foreground (traced on 26320). MultiWM checks the live foreground on WinEvents,
+shell activation messages, and when the current window minimizes, hides, cloaks
+or closes. One check 50 ms later picks up handoffs that were still settling.
+Borders and Leave … to App properties follow the same window. A handoff after
+that check with no further signal can still leave both stale until another
+foreground check.
+
+## A paused hotkey can fail to resume
+
+Another program can claim a key combination while MultiWM temporarily leaves it to
+the task switcher or a matching app. If re-registering fails, MultiWM logs the
+failure and the hotkey may stay unavailable until a settings reload.
+
+## Arrow keys aren't paused for the first moment of Alt+Tab
+
+The task switcher takes the front while still cloaked, and Windows can report it
+in front after it closed and cloaked again (both traced on 26320; after an Esc
+the hidden switcher really keeps the focus). So it keeps the arrow keys only
+while uncloaked, re-read when it cloaks or uncloaks. In the 30–240 ms between
+the switcher taking the front and uncloaking, an Alt+arrow goes to MultiWM
+instead of the switcher.
+
+The classic switcher (`TaskSwitcherWnd`, selected through the registry) still
+needs a trace.

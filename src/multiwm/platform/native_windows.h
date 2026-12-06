@@ -3,6 +3,14 @@
 
 namespace Platform::Windows {
 
+// Commands can read Windows at execution time. The WM thread uses the same
+// observation when it updates all the consumers of a foreground change.
+static HWND (*g_foregroundWindow)() = [] { return GetForegroundWindow(); };
+
+static HWND ReadForegroundWindow() {
+  return g_foregroundWindow();
+}
+
 bool GetWindowFrameRect(HWND hwnd, RECT* outRect) {
   if (!hwnd || !outRect) return false;
   if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, outRect, sizeof(*outRect)))) {

@@ -431,6 +431,43 @@ static void RunWinEventRoutingTests() {
   send(EVENT_OBJECT_LOCATIONCHANGE, untracked);
   check(drain().empty(), "untracked restored-window location change is ignored");
 
+  // The window in front going away, managed or not.
+  const HWND savedFront = std::exchange(g_wm.front, untracked);
+  send(EVENT_OBJECT_HIDE, untracked);
+  check(postedOnly(WM_APP_FOCUSED_WINDOW_GONE, 0, 0), "the window in front hiding asks what's in front");
+  send(EVENT_OBJECT_CLOAKED, untracked);
+  check(postedOnly(WM_APP_FOCUSED_WINDOW_GONE, 0, 0), "the window in front cloaking asks what's in front");
+  send(EVENT_SYSTEM_MINIMIZESTART, untracked);
+  check(std::ranges::count(drain(), WM_APP_FOCUSED_WINDOW_GONE, &Posted::message) == 1,
+        "the window in front minimizing asks what's in front, as well as prompting discovery");
+  send(EVENT_OBJECT_HIDE, child);
+  check(drain().empty(), "another window hiding doesn't");
+  g_wm.front = nullptr;
+  send(EVENT_OBJECT_CLOAKED, untracked);
+  check(drain().empty(), "nor does any window when none is in front");
+
+  // The task switcher cloaking or uncloaking reads the kept keys again.
+  WNDCLASSW switcherClass{};
+  switcherClass.lpfnWndProc = DefWindowProcW;
+  switcherClass.hInstance = GetModuleHandleW(nullptr);
+  switcherClass.lpszClassName = L"XamlExplorerHostIslandWindow";
+  check(RegisterClassW(&switcherClass) != 0, "register a stand-in task switcher class");
+  {
+    HWND switcher = nullptr;  // On its own thread, so it isn't MultiWM's own window.
+    WinEventTestThread switcherThread([&] {
+      switcher = CreateWindowExW(0, switcherClass.lpszClassName, L"Task Switching", WS_POPUP, 0, 0, 0, 0, nullptr,
+                                 nullptr, switcherClass.hInstance, nullptr);
+    });
+    send(EVENT_OBJECT_CLOAKED, switcher);
+    check(postedOnly(WM_APP_TASK_SWITCHER_CHANGED, 0, 0), "the task switcher cloaking reads the kept keys again");
+    send(EVENT_OBJECT_UNCLOAKED, switcher);
+    check(std::ranges::count(drain(), WM_APP_TASK_SWITCHER_CHANGED, &Posted::message) == 1,
+          "and so does its uncloaking");
+    send(EVENT_OBJECT_HIDE, switcher);
+    check(drain().empty(), "its hiding doesn't: it cloaks after");
+  }
+  UnregisterClassW(switcherClass.lpszClassName, switcherClass.hInstance);
+
   // Initial-placement routing state for untracked windows.
   g_wm.routing.ready = true;
   g_wm.routing.pending[untracked] = {};
@@ -445,6 +482,13 @@ static void RunWinEventRoutingTests() {
   check(!g_wm.routing.evaluated.count(untracked), "destroy retires routing bookkeeping");
   send(EVENT_OBJECT_DESTROY, untracked);
   check(drain().empty(), "destroy of an unknown window is ignored");
+  g_wm.front = untracked;
+  const HWND savedFocused = std::exchange(g_wm.borders.focused, untracked);
+  send(EVENT_OBJECT_DESTROY, untracked);
+  check(postedOnly(WM_APP_FOCUSED_WINDOW_GONE, 0, 0) && !g_wm.front && !g_wm.borders.focused,
+        "the window in front's destroy forgets it and asks what's in front");
+  g_wm.front = savedFront;
+  g_wm.borders.focused = savedFocused;
 
   // Tracked windows.
   send(EVENT_OBJECT_LOCATIONCHANGE, tracked);
@@ -1587,21 +1631,26 @@ static void RunArrowKeyCommandTests() {
         "the task switcher is recognized by its class");
   const RuntimeLifecycle::ForegroundKeys switcherKeys = KeysKeptBy(switcher);
   check(switcherKeys.switcher && switcherKeys.arrows && !switcherKeys.close, "the switcher keeps its arrow keys");
+  // It takes the front still cloaked, and Windows can report it in front after
+  // it closed and cloaked (traced on 26320): cloaked, it keeps nothing.
+  BOOL cloakSwitcher = TRUE;
+  DwmSetWindowAttribute(switcher, DWMWA_CLOAK, &cloakSwitcher, sizeof(cloakSwitcher));
+  const RuntimeLifecycle::ForegroundKeys cloakedKeys = KeysKeptBy(switcher);
+  check(!cloakedKeys.switcher && !cloakedKeys.arrows, "a cloaked switcher keeps no keys");
   DestroyWindow(switcher);
   UnregisterClassW(switcherClass.lpszClassName, switcherClass.hInstance);
   FollowForegroundKeys(switcherKeys);
-  check(!g_wm.arrowHotkeysPaused && !g_wm.timers.taskSwitcher, "with arrow keys off, the switcher pauses nothing");
+  check(!g_wm.arrowHotkeysPaused, "with arrow keys off, the switcher pauses nothing");
   g_settings.arrowFocusModifiers = MOD_ALT;  // Only read here: nothing is registered while paused.
   FollowForegroundKeys(switcherKeys);
-  check(g_wm.arrowHotkeysPaused && g_wm.timers.taskSwitcher, "arrow keys pause while the switcher has focus");
-  const UINT_PTR checkTimer = g_wm.timers.taskSwitcher;
+  check(g_wm.arrowHotkeysPaused, "arrow keys pause while the switcher has focus");
   FollowForegroundKeys(switcherKeys);
-  check(g_wm.timers.taskSwitcher == checkTimer, "a re-check while it still has focus changes nothing");
+  check(g_wm.arrowHotkeysPaused, "a re-check while it still has focus changes nothing");
   g_settings.arrowFocusModifiers = 0;  // Resuming registers nothing either.
   FollowForegroundKeys({});
-  check(!g_wm.arrowHotkeysPaused && !g_wm.timers.taskSwitcher, "they resume, and the checks stop, once it hasn't");
+  check(!g_wm.arrowHotkeysPaused, "they resume once it hasn't");
 
-  // Leave ... to App properties leave keys to the windows they match, with no timer.
+  // Leave ... to App properties leave keys to the windows they match.
   const auto savedRules = g_settings.windowRules;
   WindowRule keepArrows;
   keepArrows.treatment = WindowRuleTreatment::LeaveArrowKeysToApp;
@@ -1619,7 +1668,7 @@ static void RunArrowKeyCommandTests() {
   g_settings.windowRules = savedRules;
   g_settings.arrowFocusModifiers = MOD_ALT;
   FollowForegroundKeys(arrowKeys);
-  check(g_wm.arrowHotkeysPaused && !g_wm.timers.taskSwitcher, "a rule pauses arrow keys without re-checking by timer");
+  check(g_wm.arrowHotkeysPaused, "a rule pauses arrow keys");
   g_settings.arrowFocusModifiers = 0;
   FollowForegroundKeys({});
   check(!g_wm.arrowHotkeysPaused, "and they resume when another window has focus");
@@ -5899,10 +5948,9 @@ static void RunDeferredRestartTests() {
 
 // A setting problem whose text doesn't fit the toast line is cut off, never
 // dropped, and a quoted user value is shortened so the reason stays visible.
-// Border colors: how a color setting reads, the pinned color derived from the
-// focused one, which color a window gets, and that MultiWM undoes only the
-// colors it wrote. RefreshAll with colors on is left out: it would recolor
-// every window on the desktop running the tests.
+// Border colors: how settings read, how colors are chosen, and the writes DWM
+// receives when focus changes, apps answer, or MultiWM gives borders back.
+// RefreshAll with colors on would recolor every window on the test desktop.
 static void RunWindowBorderTests() {
   unsigned checks = 0;
   auto check = [&](bool passed, const char* message) {
@@ -5994,6 +6042,21 @@ static void RunWindowBorderTests() {
   g_wm.borders.focusedColor = focusedColor;
   g_wm.borders.pinnedColor = pinnedColor;
   g_wm.borders.unfocusedColor = unfocusedColor;
+  using BorderWrite = std::pair<HWND, COLORREF>;
+  static std::vector<BorderWrite> borderWrites;
+  const auto savedDwmSetter = WindowBorders::g_setWindowAttribute;
+  WindowBorders::g_setWindowAttribute = [](HWND hwnd, DWORD attribute, LPCVOID value, DWORD size) -> HRESULT {
+    if (attribute == DWMWA_BORDER_COLOR && size == sizeof(COLORREF)) {
+      borderWrites.emplace_back(hwnd, *static_cast<const COLORREF*>(value));
+    }
+    return DwmSetWindowAttribute(hwnd, attribute, value, size);
+  };
+  auto takeWrites = [] { return std::exchange(borderWrites, {}); };
+  using namespace std::chrono_literals;
+  static std::chrono::steady_clock::time_point now{};
+  const auto savedBorderClock = WindowBorders::g_borderClock;
+  WindowBorders::g_borderClock = [] { return now; };
+
   // The test windows are this thread's, so each WM_NULL is answered at once and
   // its answer is posted here, where the WM thread's loop would take it.
   auto takeAnswers = [] {
@@ -6009,81 +6072,176 @@ static void RunWindowBorderTests() {
              return reinterpret_cast<HWND>(answer.lParam) == hwnd && answer.wParam == asksLeft;
            }) == 1;
   };
-  // The window in front, as the checks below choose it. While none is, each
-  // foreground event is taken as it comes.
+  // The window in front, as the checks below choose it.
   static HWND inFront = nullptr;
-  WindowBorders::g_foregroundWindow = [] { return inFront; };
+  const auto savedForegroundReader = Platform::Windows::g_foregroundWindow;
+  Platform::Windows::g_foregroundWindow = [] { return inFront; };
   // No WM thread, so the test windows aren't MultiWM's own unless a check says so.
   const DWORD savedWmThread = g_wm.threadId.exchange(0);
   takeAnswers();
   WindowBorders::FollowFocus(window);
-  check(g_wm.borders.colored.contains(window), "focusing a window colors its border");
+  check(takeWrites() == std::vector<BorderWrite>{{window, focusedColor}}, "DWM gets the focused color");
   takeAnswers();
   WindowBorders::FollowFocus(tool);
-  check(g_wm.borders.colored.contains(window) && g_wm.borders.colored.contains(tool),
-        "focus moving on keeps a color on it (the unfocused one), and colors the tool window");
+  check(takeWrites() == std::vector<BorderWrite>{{window, unfocusedColor}, {tool, focusedColor}},
+        "DWM gets the unfocused color for the old window and the focused color for the tool window");
   std::vector<MSG> answers = takeAnswers();
   check(answers.size() == 2 && answeredBy(answers, window, 1) && answeredBy(answers, tool, 1),
         "both windows are asked to answer, with a second ask left");
-  g_wm.borders.colored.erase(tool);
   for (const MSG& answer : answers) WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answer.lParam), answer.wParam);
-  check(g_wm.borders.colored.contains(tool), "an answer writes the window's color again");
+  const auto firstRewrites = takeWrites();
+  check(firstRewrites.size() == 2 &&
+            std::ranges::count(firstRewrites, BorderWrite{window, unfocusedColor}) == 1 &&
+            std::ranges::count(firstRewrites, BorderWrite{tool, focusedColor}) == 1,
+        "the first answers write each window's current color");
   check(!g_wm.timers.borders && g_wm.borders.pendingRewrites.empty(), "the first answers leave the border timer idle");
   answers = takeAnswers();
   check(answers.size() == 2 && answeredBy(answers, window, 0) && answeredBy(answers, tool, 0),
         "and asks each window once more");
-  WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answers.front().lParam), answers.front().wParam);
+  WindowBorders::RewriteAnswered(window, 0);
   const UINT_PTR borderTimer = g_wm.timers.borders;
-  check(borderTimer && g_wm.borders.pendingRewrites.contains(reinterpret_cast<HWND>(answers.front().lParam)),
+  check(borderTimer && g_wm.borders.pendingRewrites.contains(window),
         "the last answer arms a timer for the final border rewrite");
-  WindowBorders::RewriteAnswered(reinterpret_cast<HWND>(answers.back().lParam), answers.back().wParam);
-  check(g_wm.timers.borders == borderTimer && g_wm.borders.pendingRewrites.contains(window) &&
-            g_wm.borders.pendingRewrites.contains(tool),
-        "another last answer joins the pending border rewrites on the same timer");
-  check(takeAnswers().empty(), "the second answer is the last");
-  g_wm.borders.colored.erase(window);
-  g_wm.borders.colored.erase(tool);
-  check(RuntimeLifecycle::DispatchActorTimer(borderTimer) && g_wm.borders.colored.contains(window) &&
-            g_wm.borders.colored.contains(tool) && g_wm.borders.pendingRewrites.empty() && !g_wm.timers.borders,
-        "the border timer rewrites both colors and clears the pending work");
-
-  // Alt+Tab's switcher, closing, sends its foreground event after the window
-  // it switched to has come to the front (traced): that window keeps focus.
-  inFront = window;
-  WindowBorders::FollowFocus(window);
-  WindowBorders::FollowFocus(tool);
-  check(g_wm.borders.focused == window, "a late foreground event leaves the focus color on the window in front");
-  // Handled while Windows reports no window in front, the late event is taken
-  // as it came; the final rewrite then finds the window really in front.
-  inFront = nullptr;
-  WindowBorders::FollowFocus(tool);
-  check(g_wm.borders.focused == tool, "with no window in front, a foreground event is taken as it came");
-  inFront = window;
-  takeAnswers();
+  now += 45ms;
   WindowBorders::RewriteAnswered(tool, 0);
-  check(g_wm.timers.borders && RuntimeLifecycle::DispatchActorTimer(g_wm.timers.borders) &&
-            g_wm.borders.focused == window,
-        "the final rewrite moves the focus color to the window really in front");
-  check(takeAnswers().size() == 2, "and asks both windows to answer again, as a focus change does");
+  check(takeWrites() == std::vector<BorderWrite>{{window, unfocusedColor}, {tool, focusedColor}},
+        "the last answers also write each window's current color immediately");
+  check(g_wm.timers.borders == borderTimer, "a later answer keeps the earlier window's timer");
+  check(takeAnswers().empty(), "the second answer is the last");
+  now += 5ms;
+  check(RuntimeLifecycle::DispatchActorTimer(borderTimer) &&
+            takeWrites() == std::vector<BorderWrite>{{window, unfocusedColor}} && g_wm.timers.borders,
+        "the first deadline rewrites only the first window and rearms the timer");
+  now += 5ms;
+  const COLORREF appColor = RGB(255, 0, 255);
+  check(SUCCEEDED(DwmSetWindowAttribute(tool, DWMWA_BORDER_COLOR, &appColor, sizeof(appColor))),
+        "the tool window can overwrite its color after the first deadline");
+  now += 39ms;
+  check(RuntimeLifecycle::DispatchActorTimer(g_wm.timers.borders) && takeWrites().empty() && g_wm.timers.borders,
+        "an early wakeup writes nothing and leaves the later window scheduled");
+  now += 1ms;
+  check(RuntimeLifecycle::DispatchActorTimer(g_wm.timers.borders) &&
+            takeWrites() == std::vector<BorderWrite>{{tool, focusedColor}} &&
+            g_wm.borders.pendingRewrites.empty() && !g_wm.timers.borders,
+        "the later deadline restores the tool window's color and clears the timer");
 
-  // MultiWM's own window in front (the tray menu's), as with the Start menu.
-  g_wm.threadId.store(GetCurrentThreadId());  // The test windows count as MultiWM's own.
-  inFront = tool;
-  WindowBorders::FollowFocus(tool);
-  check(!g_wm.borders.focused && takeAnswers().size() == 1,
-        "MultiWM's own window in front takes the focus color off the window that had it, and never takes it");
-  g_wm.threadId.store(0);
-  inFront = nullptr;
-  takeAnswers();
+  if (GetEnvironmentVariableW(L"MULTIWM_TEST_VISIBLE_BORDER", nullptr, 0)) {
+    // The opt-in check briefly shows this fixture so DWM's actual pixels can
+    // be checked. DwmGetWindowAttribute cannot read back DWMWA_BORDER_COLOR.
+    const auto previousDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const HDC screen = GetDC(nullptr);
+    check(screen && GetPixel(screen, 0, 0) != CLR_INVALID,
+          "the visible border check needs an active desktop with readable screen pixels");
+    const COLORREF visibleColor = RGB(0, 255, 0);
+    g_wm.borders.focusedColor = visibleColor;
+    WindowBorders::FollowFocus(window);
+    takeAnswers();
+    WindowBorders::RewriteAnswered(window, 0);
+    BOOL uncloaked = FALSE;
+    check(SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) &&
+              SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_CLOAK, &uncloaked, sizeof(uncloaked))),
+          "show the border test window without activating it");
+    UpdateWindow(window);
+
+    RECT frame{};
+    check(SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))),
+          "find the visible border");
+    auto showsColor = [&](COLORREF expected) {
+      const LONG middleX = frame.left + (frame.right - frame.left) / 2;
+      const LONG middleY = frame.top + (frame.bottom - frame.top) / 2;
+      for (int draw = 0; draw < 5 && SUCCEEDED(DwmFlush()); ++draw) {
+        for (LONG offset = -2; offset <= 3; ++offset) {
+          if (GetPixel(screen, middleX, frame.top + offset) == expected ||
+              GetPixel(screen, frame.left + offset, middleY) == expected) return true;
+        }
+      }
+      return false;
+    };
+    check(showsColor(visibleColor), "DWM draws MultiWM's focused border color");
+    check(SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &appColor, sizeof(appColor))) &&
+              showsColor(appColor),
+          "DWM draws the app's competing border color");
+    now += 50ms;
+    check(RuntimeLifecycle::DispatchActorTimer(g_wm.timers.borders) && showsColor(visibleColor),
+          "DWM draws MultiWM's border color again after the final rewrite");
+    check(SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak))),
+          "cloak the test window again");
+    ReleaseDC(nullptr, screen);
+    SetThreadDpiAwarenessContext(previousDpi);
+    g_wm.borders.focusedColor = focusedColor;
+    takeWrites();
+  }
+
+  {
+    const bool savedWatchFocus = std::exchange(g_settings.windowRulesWatchFocus, true);
+    const auto savedMode = std::exchange(g_wm.managementMode, ManagementMode::Manual);
+    const HWND savedFront = std::exchange(g_wm.front, nullptr);
+    const HWND savedPendingFocus = std::exchange(g_wm.ruleRuns.pendingFocus, nullptr);
+    MSG winEvent{};
+    winEvent.message = WM_APP_FOREGROUND_CHANGED;
+    winEvent.wParam = reinterpret_cast<WPARAM>(tool);
+    inFront = window;
+    takeAnswers();
+    check(RuntimeLifecycle::DispatchWmThreadMessage(winEvent) == WmMessageDisposition::Handled &&
+              g_wm.front == window && g_wm.borders.focused == window && g_wm.ruleRuns.pendingFocus == window,
+          "a late WinEvent uses the same live window for borders and focus rules");
+    takeAnswers();
+    const UINT_PTR focusTimer = g_wm.timers.foreground;
+
+    const UINT shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
+    const UINT savedShellHookMessage = std::exchange(TrayUi::g_session.shellHookMessage, shellHookMessage);
+    g_wm.threadId.store(GetCurrentThreadId());
+    TrayUi::TrayWindowProc(nullptr, shellHookMessage, HSHELL_WINDOWCREATED, reinterpret_cast<LPARAM>(tool));
+    MSG shell{};
+    check(!PeekMessageW(&shell, nullptr, WM_APP_SHELL_FOREGROUND_CHANGED, WM_APP_SHELL_FOREGROUND_CHANGED, PM_REMOVE),
+          "a shell window-created notification does not request a foreground check");
+    TrayUi::TrayWindowProc(nullptr, shellHookMessage, HSHELL_RUDEAPPACTIVATED, reinterpret_cast<LPARAM>(tool));
+    check(shellHookMessage &&
+              PeekMessageW(&shell, nullptr, WM_APP_SHELL_FOREGROUND_CHANGED, WM_APP_SHELL_FOREGROUND_CHANGED, PM_REMOVE) &&
+              shell.wParam == HSHELL_RUDEAPPACTIVATED && reinterpret_cast<HWND>(shell.lParam) == tool,
+          "shell activation posts its source and window to the WM thread");
+    TrayUi::g_session.shellHookMessage = savedShellHookMessage;
+    g_wm.threadId.store(0);
+
+    inFront = nullptr;  // Windows can report no window during a handoff.
+    check(RuntimeLifecycle::DispatchWmThreadMessage(shell) == WmMessageDisposition::Handled &&
+              g_wm.front == window && focusTimer && g_wm.timers.foreground == focusTimer,
+          "overlapping shell and WinEvent signals share one timer and keep the last confirmed window");
+    inFront = tool;
+    check(RuntimeLifecycle::DispatchActorTimer(focusTimer) && !g_wm.timers.foreground &&
+              g_wm.front == tool && g_wm.borders.focused == tool && g_wm.ruleRuns.pendingFocus == tool,
+          "the delayed foreground check updates every consumer without another activation event");
+    check(takeAnswers().size() == 2, "a settled focus change asks both windows to answer again");
+
+    g_wm.ruleRuns.pendingFocus = nullptr;
+    MSG gone{};
+    gone.message = WM_APP_FOCUSED_WINDOW_GONE;
+    check(RuntimeLifecycle::DispatchWmThreadMessage(gone) == WmMessageDisposition::Handled &&
+              g_wm.front == tool && !g_wm.ruleRuns.pendingFocus,
+          "a window still in front after minimize runs no On Focus rules again");
+    inFront = nullptr;
+    check(RuntimeLifecycle::DispatchActorTimer(g_wm.timers.foreground) &&
+              !g_wm.front && !g_wm.borders.focused && !g_wm.ruleRuns.pendingFocus,
+          "when Windows leaves no foreground window, the delayed check clears focus");
+    g_settings.windowRulesWatchFocus = savedWatchFocus;
+    g_wm.managementMode = savedMode;
+    g_wm.front = savedFront;
+    g_wm.ruleRuns.pendingFocus = savedPendingFocus;
+    takeAnswers();
+  }
 
   WindowBorders::FollowFocus(window);
+  takeWrites();
   g_settings.borderColorsEnabled = false;
   CompanionSnapshot::BuildBody(GUID{}, snapshot.get());
   check(!(snapshot->flags & CompanionAbi::kFlagBorderColors), "the snapshot clears the flag when border colors are off");
   WindowBorders::FollowFocus(tool);
-  check(g_wm.borders.colored.contains(window), "with colors off, focus changes color nothing");
+  check(takeWrites().empty(), "with colors off, focus changes color nothing");
   WindowBorders::RefreshAll();
-  check(g_wm.borders.colored.empty(), "turning colors off gives back every border MultiWM colored");
+  const auto resets = takeWrites();
+  check(resets.size() == 2 && std::ranges::count(resets, BorderWrite{window, DWMWA_COLOR_DEFAULT}) == 1 &&
+            std::ranges::count(resets, BorderWrite{tool, DWMWA_COLOR_DEFAULT}) == 1,
+        "turning colors off resets each colored window's DWM border");
   // A hung app's ghost in front: its window, not the ghost, is the focused one.
   {
     Platform::Windows::GhostApi& api = Platform::Windows::Ghosts();
@@ -6091,14 +6249,14 @@ static void RunWindowBorderTests() {
     api = {TestGhostFromHung, TestHungFromGhost};
     const HWND savedHung = std::exchange(g_testHung, window);
     const HWND savedGhost = std::exchange(g_testGhost, tool);
-    inFront = tool;
+    RuntimeLifecycle::FollowForeground(tool, false);
     WindowBorders::RefreshAll();
     check(g_wm.borders.focused == window, "with a ghost in front, a refresh takes its hung window as focused");
     g_wm.threadId.store(GetCurrentThreadId());  // The test windows count as MultiWM's own.
+    RuntimeLifecycle::FollowForeground(tool, false);
     WindowBorders::RefreshAll();
     check(!g_wm.borders.focused, "with MultiWM's own window in front, a refresh takes no window as focused");
     g_wm.threadId.store(0);
-    inFront = nullptr;
     g_testHung = savedHung;
     g_testGhost = savedGhost;
     api = savedApi;
@@ -6106,8 +6264,10 @@ static void RunWindowBorderTests() {
 
   g_settings.borderColorsEnabled = true;
   WindowBorders::FollowFocus(window);
+  takeWrites();
   WindowBorders::RestoreAll();
-  check(g_wm.borders.colored.empty(), "unloading gives back every border MultiWM colored");
+  check(takeWrites() == std::vector<BorderWrite>{{window, DWMWA_COLOR_DEFAULT}},
+        "unloading resets the color of the window MultiWM colored");
 
   WindowBorders::RewriteAnswered(window, 0);
   const UINT_PTR timerBeforeReset = g_wm.timers.borders;
@@ -6116,7 +6276,10 @@ static void RunWindowBorderTests() {
             !KillTimer(nullptr, timerBeforeReset),
         "reset drops the pending border rewrites and cancels their timer");
   WindowBorders::RestoreAll();
-  WindowBorders::g_foregroundWindow = [] { return GetForegroundWindow(); };
+  takeWrites();
+  WindowBorders::g_setWindowAttribute = savedDwmSetter;
+  WindowBorders::g_borderClock = savedBorderClock;
+  Platform::Windows::g_foregroundWindow = savedForegroundReader;
   g_wm.threadId.store(savedWmThread);
   g_settings.borderColorsEnabled = savedEnabled;
   g_wm.borders = savedBorders;

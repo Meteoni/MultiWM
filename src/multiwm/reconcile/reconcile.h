@@ -1017,7 +1017,7 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
 
   // Selection used the retained pre-admission focus. Once membership is stable,
   // let a newly admitted foreground HWND become the next retained focus anchor.
-  HWND foreground = GetForegroundWindow();
+  HWND foreground = Platform::Windows::ReadForegroundWindow();
   if (foreground && workspace.HasRecord(foreground)) {
     workspace.RememberFocusedWindow(foreground);
   }

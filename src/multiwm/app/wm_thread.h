@@ -48,9 +48,6 @@ static std::vector<const wchar_t*> RegisterConfiguredHotkeys() {
   return unavailable;
 }
 
-// How often the task switcher is re-checked while arrow keys are paused.
-constexpr UINT kTaskSwitcherCheckMs = 100;
-
 // The hotkeys the focused window keeps for itself.
 struct ForegroundKeys {
   bool switcher = false;  // The task switcher has focus, which also keeps the arrow keys.
@@ -59,13 +56,15 @@ struct ForegroundKeys {
 };
 
 // What `foreground` keeps: the task switcher (or Task View, which shares its
-// window class) its arrow keys, and a window that a Leave … to App property
-// matches those keys. Read live, not from a focus event: on 26320, one saying
-// the switcher has focus arrives after it closes.
-static ForegroundKeys KeysKeptBy(HWND foreground = GetForegroundWindow()) {
+// window class) its arrow keys while it is uncloaked, and a window that a
+// Leave … to App property matches those keys. Read live, not from a focus
+// event: on 26320, one saying the switcher has focus arrives after it closes.
+// Windows can then report the closed switcher in front for a while (traced:
+// 1.5 s, or until the next switch), so a cloaked one keeps nothing.
+static ForegroundKeys KeysKeptBy(HWND foreground) {
   ForegroundKeys keys;
   if (!foreground) return keys;
-  keys.switcher = Platform::Windows::IsTaskSwitcher(foreground);
+  keys.switcher = Platform::Windows::IsTaskSwitcher(foreground) && !Platform::Windows::IsWindowCloaked(foreground);
   SharedRules::LazyWindowFacts facts(foreground, Platform::Windows::GetWindowProcessName);
   keys.arrows = keys.switcher ||
                 Platform::Windows::FindMatchingWindowRule(facts, WindowRuleTreatment::LeaveArrowKeysToApp);
@@ -82,10 +81,10 @@ static bool AnyKeysToLeave() {
 
 // A hotkey would take its keys before the focused window sees them. So the
 // hotkeys `keys` names are off while it has focus: Alt+Tab's list takes arrow
-// keys, as may an app a rule names. The switcher is re-checked every
-// kTaskSwitcherCheckMs until it closes. Run on every focus change, on a title
-// change of the focused window when a rule needs it, and by that timer.
-static void FollowForegroundKeys(ForegroundKeys keys = AnyKeysToLeave() ? KeysKeptBy() : ForegroundKeys{}) {
+// keys, as may an app a rule names. Run on every focus change, when a task
+// switcher window cloaks or uncloaks, and on a title change of the focused
+// window when a rule needs it.
+static void FollowForegroundKeys(ForegroundKeys keys) {
   const bool pauseArrows = keys.arrows && (g_settings.arrowFocusModifiers || g_settings.arrowMoveModifiers ||
                                            g_settings.arrowResizeModifiers);
   if (pauseArrows != g_wm.arrowHotkeysPaused) {
@@ -99,13 +98,6 @@ static void FollowForegroundKeys(ForegroundKeys keys = AnyKeysToLeave() ? KeysKe
       Wh_Log(L"Arrow keys resumed");
     }
   }
-  const bool watchSwitcher = pauseArrows && keys.switcher;
-  if (watchSwitcher && !g_wm.timers.taskSwitcher) {
-    g_wm.timers.taskSwitcher = SetTimer(nullptr, 0, kTaskSwitcherCheckMs, nullptr);
-  } else if (!watchSwitcher && g_wm.timers.taskSwitcher) {
-    CancelActorTimer(g_wm.timers.taskSwitcher);
-  }
-
   const bool pauseClose = keys.close && g_settings.closeWindowKey;
   if (pauseClose != g_wm.closeHotkeyPaused) {
     g_wm.closeHotkeyPaused = pauseClose;
@@ -169,7 +161,7 @@ static void InitializeCurrentDesktopWorkspaces() {
   for (HMONITOR monitor : monitors) {
     Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor);
   }
-  RememberManagedForeground(GetForegroundWindow());
+  RememberManagedForeground(g_wm.front);
 
   Wh_Log(
       L"Window management mode at startup: %s (%zu connected monitor%s)",
@@ -233,7 +225,7 @@ static void SetWindowManagementMode(ManagementMode mode) {
     for (HMONITOR monitor : monitors) {
       Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor);
     }
-    RememberManagedForeground(GetForegroundWindow());
+    RememberManagedForeground(Platform::Windows::ReadForegroundWindow());
     Reconcile::ScheduleLifecycleReconcile(nullptr);
   }
   // Whether the icon is dimmed depends on the mode (TrayUi::IconLayoutFor).
@@ -275,6 +267,8 @@ static bool IsUserCommandMessage(const MSG& msg) {
   }
 }
 
+static void RecheckForeground();
+
 // Runs the handler for one of the WM actor's own timers. Returns false when
 // `timerId` is not one of ours (for example a COM or tray window timer).
 static bool DispatchActorTimer(UINT_PTR timerId) {
@@ -288,7 +282,7 @@ static bool DispatchActorTimer(UINT_PTR timerId) {
       {g_wm.timers.maintenance, RunMaintenanceNow},
       {g_wm.timers.conformance, Placement::ProcessConformanceTimer},
       {g_wm.timers.titleChanges, Reconcile::ProcessTitleChangeTimer},
-      {g_wm.timers.taskSwitcher, [] { FollowForegroundKeys(); }},
+      {g_wm.timers.foreground, RecheckForeground},
       {g_wm.timers.borders, WindowBorders::ProcessBorderRewriteTimer},
   };
   for (const auto& timer : actorTimers) {
@@ -305,6 +299,60 @@ static bool DispatchActorTimer(UINT_PTR timerId) {
 static bool IsManagementModeMessage(const MSG& msg) {
   return msg.message == WM_APP_MANAGEMENT_MODE_SET ||
          (msg.message == WM_HOTKEY && msg.wParam == HK_MANAGEMENT_MODE_TOGGLE);
+}
+
+// Foreground can also be the first hint that a window exists. The settled
+// lifecycle pass still decides whether it can join a workspace.
+static void DiscoverForeground(HWND hwnd) {
+  if (!IsAutomaticMode()) return;
+  if (!hwnd || !IsWindow(hwnd)) {
+    Reconcile::ScheduleLifecycleReconcile(nullptr);
+  } else if (!Platform::Windows::IsWindowTrackedInAnyState(hwnd) || g_wm.HasPendingOverflow(hwnd)) {
+    Reconcile::ScheduleLifecycleReconcile(hwnd);
+  }
+}
+
+// All focus consumers use one observed HWND. A ghost represents its hung
+// window; a MultiWM popup leaves no external window focused.
+static void FollowForeground(HWND front, bool runRules = true) {
+  if (front && Platform::WindowEvents::IsOwnWindow(front)) front = nullptr;
+  if (const HWND hung = Platform::Windows::HungWindowOfGhost(front)) front = hung;
+  const bool changed = std::exchange(g_wm.front, front) != front;
+  FollowForegroundKeys(AnyKeysToLeave() ? KeysKeptBy(front) : ForegroundKeys{});
+  if (g_wm.borders.focused != front) WindowBorders::FollowFocus(front);
+  if (!changed) return;
+
+  RememberManagedForeground(front);
+  g_wm.ruleRuns.pendingFocus = nullptr;
+  if (runRules && g_settings.windowRulesWatchFocus && front) {
+    if (Platform::Windows::IsWindowTrackedInAnyState(front)) {
+      Reconcile::RunWindowRules(front, kRuleOnFocus);
+    } else {
+      // Often still being admitted: its focus actions run once it is.
+      g_wm.ruleRuns.pendingFocus = front;
+    }
+  }
+  if (front) DiscoverForeground(front);
+  ++Diagnostics::g_runtime.counters.trayRefreshMessages;
+  TrayUi::RefreshForCurrentWorkspace(front);
+}
+
+static void RecheckForeground() {
+  CancelActorTimer(g_wm.timers.foreground);
+  const HWND previous = g_wm.front;
+  FollowForeground(Platform::Windows::ReadForegroundWindow());
+  if (g_wm.front != previous) Wh_Log(L"Foreground recheck found a change: %p -> %p", previous, g_wm.front);
+}
+
+// Each burst gets an immediate observation and one delayed read. Keep the last
+// confirmed window if Windows briefly reports null while switching queues.
+static void ObserveForegroundChange() {
+  constexpr UINT kForegroundRecheckDelayMs = 50;
+  if (!g_wm.timers.foreground) {
+    g_wm.timers.foreground = SetTimer(nullptr, 0, kForegroundRecheckDelayMs, nullptr);
+  }
+  const HWND foreground = Platform::Windows::ReadForegroundWindow();
+  if (foreground || !g_wm.timers.foreground) FollowForeground(foreground);
 }
 
 // Converts one serialized thread message into a domain command. Messages not
@@ -326,9 +374,9 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       // A Leave ... to App rule may match the focused window by its title. Not
       // batched as other title work is: a browser's tab switch must take
       // effect before the next key.
-      if (event == EVENT_OBJECT_NAMECHANGE && g_settings.windowRulesLeaveKeysByTitle &&
-          hwnd == GetForegroundWindow()) {
-        FollowForegroundKeys();
+      if (event == EVENT_OBJECT_NAMECHANGE && g_settings.windowRulesLeaveKeysByTitle) {
+        const HWND foreground = Platform::Windows::ReadForegroundWindow();
+        if (hwnd == foreground) FollowForeground(foreground);
       }
       Reconcile::ProcessWindowLifecycleEvent(event, hwnd);
       DragPreview::OnWindowEvent(event, hwnd);
@@ -343,42 +391,34 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       DragPreview::End();
       Reconcile::HandleVirtualDesktopChanged();
       Overlay::PruneDesktopIcons();
+      ObserveForegroundChange();
       return WmMessageDisposition::Handled;
 
     case WM_APP_VIEW_VIRTUAL_DESKTOP_CHANGED:
       Reconcile::HandleViewVirtualDesktopChanged();
       return WmMessageDisposition::Handled;
 
+    case WM_APP_TASK_SWITCHER_CHANGED:
+    case WM_APP_FOCUSED_WINDOW_GONE:
+      ObserveForegroundChange();
+      return WmMessageDisposition::Handled;
+
     case WM_APP_FOREGROUND_CHANGED: {
-      HWND hwnd = reinterpret_cast<HWND>(msg.wParam);
-      FollowForegroundKeys();
-      WindowBorders::FollowFocus(hwnd);
-      RememberManagedForeground(hwnd);
-      if (g_settings.windowRulesWatchFocus && hwnd) {
-        if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) {
-          g_wm.ruleRuns.pendingFocus = nullptr;
-          Reconcile::RunWindowRules(hwnd, kRuleOnFocus);
-        } else {
-          // Often still being admitted: its focus actions run once it is.
-          g_wm.ruleRuns.pendingFocus = hwnd;
-        }
+      const HWND reported = reinterpret_cast<HWND>(msg.wParam);
+      ObserveForegroundChange();
+      if (!reported || reported != g_wm.front || g_wm.HasPendingOverflow(reported)) {
+        DiscoverForeground(reported);
       }
-      // Some frameworks make a top-level HWND foreground without delivering a
-      // usable SHOW event. Foreground is only a discovery prompt; the settled
-      // snapshot remains authoritative for eligibility and admission.
-      if (IsAutomaticMode()) {
-        if (!hwnd || !IsWindow(hwnd)) {
-          // A rapidly replaced foreground HWND can disappear before this posted
-          // message is consumed. Preserve the discovery prompt with one settled
-          // global snapshot, which can observe its live replacement.
-          Reconcile::ScheduleLifecycleReconcile(nullptr);
-        } else if (!Platform::Windows::IsWindowTrackedInAnyState(hwnd) ||
-                   g_wm.HasPendingOverflow(hwnd)) {
-          Reconcile::ScheduleLifecycleReconcile(hwnd);
-        }
+      return WmMessageDisposition::Handled;
+    }
+
+    case WM_APP_SHELL_FOREGROUND_CHANGED: {
+      const HWND previous = g_wm.front;
+      ObserveForegroundChange();
+      if (g_wm.front != previous) {
+        Wh_Log(L"Shell activation found a foreground change: code=%lu reported=%p foreground=%p",
+               static_cast<DWORD>(msg.wParam), reinterpret_cast<HWND>(msg.lParam), g_wm.front);
       }
-      ++Diagnostics::g_runtime.counters.trayRefreshMessages;
-      TrayUi::RefreshForCurrentWorkspace();
       return WmMessageDisposition::Handled;
     }
 
@@ -626,7 +666,7 @@ DWORD WINAPI HotkeyThreadProc(LPVOID) {
 
   Reconcile::ScheduleLifecycleReconcile(nullptr);
   const std::vector<const wchar_t*> unavailableHotkeys = RegisterConfiguredHotkeys();
-  FollowForegroundKeys();  // The window focused now may keep some.
+  FollowForeground(Platform::Windows::ReadForegroundWindow(), false);
   InitializeCurrentDesktopWorkspaces();
   WindowBorders::RefreshAll();  // Also undoes colors a reload turned off.
 

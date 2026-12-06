@@ -272,6 +272,14 @@ constexpr UINT WM_APP_BORDER_ANSWERED = WM_APP + 16;
 // lParam: a window that answered after MultiWM asked it to be ordinary, not
 // on top; wParam: that ask's number (Reconcile::NotOnTopLanded).
 constexpr UINT WM_APP_NOT_ON_TOP_ANSWERED = WM_APP + 17;
+// The window in front hid, cloaked, minimized or was destroyed: focus follows
+// the window in front now (RuntimeLifecycle::FollowForeground).
+constexpr UINT WM_APP_FOCUSED_WINDOW_GONE = WM_APP + 18;
+// A task switcher window cloaked or uncloaked: the hotkeys the focused window
+// keeps are read again (RuntimeLifecycle::FollowForegroundKeys).
+constexpr UINT WM_APP_TASK_SWITCHER_CHANGED = WM_APP + 19;
+// wParam: the shell activation code; lParam: the HWND reported by the shell.
+constexpr UINT WM_APP_SHELL_FOREGROUND_CHANGED = WM_APP + 20;
 enum class WmMessageDisposition {
   Handled,
   DispatchToWindows,

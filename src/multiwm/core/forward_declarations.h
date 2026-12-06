@@ -21,6 +21,7 @@ static bool HasOutstandingConformanceLease(const Workspace& workspace);
 
 namespace Platform::Windows {
 // Defined in platform/native_windows.h.
+static HWND ReadForegroundWindow();
 static HMONITOR GetCurrentManagedWindowMonitor(HWND hwnd, const GUID* expectedDesktop = nullptr);
 static HMONITOR GetWindowPhysicalMonitor(HWND hwnd);
 static bool IsWindowTrackedInAnyState(HWND hwnd);
@@ -87,5 +88,5 @@ static void ShowManagementModeToast(bool automatic);
 static void ShowDesktopSwitchToasts(const GUID& desktopId);
 static void RefreshForMonitor(HMONITOR monitor);
 static void RefreshDisplayedMonitor();
-static void RefreshForCurrentWorkspace();
+static void RefreshForCurrentWorkspace(HWND foreground);
 }  // namespace TrayUi

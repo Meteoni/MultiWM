@@ -44,6 +44,7 @@ struct TraySession {
   HWND trayWindow = nullptr;
   ATOM trayWindowClass = 0;
   UINT taskbarCreatedMessage = 0;
+  UINT shellHookMessage = 0;
   bool iconAdded = false;
   bool systemLightTheme = false;
   TileLayout displayedLayout = TileLayout::COUNT;
@@ -663,10 +664,9 @@ static void ShowContextMenu() {
   }
 
   // Required for reliable dismissal of notification-area popup menus.
-  SetForegroundWindow(g_session.trayWindow);
   // MultiWM's WinEvent hooks skip its own process, so no foreground event says
-  // so: as with the Start menu, the window that had focus loses its focus color.
-  WindowBorders::FollowFocus(g_session.trayWindow);
+  // so. Clear the border while the menu runs its own modal message loop.
+  if (SetForegroundWindow(g_session.trayWindow)) WindowBorders::FollowFocus(nullptr);
   const UINT command = TrackPopupMenuEx(
       menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
       point.x, point.y, g_session.trayWindow, nullptr);
@@ -677,6 +677,7 @@ static void ShowContextMenu() {
   DestroyMenu(menu);
 
   const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire);
+  if (threadId) PostThreadMessageW(threadId, WM_APP_FOCUSED_WINDOW_GONE, 0, 0);
   if (!threadId || !command) return;
 
   if (command == kContextTileWorkspace) {
@@ -738,8 +739,9 @@ static void RefreshDisplayedMonitor() {
 // Foreground changes deliberately retarget the one physical tray icon. Explicit
 // workspace commands call RefreshForMonitor directly with their cursor-selected
 // monitor instead of going through this focus-driven path.
-static void RefreshForCurrentWorkspace() {
-  if (HMONITOR monitor = Platform::Monitors::GetForegroundOrCursorMonitor()) RefreshForMonitor(monitor);
+static void RefreshForCurrentWorkspace(HWND foreground) {
+  if (!g_session.trayWindow) return;
+  if (HMONITOR monitor = Platform::Monitors::GetForegroundOrCursorMonitor(foreground)) RefreshForMonitor(monitor);
 }
 
 static void HandleThemeChanged() {
@@ -752,6 +754,15 @@ static void HandleThemeChanged() {
 
 static LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT message, WPARAM wParam,
                                        LPARAM lParam) {
+  if (g_session.shellHookMessage && message == g_session.shellHookMessage) {
+    if (wParam == HSHELL_WINDOWACTIVATED || wParam == HSHELL_RUDEAPPACTIVATED) {
+      if (const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire)) {
+        PostThreadMessageW(threadId, WM_APP_SHELL_FOREGROUND_CHANGED, wParam, lParam);
+      }
+    }
+    return 0;
+  }
+
   if (g_session.taskbarCreatedMessage && message == g_session.taskbarCreatedMessage) {
     RebuildIconsIfResized();  // The new taskbar may run at another DPI.
     RecreateIconInShell();
@@ -840,8 +851,13 @@ static bool Initialize() {
                                  instance, nullptr);
   if (!g_session.trayWindow) return false;
   g_session.taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+  g_session.shellHookMessage = RegisterWindowMessageW(L"SHELLHOOK");
+  if (!g_session.shellHookMessage || !RegisterShellHookWindow(g_session.trayWindow)) {
+    Wh_Log(L"Failed to register shell activation listener: %lu", GetLastError());
+    g_session.shellHookMessage = 0;
+  }
   g_session.displayedLayout = g_settings.defaultLayout;
-  RefreshForCurrentWorkspace();
+  RefreshForCurrentWorkspace(g_wm.front);
   return g_session.iconAdded;
 }
 
@@ -852,6 +868,7 @@ static void Shutdown() {
   }
   g_session.iconAdded = false;
   if (g_session.trayWindow) {
+    if (g_session.shellHookMessage) DeregisterShellHookWindow(g_session.trayWindow);
     DestroyWindow(g_session.trayWindow);
     g_session.trayWindow = nullptr;
   }

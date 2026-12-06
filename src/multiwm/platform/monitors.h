@@ -73,14 +73,13 @@ static HMONITOR GetCursorMonitor() {
   return MonitorFromPoint(cursorPos, MONITOR_DEFAULTTONEAREST);
 }
 
-static HMONITOR GetForegroundMonitor() {
-  HWND foregroundWindow = GetForegroundWindow();
+static HMONITOR GetForegroundMonitor(HWND foregroundWindow = Platform::Windows::ReadForegroundWindow()) {
   return foregroundWindow ? Platform::Windows::GetWindowPhysicalMonitor(foregroundWindow) : nullptr;
 }
 
 // Passive UI refreshes: the foreground window's monitor, else the cursor's.
-static HMONITOR GetForegroundOrCursorMonitor() {
-  HMONITOR monitor = GetForegroundMonitor();
+static HMONITOR GetForegroundOrCursorMonitor(HWND foregroundWindow = Platform::Windows::ReadForegroundWindow()) {
+  HMONITOR monitor = GetForegroundMonitor(foregroundWindow);
   return monitor ? monitor : GetCursorMonitor();
 }
 

@@ -76,6 +76,33 @@ static void PostForegroundChanged(HWND hwnd) {
   }
 }
 
+// The window in front hid, cloaked, minimized or was destroyed. Windows
+// usually activates another and sends a foreground event, but not always: the
+// Start menu, closing, can give the front to a window that was activated while
+// it was open, with no event (traced). So the WM thread asks what's in front.
+static void OnFocusedWindowGone(DWORD event, HWND hwnd) {
+  if (hwnd != g_wm.front) return;
+  if (event != EVENT_OBJECT_HIDE && event != EVENT_OBJECT_CLOAKED && event != EVENT_SYSTEM_MINIMIZESTART &&
+      event != EVENT_OBJECT_DESTROY) {
+    return;
+  }
+  if (const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire)) {
+    PostThreadMessage(threadId, WM_APP_FOCUSED_WINDOW_GONE, 0, 0);
+  }
+}
+
+// The task switcher keeps the arrow keys only while uncloaked (KeysKeptBy). It
+// takes the front while still cloaked, and Windows can report it in front after
+// it closed, but it uncloaks as it opens and cloaks as it closes, every time
+// (traced on 26320). So those two events say when to look again.
+static void OnTaskSwitcherCloak(DWORD event, HWND hwnd) {
+  if (event != EVENT_OBJECT_CLOAKED && event != EVENT_OBJECT_UNCLOAKED) return;
+  if (!Platform::Windows::IsTaskSwitcher(hwnd)) return;
+  if (const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire)) {
+    PostThreadMessage(threadId, WM_APP_TASK_SWITCHER_CHANGED, 0, 0);
+  }
+}
+
 // A Drag Moves Its Owner rule lets a custom title bar or helper window stand in for
 // its managed root owner during a move/resize. Returns the HWND the gesture
 // should be attributed to. Other events always keep their exact HWND.
@@ -130,6 +157,7 @@ static void OnWindowDestroyed(HWND hwnd, bool tracked) {
   g_wm.borders.colored.erase(hwnd);
   g_wm.borders.pendingRewrites.erase(hwnd);
   if (g_wm.borders.focused == hwnd) g_wm.borders.focused = nullptr;
+  if (g_wm.front == hwnd) g_wm.front = nullptr;
   std::erase(g_wm.lifecycle.titleChanges, hwnd);
   Platform::Windows::ForgetWindowProcessName(hwnd);
   const bool routingKnown = g_wm.routing.evaluated.erase(hwnd) != 0;
@@ -260,6 +288,8 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
     }
     return;
   }
+  OnFocusedWindowGone(event, hwnd);  // Any window, managed or not.
+  OnTaskSwitcherCloak(event, hwnd);
 
   hwnd = ResolveMoveSizeTarget(event, hwnd);
   const bool tracked = Platform::Windows::IsWindowTrackedInAnyState(hwnd);

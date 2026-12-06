@@ -1,6 +1,8 @@
 // Shared WM actor state, diagnostic recording and thread-affinity policy.
 // Part of MultiWM's single source file; see the include order in src/multiwm/multiwm.cpp.
 
+#include <chrono>
+
 namespace Diagnostics {
 
 // Lifetime counters are deliberately cheap increments on the serialized WM
@@ -376,7 +378,7 @@ struct WmRuntime {
     UINT_PTR maintenance = 0;     // Retries virtual-desktop COM / notification setup.
     UINT_PTR conformance = 0;     // Next conformance-lease repair or deadline.
     UINT_PTR titleChanges = 0;    // Handles a batch of title changes (ReconcileDelayMs).
-    UINT_PTR taskSwitcher = 0;    // Re-checks the task switcher while arrow keys are paused.
+    UINT_PTR foreground = 0;      // Checks whether foreground settled after an activation signal.
     UINT_PTR borders = 0;         // Writes border colors again after the apps answer.
   } timers;
 
@@ -502,7 +504,7 @@ struct WmRuntime {
   // window is forgotten.
   struct Borders {
     std::unordered_set<HWND> colored;  // Given a color by MultiWM.
-    std::unordered_set<HWND> pendingRewrites;  // Answered and waiting for a final rewrite.
+    std::unordered_map<HWND, std::chrono::steady_clock::time_point> pendingRewrites;  // Final rewrite deadlines.
     HWND focused = nullptr;            // The foreground window, as last told.
     COLORREF focusedColor = 0;         // The colors in use, set by WindowBorders::RefreshAll.
     COLORREF pinnedColor = 0;
@@ -521,6 +523,12 @@ struct WmRuntime {
   // (RuntimeLifecycle::FollowForegroundKeys).
   bool arrowHotkeysPaused = false;
   bool closeHotkeyPaused = false;
+
+  // The window in front, as focus was last followed
+  // (RuntimeLifecycle::FollowForeground), whether border colors are on or not.
+  // When it hides, cloaks, minimizes or closes, the WM thread asks what's in
+  // front (WM_APP_FOCUSED_WINDOW_GONE).
+  HWND front = nullptr;
 
   // True when `hwnd` has a queued overflow request that has not run yet.
   bool HasPendingOverflow(HWND hwnd) const {
@@ -549,7 +557,7 @@ struct WmRuntime {
   void ResetSession() {
     for (UINT_PTR* timer : {&timers.lifecycle, &timers.discoveryRetry, &timers.overflow,
                             &timers.maintenance, &timers.conformance, &timers.titleChanges,
-                            &timers.taskSwitcher, &timers.borders}) {
+                            &timers.foreground, &timers.borders}) {
       RuntimeLifecycle::CancelActorTimer(*timer);
     }
     lifecycle = {};
@@ -566,6 +574,7 @@ struct WmRuntime {
     borders.pinsChanged = false;
     arrowHotkeysPaused = false;
     closeHotkeyPaused = false;
+    front = nullptr;
   }
 };
 static SettingsState g_settings;

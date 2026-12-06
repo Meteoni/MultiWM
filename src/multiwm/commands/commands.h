@@ -34,7 +34,8 @@ struct ForegroundWorkspace {
   Workspace workspace;
 };
 
-static std::optional<ForegroundWorkspace> LoadForegroundWorkspace(HWND foreground = GetForegroundWindow()) {
+static std::optional<ForegroundWorkspace> LoadForegroundWorkspace(
+    HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   ForegroundWorkspace current;
   if (!foreground) return std::nullopt;
   const HWND hung = Platform::Windows::HungWindowOfGhost(foreground);
@@ -102,7 +103,7 @@ static HWND SetMasterPartner(const Workspace& workspace, HWND focused, HMONITOR 
 }
 
 // Moves the focused window to the master slot (in BSP, the largest window's place).
-void SwapMaster(HWND foreground = GetForegroundWindow()) {
+void SwapMaster(HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   ++Diagnostics::g_runtime.counters.swapMasterCommands;
   auto current = LoadForegroundWorkspace(foreground);
   if (!current) return ReportNoTargetWindow(current);
@@ -219,12 +220,12 @@ static void MoveFocusedWindowOneSlot(bool promote, HWND foreground) {
 
 // In BSP, Promote rotates the focused split counter-clockwise and Demote
 // clockwise; without a split to rotate, both move the window one slot.
-void PromoteFocusedWindow(HWND foreground = GetForegroundWindow()) {
+void PromoteFocusedWindow(HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   ++Diagnostics::g_runtime.counters.promoteWindowCommands;
   if (!RotateFocusedSplit(false, foreground)) MoveFocusedWindowOneSlot(true, foreground);
 }
 
-void DemoteFocusedWindow(HWND foreground = GetForegroundWindow()) {
+void DemoteFocusedWindow(HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   ++Diagnostics::g_runtime.counters.demoteWindowCommands;
   if (!RotateFocusedSplit(true, foreground)) MoveFocusedWindowOneSlot(false, foreground);
 }
@@ -268,7 +269,7 @@ void FloatFocusedWindow() {
 // save, and a hung app's ghost offers to end it. Never the desktop or taskbar,
 // where Alt+F4 would open Shut Down Windows, nor the Alt+Tab switcher; with
 // those focused, nothing happens.
-void CloseFocusedWindow(HWND foreground = GetForegroundWindow()) {
+void CloseFocusedWindow(HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   wchar_t className[64];
   if (!foreground || Platform::Windows::IsTaskSwitcher(foreground) ||
       (GetClassNameW(foreground, className, ARRAYSIZE(className)) &&
@@ -381,7 +382,7 @@ void StepFocusedWindowSize(bool grow) {
     ++Diagnostics::g_runtime.counters.shrinkWindowCommands;
   }
   const wchar_t* action = grow ? L"Grow window" : L"Shrink window";
-  const HWND foreground = GetForegroundWindow();
+  const HWND foreground = Platform::Windows::ReadForegroundWindow();
   auto current = LoadForegroundWorkspace(foreground);
   auto focused = LoadFocusedMember(current);
   if (!focused) return ResizeFocusedWindowDirectly(foreground, grow ? 1 : -1, action, current);
@@ -427,7 +428,7 @@ void StepFocusedWindowSize(bool grow) {
 // else the default floating size; a Floating Size of "App" keeps its size.
 void ResetFocusedWindowSize() {
   ++Diagnostics::g_runtime.counters.resetWindowSizeCommands;
-  const HWND foreground = GetForegroundWindow();
+  const HWND foreground = Platform::Windows::ReadForegroundWindow();
   auto current = LoadForegroundWorkspace(foreground);
   auto focused = LoadFocusedMember(current);
   if (!focused) return ResizeFocusedWindowDirectly(foreground, 0, L"Reset window size", current);
@@ -1034,7 +1035,7 @@ static bool IsDialogOfTiledWindow(const FocusedMember& focused, HWND foreground)
 // focused window, or from the pointer when no window has focus. In a layout
 // whose windows share one tile (Monocle), steps through its tiled windows in
 // order first.
-void FocusToward(Direction direction, HWND foreground = GetForegroundWindow()) {
+void FocusToward(Direction direction, HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   ++Diagnostics::g_runtime.counters.arrowFocusCommands;
   if (const HWND hung = Platform::Windows::HungWindowOfGhost(foreground)) foreground = hung;
   const auto current = LoadForegroundWorkspace(foreground);
@@ -1066,7 +1067,7 @@ void FocusToward(Direction direction, HWND foreground = GetForegroundWindow()) {
 // nearest tiled window that way, as dropping it on that window's center does;
 // in Monocle it moves one place in the order instead. A floating window, or one
 // MultiWM doesn't manage, moves by one step.
-void MoveToward(Direction direction, HWND foreground = GetForegroundWindow()) {
+void MoveToward(Direction direction, HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   ++Diagnostics::g_runtime.counters.arrowMoveCommands;
   const wchar_t* action = L"Move window";
   auto current = LoadForegroundWorkspace(foreground);
@@ -1127,7 +1128,7 @@ void MoveToward(Direction direction, HWND foreground = GetForegroundWindow()) {
 // right or bottom edge, or where that edge can't move (the work area's edge, or
 // a neighbor at its smallest), its left or top edge, exactly as dragging that
 // edge would.
-void ResizeToward(Direction direction, HWND foreground = GetForegroundWindow()) {
+void ResizeToward(Direction direction, HWND foreground = Platform::Windows::ReadForegroundWindow()) {
   ++Diagnostics::g_runtime.counters.arrowResizeCommands;
   const wchar_t* action = L"Resize window";
   auto current = LoadForegroundWorkspace(foreground);

@@ -333,7 +333,7 @@ static void ProcessInitialWindowRoute(
 static void RouteNewWindows(std::vector<HMONITOR>& monitors) {
   if (!g_wm.routing.ready) return;
 
-  const HWND foregroundWindow = GetForegroundWindow();
+  const HWND foregroundWindow = Platform::Windows::ReadForegroundWindow();
   std::vector<HWND> candidates;
   ++Diagnostics::g_runtime.counters.enumWindowsPasses;
   EnumWindows(
@@ -753,7 +753,7 @@ static OverflowRequestResult TryCommitOverflowDestination(
   auto canMoveIncoming = [&] {
     const std::optional<DWORD> liveTick = Platform::Input::LastInputTick();
     return liveTick &&
-        (hwnd != batch.foreground || (GetForegroundWindow() == hwnd && *liveTick == batch.inputTick)) &&
+        (hwnd != batch.foreground || (Platform::Windows::ReadForegroundWindow() == hwnd && *liveTick == batch.inputTick)) &&
         Platform::Windows::IsSameLiveWindow(hwnd, processId) && g_wm.overflow.windows.count(hwnd) &&
         Platform::VirtualDesktop::IsCurrentDesktop(request.sourceDesktop) &&
         Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, request.sourceDesktop) &&
@@ -999,7 +999,7 @@ static void ProcessWindowOverflow() {
 
   std::vector<PendingWindowOverflow> pending;
   pending.swap(g_wm.overflow.queue);
-  batch.foreground = GetForegroundWindow();
+  batch.foreground = Platform::Windows::ReadForegroundWindow();
   batch.inputTick = Platform::Input::LastInputTick().value_or(0);
   PendingDesktopFollow follow{};
   std::unordered_map<HMONITOR, std::vector<SpaceFloat>> floatsByMonitor;
