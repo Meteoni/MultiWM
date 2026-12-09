@@ -5,8 +5,10 @@ namespace Companion {
 
 static decltype(&DwmSetWindowAttribute) g_unhookedDwmSetWindowAttribute;
 
-static bool ShouldBlockBorderWrite(DWORD attribute) {
-  if (attribute != DWMWA_BORDER_COLOR) return false;
+static bool ShouldBlockBorderWrite(HWND hwnd, DWORD attribute) {
+  // Only a border MultiWM colors is kept: any other window keeps the app's own
+  // (often none, for a flyout or tooltip).
+  if (attribute != DWMWA_BORDER_COLOR || !SharedBorders::HasColorableBorder(hwnd)) return false;
 
   // A WM-thread restart clears the flag until the next settled publish. App
   // writes pass through in that gap; MultiWM's next focus or delayed write
@@ -21,7 +23,7 @@ static bool ShouldBlockBorderWrite(DWORD attribute) {
 }
 
 static HRESULT WINAPI DwmSetWindowAttributeHook(HWND hwnd, DWORD attribute, LPCVOID value, DWORD size) {
-  if (!ShouldBlockBorderWrite(attribute)) return g_unhookedDwmSetWindowAttribute(hwnd, attribute, value, size);
+  if (!ShouldBlockBorderWrite(hwnd, attribute)) return g_unhookedDwmSetWindowAttribute(hwnd, attribute, value, size);
 
   // Log the first block per process, since apps can write on every focus change.
   static std::atomic_flag logged;

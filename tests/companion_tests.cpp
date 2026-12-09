@@ -244,9 +244,10 @@ int main() {
           "the hook reports success without applying the app's border color");
     const HWND popup = CreateWindowExW(0, windowClass.lpszClassName, L"", WS_POPUP, 0, 0, 200, 100,
                                       nullptr, nullptr, windowClass.hInstance, nullptr);
-    check(popup && Companion::DwmSetWindowAttributeHook(popup, DWMWA_BORDER_COLOR, &color, sizeof(color)) == S_OK &&
-              borderWrite.count == callsBeforeBlockedWrites,
-          "the hook also blocks a bare popup's border write");
+    const unsigned callsBeforePopup = borderWrite.count;
+    check(popup && Companion::DwmSetWindowAttributeHook(popup, DWMWA_BORDER_COLOR, &color, sizeof(color)) == E_FAIL &&
+              borderWrite.count == callsBeforePopup + 1 && borderWrite.hwnd == popup,
+          "a bare popup, whose border MultiWM doesn't color, keeps its own border write");
     DestroyWindow(popup);
 
     // Writer changes invalidate the reader's cached copy even at the same generation.

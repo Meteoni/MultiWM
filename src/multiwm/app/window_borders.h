@@ -129,15 +129,7 @@ static COLORREF ChooseColor(bool pinned, bool focused, COLORREF focusedColor, CO
   return unfocusedColor;
 }
 
-// True for a top-level window whose border MultiWM colors: one with a caption,
-// a sizing frame, or no popup style, as the accent-border mod picks them with
-// "Target special windows" on. Tool windows count (Flow Launcher's is one), and
-// so do hidden ones, which then have their color when they show.
-static bool HasColorableBorder(HWND hwnd) {
-  const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-  if (style & WS_CHILD) return false;
-  return (style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) || !(style & WS_POPUP);
-}
+using SharedBorders::HasColorableBorder;
 
 static decltype(&DwmSetWindowAttribute) g_setWindowAttribute = DwmSetWindowAttribute;
 
@@ -164,15 +156,20 @@ static void Refresh(HWND hwnd) {
   }
 }
 
+// Reads the three border colors from the settings and Windows' accent colors.
+static void LoadColors() {
+  g_wm.borders.focusedColor = g_settings.focusedBorderColor.value_or(ReadAccentColor());
+  g_wm.borders.pinnedColor = g_settings.pinnedBorderColor.value_or(DerivePinnedColor(g_wm.borders.focusedColor));
+  g_wm.borders.unfocusedColor = ReadInactiveColor();
+}
+
 // Recolors every window: at startup and after a settings change (which may
 // have turned colors off, giving the windows MultiWM colored Windows' border
 // back), when the accent color changes, and after a pin may have changed.
 static void RefreshAll() {
   g_wm.borders.pinsChanged = false;
   g_wm.borders.focused = g_wm.front;
-  g_wm.borders.focusedColor = g_settings.focusedBorderColor.value_or(ReadAccentColor());
-  g_wm.borders.pinnedColor = g_settings.pinnedBorderColor.value_or(DerivePinnedColor(g_wm.borders.focusedColor));
-  g_wm.borders.unfocusedColor = ReadInactiveColor();
+  LoadColors();
   std::unordered_set<HWND> windows(g_wm.borders.colored.begin(), g_wm.borders.colored.end());
   if (g_settings.borderColorsEnabled) {
     EnumWindows(

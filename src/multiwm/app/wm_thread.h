@@ -666,6 +666,7 @@ DWORD WINAPI HotkeyThreadProc(LPVOID) {
 
   Reconcile::ScheduleLifecycleReconcile(nullptr);
   const std::vector<const wchar_t*> unavailableHotkeys = RegisterConfiguredHotkeys();
+  WindowBorders::LoadColors();  // The focused window is colored before RefreshAll.
   FollowForeground(Platform::Windows::ReadForegroundWindow(), false);
   InitializeCurrentDesktopWorkspaces();
   WindowBorders::RefreshAll();  // Also undoes colors a reload turned off.

@@ -117,6 +117,7 @@ Enable logging for this mod in Windhawk to see each placement decision.
 #include "../shared/split_geometry.h"
 #include "../shared/companion_snapshot.h"
 #include "../shared/geometry.h"
+#include "../shared/colorable_border.h"
 
 #include "snapshot_reader.h"
 #include "placement.h"
