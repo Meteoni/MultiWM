@@ -171,7 +171,7 @@ void WriteConversion() {
   }
   Wh_Log(L"Converted window rules written to %s", path.c_str());
   const std::wstring toast = L"Converted rules saved to " + path;
-  TrayUi::ShowCommandFailureToast(toast.c_str());
+  TrayUi::ShowStatusToast(toast.c_str());
   // No app opens .yaml files on many systems: fall back to Notepad, then to the
   // folder with the file selected.
   auto opened = [](HINSTANCE result) { return reinterpret_cast<INT_PTR>(result) > 32; };
