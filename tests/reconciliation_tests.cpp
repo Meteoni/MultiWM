@@ -4551,6 +4551,27 @@ static void RunAnswerRecoveryTests() {
   check(record().constraints.valid && !answers.IsAwaiting(hwnd), "once it answers, its size limits are asked again");
   FloatingWindowFixture::ClearLeases();
 
+  // Size limits that never come in time, from a window on its tile: each answer
+  // arranges it, finds it in place and asks again. Placing it there sends the
+  // app nothing, so the answers still run out.
+  {
+    Workspace workspace = f.Load();
+    workspace.UpdateConstraints(hwnd, WindowConstraints{});
+    g_workspaces.Save(f.key, workspace);
+  }
+  answers.Placed(hwnd);  // Count from zero.
+  busy.slow = true;
+  Placement::ArrangeWorkspace(f.key);
+  check(Layout::RectsNear(frame(), tile) && !record().constraints.valid && answers.IsAwaiting(hwnd),
+        "a window on its tile whose size limits don't come in time is watched");
+  unsigned answered = 0;
+  while (answers.IsAwaiting(hwnd) && answered <= AnswerWatch::kMaxRetries && deliverAnswer()) ++answered;
+  check(answered == AnswerWatch::kMaxRetries && !answers.IsAwaiting(hwnd),
+        "after kMaxRetries answers it isn't asked again, though each placement found it in place");
+  busy.slow = false;
+  answers.Placed(hwnd);
+  FloatingWindowFixture::ClearLeases();
+
   // A window MultiWM let go of keeps no count past its destruction: a new
   // window given the same HWND value is watched afresh.
   {

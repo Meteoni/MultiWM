@@ -294,7 +294,7 @@ class AnswerWatch {
   // `hwnd` answered, or can't be awaited after all: no longer awaited.
   // `retrying`: the answer retries what waited on it, which counts.
   void Answered(HWND hwnd, bool retrying);
-  // A placement of `hwnd` went through: its answers count afresh.
+  // A placement MultiWM sent `hwnd` went through: its answers count afresh.
   void Placed(HWND hwnd);
   // `hwnd` was destroyed: a window given its HWND value starts afresh.
   void Forget(HWND hwnd);

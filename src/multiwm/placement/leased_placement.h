@@ -341,8 +341,12 @@ static LeasedPlacementOutcome PlaceUnderLease(
   const PlacementResult result = outcome.observation.result;
   if (result == PlacementResult::Unresponsive) {
     WatchForAnswer(hwnd);
-  } else if (result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow) {
-    g_wm.lifecycle.answers.Placed(hwnd);  // It answers placements again.
+  } else if ((result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow) &&
+             outcome.observation.placementIssued) {
+    // It answers placements again. One that found it in place sent it nothing,
+    // which proves nothing: counting afresh then, a window whose size limits
+    // never come in time would be asked again after every answer.
+    g_wm.lifecycle.answers.Placed(hwnd);
   }
 
   unsigned attemptNumber = 0;
