@@ -100,20 +100,27 @@ rewrites the app's own resize, which Windows clamps to the system minimum for a
 window with a caption whatever the app replies, so it raises the reply to that
 first (`SharedGeometry::WithSystemMinimumFloor`). Both were measured on Windows 11.
 
-Data flows one way. Between messages, the WM thread
+Layout and hold decisions flow from MultiWM to the companion. Between messages, the WM thread
 (`CompanionSnapshot::PublishIfChanged`) checks repository revision, mode, desktop,
 display changes and effective overflow routing. Changed inputs rebuild a snapshot;
 changed contents are written with a seqlock. Unchanged contents skip the write.
 There is no polling or request back to MultiWM. A named liveness event distinguishes
 a running writer from a section kept alive only by readers.
 
-Nothing travels the other way. MultiWM records no floating frame when it first
-records a window (`MakeWindowRecord`), because the frame a window has then is often
-a placeholder or, with the companion, already its tile. A window's first float uses
-a rule's Floating Size or the configured default size. Both mods size and centre a
+The companion can leave the latest app-requested visible frame on its window.
+The property uses a revision so MultiWM can detect a partial write, and carries
+the source DPI. A spare UWP frame or system-minimum launch placeholder can be
+marked as overridden while the app's useful dimensions are still unknown.
+MultiWM imports a new revision when it records the window or needs its app size.
+Without the companion, it records useful native observations of app geometry.
+The app frame is separate from remembered floating geometry and an unanswered
+placement target. While a companion prediction is still provisional, an
+exclusion gives the window back its last app-requested frame. Both mods size and centre a
 floating window by the same rule: `SharedGeometry::PlanFloatingPlacement`, then
 `SharedGeometry::FitFloatingPlacementToLimits`, which fits the window's size limits
-around the planned centre and inside the work area. The rule is shared; its inputs
+around the planned centre and inside the work area. A window floated at the app's own
+size is only centred, never resized, even past the work area, and centred again when
+the app resizes it while either mod holds it. The rule is shared; its inputs
 are not quite. MultiWM uses its cached size-limit report rescaled to the target DPI,
 where the companion queries the window, so on a monitor of another DPI the two can
 differ by a pixel. And where the limits can't be read, the companion gives no hint
@@ -196,14 +203,14 @@ exist than fit in the snapshot, the companion gives no hint instead.
 General routed-overflow destinations and full geometry-based admission prediction
 remain deferred (see [the plan](VFX_COMPANION_PLAN.md)).
 
-ABI 9.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
+ABI 10.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
 are 16 workspaces, 2048 tracked HWNDs, 128 restore hints and 32 KiB of encoded rules.
 Encoded rules carry their match groups and events.
 The reader caches the body by generation and writer PID and decodes rules only
-when their bytes change. ABI 9 uses 72-byte tracked entries, each with the
-deadline of MultiWM's hold on the window, and 32-byte restore
+when their bytes change. ABI 10 uses 96-byte tracked entries with MultiWM's hold
+target, deadline and size policy. It uses 32-byte restore
 entries, and adds each workspace's BSP arrival tiles (up to 16 tiles of up to 16
-splits, 6552 bytes per workspace); its fixed snapshot section is 290376 bytes. Ownership publication walks
+splits, 6552 bytes per workspace); its fixed snapshot section is 339528 bytes. Ownership publication walks
 repository metadata and validates cached borders, without planning inactive
 workspaces. The larger body is copied only on generation/writer changes.
 A major-version mismatch gives no hint; both mods must be updated together.

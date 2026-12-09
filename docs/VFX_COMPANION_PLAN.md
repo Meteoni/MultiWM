@@ -1,6 +1,6 @@
 # MultiWM companion: implementation and remaining work
 
-Release preparation: MultiWM 1.15.0 and Companion 0.3.0, snapshot ABI 5.0.
+Original release preparation covered MultiWM 1.15.0, Companion 0.3.0 and snapshot ABI 5.0.
 Placement hints and diagnostics are implemented. Borders and animations remain
 future work. Source versions are updated; installation and the live checks
 below are separate steps.
@@ -16,8 +16,9 @@ below are separate steps.
 - **Event-driven publication.** Between messages, repository revisions, mode,
   desktop, display and effective routing changes trigger a rebuild. Identical
   contents skip the write. There is no background minimized-window seeding.
-- **ABI 8.0.** The section is `Local\MultiWM.Companion.Snapshot.v8`; the
-  liveness event is `Local\MultiWM.Companion.Alive.v8`. Rules carry match
+- **ABI 10.0.** The section is `Local\MultiWM.Companion.Snapshot.v10`; the
+  liveness event is `Local\MultiWM.Companion.Alive.v10`. Tracked entries include
+  the lease target, deadline and whether the lease follows the app's size. Rules carry match
   groups with their comparisons; the companion doesn't evaluate regular
   expressions, so a window one could decide gets no hint. Rules also carry
   their events: a window a title-change or focus action matches gets no hint,

@@ -46,6 +46,7 @@ struct Publisher {
   // `published` through PublishStopped.
   bool published = false;
   uint64_t repositoryRevision = 0;
+  uint64_t leaseRevision = 0;  // Placement::PendingProofs::LeaseRevision
   ManagementMode mode = ManagementMode::Manual;
   GUID desktop{};
   bool displayChanged = false;
@@ -126,6 +127,8 @@ static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
   Placement::ConformanceLease lease;
   if (Placement::ReadConformanceLease(record.hwnd, &lease) == Placement::ConformanceLeaseReadResult::Active) {
     hint.leaseUntilTick = lease.expiresAtTickMs;
+    hint.holdAppSize = lease.followAppSize;
+    hint.leaseFrame = lease.expectedRect;
   }
   using CompanionAbi::WindowTreatment;
   if (record.pinned) {
@@ -438,16 +441,19 @@ static void PublishIfChanged() {
   if (!g_publisher.view || g_wm.desktop.state != ReconciledDesktopState::Settled) return;
 
   const uint64_t revision = g_workspaces.Revision();
+  const uint64_t leaseRevision = Placement::g_pendingProofs.LeaseRevision();
   const ManagementMode mode = g_wm.managementMode;
   const GUID desktop = g_wm.desktop.reconciled;
   const bool overflowRoutes = Placement::AutomaticOverflowRoutes();
   const bool inputsChanged = !g_publisher.published || g_publisher.displayChanged ||
-                             revision != g_publisher.repositoryRevision || mode != g_publisher.mode ||
+                             revision != g_publisher.repositoryRevision ||
+                             leaseRevision != g_publisher.leaseRevision || mode != g_publisher.mode ||
                              !IsEqualGUID(desktop, g_publisher.desktop) ||
                              overflowRoutes != g_publisher.overflowRoutes;
   if (!inputsChanged) return;
 
   g_publisher.repositoryRevision = revision;
+  g_publisher.leaseRevision = leaseRevision;
   g_publisher.mode = mode;
   g_publisher.desktop = desktop;
   g_publisher.displayChanged = false;

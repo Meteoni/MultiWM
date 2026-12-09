@@ -210,6 +210,16 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
   });
 }
 
+// MultiWM's rules, or nullptr when there is no usable snapshot.
+static std::shared_ptr<const std::vector<CompanionAbi::SnapshotRule>> ReadRules(bool* complete = nullptr) {
+  std::shared_ptr<const std::vector<CompanionAbi::SnapshotRule>> rules;
+  ReadCurrentBody([&](const CompanionAbi::SnapshotBody& body) {
+    rules = g_reader.rules;
+    if (complete) *complete = (body.flags & CompanionAbi::kFlagRulesComplete) != 0;
+  });
+  return rules;
+}
+
 // What MultiWM's snapshot says about one window: its tracked entry (zero when
 // untracked) and whether it has a restore entry. When MultiWM processes a
 // window's show, this changes: an unknown window becomes tracked, a hidden

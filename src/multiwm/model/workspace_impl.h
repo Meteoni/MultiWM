@@ -195,13 +195,16 @@ static WindowConstraints RescaleConstraintsToDpi(WindowConstraints constraints, 
 }
 
 Workspace::PlacementAction Workspace::ApplyPlacementObservation(
-    HWND hwnd, const PlacementObservation& observation) {
+    HWND hwnd, const PlacementObservation& observation, std::optional<SizeOrigin> origin) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::ApplyPlacementObservation");
   WindowRecord* record = FindMutable(hwnd);
   if (!record) return PlacementAction::Forget;
 
   record->lastRequestedRect = observation.requested;
-  record->lastObservedRect = observation.observed;
+  if ((observation.result == PlacementResult::Success || origin) && !IsRectEmpty(&observation.observed)) {
+    record->lastObservedRect = observation.observed;
+  }
+  if (origin) record->sizeOrigin = *origin;
   record->lastPlacementResult = observation.result;
   DebugValidateMutation(L"Workspace::ApplyPlacementObservation");
 
@@ -502,6 +505,38 @@ bool Workspace::AdmitTiledAfter(WindowRecord record, HWND anchor) {
   SyncLayoutState();
   DebugValidateMutation(L"Workspace::AdmitTiledAfter");
   return true;
+}
+
+bool Workspace::AcceptSizeChange(HWND hwnd, const RECT& before, const RECT& after, SizeOrigin origin) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::AcceptSizeChange");
+  WindowRecord* record = FindMutable(hwnd);
+  if (!record || IsRectEmpty(&before) || IsRectEmpty(&after) || SharedGeometry::SameSize(before, after)) return false;
+  record->sizeOrigin = origin;
+  record->lastObservedRect = after;
+  if (origin == SizeOrigin::App) ObserveAppFrame(hwnd, {after, GetDpiForWindow(hwnd)});
+  return true;
+}
+
+void Workspace::ObserveAppFrame(HWND hwnd, const AppFrame::Sample& sample) {
+  if (auto* record = FindMutable(hwnd); record && sample.dpi && !IsRectEmpty(&sample.frame)) {
+    ImportAppFrame(hwnd);
+    record->appFrame = sample;
+  }
+}
+
+void Workspace::ImportAppFrame(HWND hwnd) {
+  auto* record = FindMutable(hwnd);
+  if (!record) return;
+  const auto published = AppFrame::Read(hwnd);
+  if (!published || published->revision == record->companionAppFrameRevision) return;
+  record->appFrame = published->sample;
+  record->companionAppFrameRevision = published->revision;
+}
+
+void Workspace::KeepSizeWhenFloating(HWND hwnd) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::KeepSizeWhenFloating");
+  WindowRecord* record = FindMutable(hwnd);
+  if (record && record->sizeOrigin == SizeOrigin::Tile) record->sizeOrigin = SizeOrigin::Chosen;
 }
 
 bool Workspace::RememberFloatingGeometry(HWND hwnd, const RECT& frame, UINT dpi) {
@@ -940,7 +975,7 @@ bool Workspace::Restore(HWND hwnd) {
   record->hasSavedSlot = false;
   // It may have been suspended before this workspace entered the Floating
   // layout, so it missed that layout's restore of remembered frames.
-  if (layout_ == TileLayout::Floating) {
+  if (layout_ == TileLayout::Floating && !record->pendingFloatingPlacement) {
     record->pendingFloatingPlacement =
         Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RestoreWorkspaceFrame};
   }
@@ -1083,6 +1118,12 @@ void Workspace::AdmitMigrated(WindowRecord record, HWND anchor) {
   if (!hwnd) return;
   // Focus recency belongs to the workspace where it was observed.
   record.lastFocusSequence = 0;
+  if (record.pendingFloatingPlacement &&
+      record.pendingFloatingPlacement->intent == Placement::FloatingPlacementIntent::RetryFrame) {
+    // The resolved target was on the old workspace. A late app answer must
+    // not move a window back after the user or shell has migrated it.
+    record.pendingFloatingPlacement.reset();
+  }
   if (record.state == ManageState::Tiled ||
       record.state == ManageState::Suspended) {
     // A destination workspace admission is newer than its existing members and

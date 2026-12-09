@@ -799,10 +799,11 @@ static OverflowRequestResult TryCommitOverflowDestination(
   // Change monitors while the HWND is still visible. Off-desktop placement
   // is suppressed by the ordinary safety gate. Verify the app's real DPI
   // contract before committing its virtual-desktop ownership.
+  PlacementObservation monitorPlacement;
   if (monitor != source.monitor) {
-    const PlacementObservation placed = Platform::Windows::PlaceWindowChecked(hwnd, source.incoming.canMove, destination->frame);
+    monitorPlacement = Platform::Windows::PlaceWindowChecked(hwnd, source.incoming.canMove, destination->frame);
     source.incoming.constraints = Platform::Windows::ProbeWindowConstraints(hwnd);
-    bool moveAccepted = placed.result == PlacementResult::Success &&
+    bool moveAccepted = monitorPlacement.result == PlacementResult::Success &&
         Platform::Windows::GetWindowPhysicalMonitor(hwnd) == monitor && source.incoming.constraints.valid;
     if (moveAccepted) {
       destination = PlanOverflowDestination(
@@ -848,6 +849,9 @@ static OverflowRequestResult TryCommitOverflowDestination(
   if (!OverflowMoveStillWanted(request, batch, desktop, monitor)) return repairOwnershipAndFail();
   source.workspace.Forget(hwnd);
   g_workspaces.Save(source.key, source.workspace);
+  if (destination->workspace.Layout() != TileLayout::Floating) {
+    destination->workspace.AcceptSizeChange(hwnd, monitorPlacement.before, monitorPlacement.observed, Model::SizeOrigin::Tile);
+  }
   g_workspaces.Save(targetKey, destination->workspace);
   if (createDesktop) SeedOverflowDesktopOnOtherMonitors(desktop, request.sourceDesktop, monitor, metadata);
   AddPendingWorkspaceArrange(desktop, monitor);

@@ -27,13 +27,13 @@ namespace CompanionAbi {
 
 // The section exists while MultiWM or any reader holds a handle, so it outlives a
 // MultiWM restart; a restarted MultiWM reopens it and rewrites the header.
-inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v9";
+inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v10";
 // Held open by MultiWM only. Readers probe it to tell a live MultiWM from a
 // section that only their own handles keep alive.
-inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v9";
+inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v10";
 
 inline constexpr uint32_t kMagic = 0x5343574D;  // "MWCS"
-inline constexpr uint16_t kAbiMajor = 9;
+inline constexpr uint16_t kAbiMajor = 10;
 inline constexpr uint16_t kAbiMinor = 0;
 
 inline constexpr uint32_t kMaxWorkspaces = 16;
@@ -105,6 +105,8 @@ struct TrackedWindowHint {
   // lease; GetTickCount64, the same clock in every process), or zero without
   // one. The companion holds a window it placed until then (placement.h).
   uint64_t leaseUntilTick;
+  uint32_t holdAppSize;  // 1 when the lease keeps the app's size centered.
+  RECT leaseFrame;  // Visible frame, or the frame whose center the lease holds.
 };
 
 // A suspended member of a published workspace, and its planned restore tile.
@@ -217,9 +219,11 @@ struct SnapshotSection {
 
 static_assert(kMaxWorkspaces <= 16, "Workspace masks use 16 bits");
 static_assert(sizeof(WorkspaceHint) == 72, "WorkspaceHint layout");
-static_assert(sizeof(TrackedWindowHint) == 72, "TrackedWindowHint layout");
+static_assert(sizeof(TrackedWindowHint) == 96, "TrackedWindowHint layout");
 static_assert(offsetof(TrackedWindowHint, frameMargins) == 44, "TrackedWindowHint margins");
 static_assert(offsetof(TrackedWindowHint, leaseUntilTick) == 64, "TrackedWindowHint lease");
+static_assert(offsetof(TrackedWindowHint, holdAppSize) == 72, "TrackedWindowHint app size");
+static_assert(offsetof(TrackedWindowHint, leaseFrame) == 76, "TrackedWindowHint frame");
 static_assert(sizeof(RestoreWindowHint) == 32, "RestoreWindowHint layout");
 static_assert(sizeof(BspArrivalTile) == 24 + sizeof(SharedSplits::BspPathSplit) * kMaxBspPathSplits, "BspArrivalTile layout");
 static_assert(offsetof(BspArrivalTiles, tiles) == 24, "BspArrivalTiles layout");

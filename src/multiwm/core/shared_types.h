@@ -419,14 +419,15 @@ enum class FloatingPlacementIntent {
   FailureCenter,           // Fallback after a failed tile: back to the remembered floating
                            // frame, as PassiveRestore; without one (a new window), like
                            // NewWindowCenter, but rules that preserve the app's size are ignored.
-  RestoreWorkspaceFrame,   // Restore the remembered frame exactly, if reachable: on entering the
-                           // Floating layout, Float Focused in Manual mode, and retrying a
-                           // placement an app answered late. Last, so diagnostics keep the
-                           // numbers 1.17.0 printed for the others.
+  RestoreWorkspaceFrame,   // Restore the remembered frame exactly, if reachable.
+  RetryFrame,               // Retry a resolved placement, even after its hold expires.
 };
 struct FloatingPlacementHint {
   FloatingPlacementIntent intent = FloatingPlacementIntent::PassiveRestore;
   POINT anchor{};  // Physical screen pixels; used only by PreserveAnchor.
+  RECT retryFrame{};
+  bool followAppSize = false;
+  bool alreadyAttempted = false;
 };
 }  // namespace Placement
 

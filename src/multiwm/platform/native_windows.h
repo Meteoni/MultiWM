@@ -341,10 +341,15 @@ static WindowRecord MakeWindowRecord(HWND hwnd, ManageState state = ManageState:
     record.canMove = (GetAncestor(hwnd, GA_ROOT) == hwnd) && !(style & WS_CHILD);
     record.canResize = (style & WS_SIZEBOX) != 0;
     record.topmost = (exStyle & WS_EX_TOPMOST) != 0;
-    // No floating frame yet. The frame a window has when it is first recorded
-    // is often a placeholder (shown at the system minimum, sized afterwards) or,
-    // with the companion, already its tile. Its first float uses a rule's
-    // Floating Size or the configured default (PlaceFloatingWindowByHint).
+    if (const auto app = AppFrame::Read(hwnd)) {
+      record.appFrame = app->sample;
+      record.companionAppFrameRevision = app->revision;
+    } else if (!AppFrame::HasCompanionPlacement(hwnd) && !IsSuspendedOrCloaked(hwnd)) {
+      AppFrame::Sample sample{{}, GetDpiForWindow(hwnd)};
+      if (GetWindowFrameRect(hwnd, &sample.frame) && AppFrame::IsUsefulLaunchFrame(sample)) {
+        record.appFrame = sample;
+      }
+    }
   }
 
   return record;
@@ -710,7 +715,7 @@ static PlacementObservation PlaceWindowChecked(
   }
   RECT currentFrame{};
   if (GetWindowFrameRect(hwnd, &currentFrame)) {
-    observation.observed = currentFrame;
+    observation.before = observation.observed = currentFrame;
     if (Layout::RectsNear(currentFrame, targetRect)) {
       ++Diagnostics::g_runtime.counters.placementNoOps;
       return finish(PlacementResult::Success);

@@ -7,22 +7,22 @@
 
 namespace Reconcile {
 
-// Floats `hwnd`, a layout member of `workspace` (at `key`), and arranges the
-// rest. Float Focused, a rule's Float and a drag that floats share it. In a
-// tiled layout it is placed as `hint` says, by the arrangement (ADR 0005), so a
-// window that can't be placed yet gets it later. In the Floating layout it
-// already floats: it stays where it is, only marked to stay floating when the
-// workspace tiles again. There a placement MultiWM just gave it keeps its
-// floating lease, and one it still waits for stays to come. False when it
-// isn't a member there.
+// Floats `hwnd`, a layout member of `workspace` (at `key`), minimized or
+// maximized too, and arranges the rest. Float Focused, a rule's Float and a drag
+// that floats share it. In a tiled layout it is placed as `hint` says, by the
+// arrangement (ADR 0005), so a window that can't be placed yet gets it later.
+// In the Floating layout an already floated window keeps its frame and lease.
+// False when it isn't a member there.
 static bool FloatTiledWindow(const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
-                             const Placement::FloatingPlacementHint& hint) {
+                             Placement::FloatingPlacementHint hint) {
   const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
   const WindowRecord* member = workspace.Find(hwnd);
   const std::optional<Placement::FloatingPlacementHint> waiting =
       member ? member->pendingFloatingPlacement : std::nullopt;
+  const bool hasTileSize = member && member->sizeOrigin == Model::SizeOrigin::Tile;
   if (!workspace.Float(hwnd)) return false;
-  if (floatingLayout) {
+  const bool ruleReplacesTile = hasTileSize && hint.intent == Placement::FloatingPlacementIntent::RuleFloatedCenter;
+  if (floatingLayout && !ruleReplacesTile && (waiting || !hasTileSize)) {
     if (waiting) {
       workspace.AwaitFloatingPlacement(hwnd, *waiting);
     } else if (!Placement::IsHeldByFloatingLease(*workspace.Find(hwnd))) {

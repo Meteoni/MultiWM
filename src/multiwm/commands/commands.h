@@ -922,9 +922,15 @@ void ApplyUserMoveSize(HWND hwnd) {
 
   GUID desktopId{};
   if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId)) return;
-  if (Platform::VirtualDesktop::IsPinnedDesktopId(desktopId) ||
-      !g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty()) {
+  const auto pinOwners = g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; });
+  if (Platform::VirtualDesktop::IsPinnedDesktopId(desktopId) || !pinOwners.empty()) {
+    const MoveSizeGesture gesture = Gestures::PeekMoveSizeGesture(hwnd);
     Gestures::ClearMoveSizeSamples(hwnd);
+    if (gesture.intent == MoveSizeIntent::Resize) {
+      g_workspaces.UpdateEach(pinOwners, [&](const DesktopMonitorKey&, Workspace& owner) {
+        return owner.AcceptSizeChange(hwnd, gesture.start, gesture.end, Model::SizeOrigin::Chosen);
+      });
+    }
     return;
   }
 
@@ -953,10 +959,12 @@ void ApplyUserMoveSize(HWND hwnd) {
   if (directRecord &&
       (state.Layout() == TileLayout::Floating ||
        directRecord->state == ManageState::Floating)) {
+    const bool resized = gesture.intent == MoveSizeIntent::Resize &&
+        state.AcceptSizeChange(hwnd, gesture.start, gesture.end, Model::SizeOrigin::Chosen);
     // Where the user put it wins over a floating placement it still waits for.
     const bool released = state.ClearPendingFloatingPlacement(hwnd);
     const bool remembered = Placement::RememberCurrentFloatingGeometry(key, state, hwnd);
-    if (released || remembered) g_workspaces.Save(key, state);
+    if (released || remembered || resized) g_workspaces.Save(key, state);
     if (remembered && gesture.intent != MoveSizeIntent::None) {
       ++Diagnostics::g_runtime.counters.floatingGeometryUserUpdates;
     }

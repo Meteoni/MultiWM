@@ -689,6 +689,7 @@ If another program already uses one of these shortcuts, a toast names it.
 #include "../shared/split_geometry.h"
 #include "../shared/companion_snapshot.h"
 #include "../shared/geometry.h"
+#include "../shared/app_frame.h"
 #include "../shared/colorable_border.h"
 
 // Shared vocabulary: platform declarations, settings, messages, model types, actor state.

@@ -380,6 +380,11 @@ static bool AdoptSnapshotGeometryIfEligible(
     const WindowRecord* previous = workspace.Find(item.record.hwnd);
     if (previous && previous->pid == item.record.pid) {
       item.record.lastFocusSequence = previous->lastFocusSequence;
+      item.record.sizeOrigin = previous->sizeOrigin;
+      item.record.lastObservedRect = previous->lastObservedRect;
+      if (item.record.companionAppFrameRevision == previous->companionAppFrameRevision) {
+        item.record.appFrame = previous->appFrame;
+      }
     }
   }
   Workspace captured = Workspace::AdoptGeometry(
@@ -480,6 +485,7 @@ static bool MigrateManagedWindow(
   WindowRecord record;
   if (!source.ExtractForMigration(hwnd, &record)) return false;
   const ManageState sourceState = record.state;
+  const bool stillHasTileSize = record.sizeOrigin == Model::SizeOrigin::Tile;
   g_workspaces.Save(sourceKey, source);
 
   Workspace target;
@@ -496,11 +502,11 @@ static bool MigrateManagedWindow(
   target.AdmitMigrated(std::move(record), insertionAnchor);
   if (wasFocused) target.RememberFocusedWindow(hwnd);
 
-  if (sourceLayout != TileLayout::Floating &&
+  if ((sourceLayout != TileLayout::Floating || stillHasTileSize) &&
       sourceState != ManageState::Floating &&
       target.Layout() == TileLayout::Floating) {
     const MoveSizeGesture gesture = Gestures::PeekMoveSizeGesture(hwnd);
-    const Placement::FloatingPlacementHint hint = Placement::MakeFloatingPlacementHintFromGesture(gesture);
+    Placement::FloatingPlacementHint hint = Placement::MakeFloatingPlacementHintFromGesture(gesture);
     // Automatic migration owns passive geometry. Manual cross-desktop moves
     // never reach this path; same-desktop Manual monitor drags may repair only
     // when the completed user gesture supplies an explicit anchor.
@@ -720,9 +726,8 @@ static void ReconcileWindowParticipation(
     const bool settlingBeforeSuspension =
         record->state == ManageState::Tiled &&
         record->settling;
-    // A pin leaving its tile gets the frame Float would give it (ADR 0006). In
-    // the Floating layout it already floats where it is.
-    const bool pinLeavesTile = reason == SuspensionReason::Pinned && workspace.Layout() != TileLayout::Floating &&
+    // A pin still at its tile's size gets the frame Float would give it (ADR 0006).
+    const bool pinLeavesTile = reason == SuspensionReason::Pinned && record->sizeOrigin == Model::SizeOrigin::Tile &&
         (record->state == ManageState::Tiled ||
          (record->state == ManageState::Suspended && record->suspensionReason != SuspensionReason::Pinned));
 
@@ -752,9 +757,9 @@ static void ReconcileWindowParticipation(
           continue;
         }
         g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
-        // An unpinned window keeps where the user left it as its floating frame.
+        // Keep where the pin was left, if its size actually changed from the tile's.
         RECT pinFrame{};
-        if (record->suspensionReason == SuspensionReason::Pinned &&
+        if (record->suspensionReason == SuspensionReason::Pinned && record->sizeOrigin != Model::SizeOrigin::Tile &&
             Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &pinFrame)) {
           changed |= workspace.RememberFloatingGeometry(
               hwnd, pinFrame,
@@ -772,8 +777,7 @@ static void ReconcileWindowParticipation(
     const WindowRecord* suspended = workspace.Find(hwnd);
     if (pinLeavesTile && suspended && suspended->state == ManageState::Suspended &&
         suspended->suspensionReason == SuspensionReason::Pinned) {
-      changed |= workspace.AwaitFloatingPlacement(
-          hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::CenterWithFloatingSize});
+      changed |= workspace.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::CenterWithFloatingSize});
     }
 
     if (changed) {
@@ -831,16 +835,12 @@ static void ReconcileKnownWindow(
               return !record.pinned && (!record.alwaysFloating || record.state != ManageState::Floating);
             }),
         [&](const DesktopMonitorKey&, Workspace& workspace) {
-          // A tile it leaves gets the floating spot a match at admission would
-          // (MakeFloatingAdmissionRecord). In the Floating layout it floats
-          // where it is already.
           const WindowRecord* record = workspace.Find(hwnd);
-          const bool leavesTile = record && record->state != ManageState::Floating &&
-                                  workspace.Layout() != TileLayout::Floating;
+          const bool needsFloatingFrame = record && record->state != ManageState::Floating &&
+              (workspace.Layout() != TileLayout::Floating || record->sizeOrigin == Model::SizeOrigin::Tile);
           if (!workspace.EnforceAlwaysFloating(hwnd)) return false;
-          if (leavesTile) {
-            workspace.AwaitFloatingPlacement(
-                hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RuleFloatedCenter});
+          if (needsFloatingFrame) {
+            workspace.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::RuleFloatedCenter});
           }
           return true;
         },
@@ -1627,6 +1627,29 @@ static void QueueWindowTitleChange(HWND hwnd) {
   g_wm.timers.titleChanges = SetTimer(nullptr, 0, g_settings.reconcileDelayMs, nullptr);
 }
 
+// Records an app resize once a floating window or pin is free to size itself.
+static void RecordUnheldAppResize(HWND hwnd) {
+  const auto owners = g_workspaces.OwnersOf(hwnd);
+  RECT current{};
+  if (owners.empty() || Platform::Windows::IsSuspendedOrCloaked(hwnd) || Platform::Windows::GhostWindowOf(hwnd) ||
+      !Platform::Windows::GetWindowFrameRect(hwnd, &current)) {
+    return;
+  }
+  g_workspaces.UpdateEach(owners, [&](const DesktopMonitorKey&, Workspace& workspace) {
+    const WindowRecord* record = workspace.Find(hwnd);
+    if (record->pendingFloatingPlacement || (!record->pinned && !Placement::IsFloatingPlacementMember(workspace, *record)) ||
+        !Placement::ConformanceWindowMatchesRecordIdentity(hwnd, *record)) return false;
+    if (!IsRectEmpty(&record->lastObservedRect)) {
+      return workspace.AcceptSizeChange(hwnd, record->lastObservedRect, current, Model::SizeOrigin::App);
+    }
+    if (record->appFrame) {
+      return workspace.AcceptSizeChange(hwnd, record->appFrame->frame, current, Model::SizeOrigin::App);
+    }
+    workspace.ObserveAppFrame(hwnd, {current, GetDpiForWindow(hwnd)});
+    return true;
+  });
+}
+
 // Converts queued lifecycle events into model actions: destruction is authoritative,
 // state changes get immediate and settled reconciliation, while visibility and
 // cloak events remain dirty signals until shell state stabilizes.
@@ -1701,6 +1724,8 @@ static void ProcessWindowLifecycleEvent(DWORD event, HWND hwnd) {
           Placement::HandleTiledWindowLocationChange(hwnd)) {
         break;
       }
+
+      RecordUnheldAppResize(hwnd);
 
       // Non-tiled/state transitions and monitor migration retain ordinary
       // participation/ownership reconciliation.

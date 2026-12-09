@@ -246,6 +246,7 @@ static void RunDesktopReconciliationTests() {
   check(g_workspaces.Load(liveKey, &retried) && retried.HasSameLayoutStateAs(expectedHidden),
         "lease expiry preserves hidden members and saved slots");
   TestLeases()[hiddenWindows.front()] = hiddenLease;
+  CheckTestThreadMessages();
   check(!Placement::HandleTiledWindowLocationChange(hiddenWindows.front()), "hidden location event is ineligible for repair");
   check(!TestLeases().count(hiddenWindows.front()), "hidden location event cancels stale placement work");
   check(g_workspaces.Load(liveKey, &retried) && retried.HasSameLayoutStateAs(expectedHidden),
@@ -3904,6 +3905,7 @@ class ScriptedWindows {
   enum class Answer {
     Normally,      // As the real window does.
     NotAtAll,      // Busy: placements and size-limit queries time out.
+    IgnoresPlacements,  // Placements time out; queries are answered.
     Refuses,       // Placements are refused; queries are answered.
     AdjustsTo,     // Placements land at `adjustedFrame` instead; queries are answered.
     DeniesAccess,  // MultiWM may not move it.
@@ -3911,6 +3913,8 @@ class ScriptedWindows {
   struct Script {
     Answer answer = Answer::Normally;
     RECT adjustedFrame{};
+    std::vector<RECT>* requestedFrames = nullptr;
+    void (*onPlacement)(HWND) = nullptr;
   };
 
   ScriptedWindows() : saved_(Placement::g_windowPort) { Placement::g_windowPort = {Place, AskLimits}; }
@@ -3934,15 +3938,22 @@ class ScriptedWindows {
 
   static PlacementObservation Place(HWND hwnd, bool canMove, const RECT& target, bool positionOnly,
                                     const WindowConstraints* limitsQuery) {
-    const Script* script = Find(hwnd);
+    Script* script = Find(hwnd);
+    if (script) {
+      if (script->requestedFrames) script->requestedFrames->push_back(target);
+      if (auto call = std::exchange(script->onPlacement, nullptr)) call(hwnd);
+      script = Find(hwnd);
+    }
     if (!script || script->answer == Answer::Normally) {
       return Platform::Windows::PlaceWindowChecked(hwnd, canMove, target, positionOnly, limitsQuery);
     }
     PlacementObservation observation;
     observation.requested = target;
     Platform::Windows::GetWindowFrameRect(hwnd, &observation.observed);
+    observation.before = observation.observed;
     switch (script->answer) {
-      case Answer::NotAtAll: observation.result = PlacementResult::Unresponsive; break;
+      case Answer::NotAtAll:
+      case Answer::IgnoresPlacements: observation.result = PlacementResult::Unresponsive; break;
       case Answer::Refuses: observation.result = PlacementResult::Refused; break;
       case Answer::DeniesAccess: observation.result = PlacementResult::AccessDenied; break;
       case Answer::AdjustsTo: {
@@ -4019,8 +4030,41 @@ static void RunLeasedPlacementTests() {
   place(Kind::Tiled, Answer::AdjustsTo);
   check(frameAt(windows[hwnd].adjustedFrame) && lease() && lease()->repairDueTickMs,
         "a tile the app adjusts is retried");
+  // Its echo then matches what was observed, so it isn't taken for the app's
+  // own size (HandleTiledWindowLocationChange).
+  check(f.Load().Find(hwnd)->sizeOrigin == Model::SizeOrigin::Tile &&
+            SharedGeometry::SameSize(f.Load().Find(hwnd)->lastObservedRect, windows[hwnd].adjustedFrame),
+        "a tile the app resizes to near it keeps the tile's size as its origin");
   place(Kind::Floating, Answer::AdjustsTo);
   check(frameAt(windows[hwnd].adjustedFrame) && !lease(), "a floating window the app adjusts keeps the app's frame");
+
+  // Places the floating window as `hint` asks with no lease running, the window
+  // answering `answer`.
+  const Placement::FloatingPlacementHint retryFrame{.intent = Placement::FloatingPlacementIntent::RetryFrame,
+                                                    .retryFrame = target};
+  auto placeWithoutLease = [&](Answer answer, const Placement::FloatingPlacementHint& hint) {
+    f.Seed(TileLayout::Floating);
+    FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, start.left, start.top, Layout::RectWidth(start), Layout::RectHeight(start));
+    windows[hwnd].answer = answer;
+    Workspace workspace = f.Load();
+    workspace.AwaitFloatingPlacement(hwnd, hint);
+    g_workspaces.Save(f.key, workspace);
+    Placement::PlaceWindowsAwaitingFloatingPlacement(f.key);
+  };
+  // No deadline is left to give it up, and every arrangement would send it again.
+  placeWithoutLease(Answer::Refuses, retryFrame);
+  check(result() == PlacementResult::Refused && !f.Load().Find(hwnd)->pendingFloatingPlacement && !lease(),
+        "a retry refused with no lease left is given up");
+  const UINT savedLeaseMs = std::exchange(g_settings.conformanceLeaseMs, 0);
+  placeWithoutLease(Answer::Refuses, {Placement::FloatingPlacementIntent::CenterWithFloatingSize});
+  g_settings.conformanceLeaseMs = savedLeaseMs;
+  check(result() == PlacementResult::Refused && !f.Load().Find(hwnd)->pendingFloatingPlacement && !lease(),
+        "with leases off, a refused floating placement is given up too");
+  placeWithoutLease(Answer::Normally, retryFrame);
+  check(frameAt(target) && !f.Load().Find(hwnd)->pendingFloatingPlacement && lease() &&
+            lease()->kind == Kind::Floating && EqualRect(&lease()->expectedRect, &target),
+        "a retry that lands after its lease ended is held there, as a tile is");
 
   // A new window the companion already put where MultiWM places it: nothing
   // moves, yet the first placement holds it, as the app may still move it.
@@ -4065,6 +4109,31 @@ static void RunLeasedPlacementTests() {
             Placement::ConformanceRetryDelayMs(PlacementResult::Unresponsive, 1) == 150 &&
             Placement::ConformanceRetryDelayMs(PlacementResult::Unresponsive, 9) == 75 * 16,
         "repairs of a window that doesn't answer back off, up to 16 times the interval");
+
+  // A change to what the companion snapshot publishes of a lease (its frame,
+  // whether it holds the app's size, that it runs) moves the lease revision,
+  // so the snapshot is published again; a repair's bookkeeping doesn't.
+  {
+    Placement::PendingProofs proofs;
+    const Placement::ConformanceLeaseTiming timing{3000, 75};
+    uint64_t last = proofs.LeaseRevision();
+    auto moved = [&] { return std::exchange(last, proofs.LeaseRevision()) != proofs.LeaseRevision(); };
+    Placement::ConformanceLease held;
+    proofs.BeginLease(hwnd, Kind::Floating, target, nullptr, false, 1000, timing, false);
+    check(moved() && proofs.ReadLease(hwnd, 1000, &held) == Placement::ConformanceLeaseReadResult::Active,
+          "a lease that starts moves the lease revision");
+    proofs.BeginLease(hwnd, Kind::Floating, target, nullptr, true, 1100, timing, false);
+    proofs.RecordLeaseAttempt(hwnd, held.generation, 1200, nullptr);
+    proofs.SettleLeaseFrame(hwnd, held.generation, target);
+    check(!moved(), "the same hold observed again, a repair attempt or the same frame settled doesn't");
+    proofs.BeginLease(hwnd, Kind::Floating, target, nullptr, false, 1300, timing, true);
+    check(moved(), "holding the app's size instead moves it");
+    const RECT shifted{target.left + 10, target.top, target.right + 10, target.bottom};
+    proofs.SettleLeaseFrame(hwnd, held.generation, shifted);
+    check(moved(), "a new frame settled moves it");
+    proofs.CancelLease(hwnd, 0);
+    check(moved(), "a lease that ends moves it");
+  }
 
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u leased placement checks.\n", check.passed);
@@ -4217,11 +4286,37 @@ static void RunUnresponsiveFloatingPlacementTests() {
   check(resume(), "the app answers");
   check(pause(), "pause it once more");
   Placement::ArrangeWorkspace(f.key);
-  check(lease() != nullptr, "a later arrangement retries it");
-  check(resume(), "the app answers before the deadline");
+  check(!lease() && record().pendingFloatingPlacement, "a later arrangement retries without replacing the expired hold");
+  check(resume(), "the app answers after the deadline");
+  Placement::RetryAfterAnswer(hwnd);
+  check(!record().pendingFloatingPlacement && centered() && lease(),
+        "an answer finishes the original placement after the hold ends, and holds it there as a tile's would be");
+
+  // A held window the app moved while busy, that answers its size limits at the
+  // deadline but not the placement there, waits for its frame until it answers.
+  awaitCenter(TileLayout::Floating, false);
+  Placement::ArrangeWorkspace(f.key);
+  check(lease() && !record().pendingFloatingPlacement && centered(), "the window is centered and held");
+  const RECT held = lease()->expectedRect;
+  FloatingWindowFixture::AppMove(hwnd, held.left + 41, held.top, Layout::RectWidth(held), Layout::RectHeight(held));
+  {
+    Workspace workspace = f.Load();
+    PlacementObservation unanswered;
+    unanswered.requested = held;
+    unanswered.result = PlacementResult::Unresponsive;
+    workspace.ApplyPlacementObservation(hwnd, unanswered, std::nullopt);
+    g_workspaces.Save(f.key, workspace);
+  }
+  windows[hwnd].answer = ScriptedWindows::Answer::IgnoresPlacements;
   runDeadline();
-  check(!record().pendingFloatingPlacement && centered(),
-        "at the deadline a window that answers again is placed");
+  check(!lease() && record().pendingFloatingPlacement &&
+            record().pendingFloatingPlacement->intent == Placement::FloatingPlacementIntent::RetryFrame &&
+            EqualRect(&record().pendingFloatingPlacement->retryFrame, &held),
+        "a deadline placement that gets no answer waits for its frame");
+  check(resume(), "the app answers after that deadline");
+  Placement::RetryAfterAnswer(hwnd);
+  check(!record().pendingFloatingPlacement && Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), held) && lease(),
+        "its answer puts it back on its frame and holds it there");
 
   // A per-window float in a tiled layout gets the same handling.
   awaitCenter(TileLayout::Columns, true);
@@ -4252,7 +4347,7 @@ static void RunUnresponsiveFloatingPlacementTests() {
   check(f.Step(hwnd, 1) && record().lastPlacementResult == PlacementResult::Unresponsive &&
             Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), beforeStep, 0),
         "a step the app doesn't answer is accepted, but not applied yet");
-  const RECT stepped = record().floatingRect;
+  const RECT stepped = record().pendingFloatingPlacement->retryFrame;
   check(Layout::RectWidth(stepped) > Layout::RectWidth(beforeStep) && lease() &&
             EqualRect(&lease()->expectedRect, &stepped) && lease()->repairDueTickMs,
         "the window remembers the step's frame, and a lease retries it");
@@ -4413,7 +4508,7 @@ static void RunAnswerRecoveryTests() {
   offTile();
   check(pause(), "pause the window before a step");
   check(f.Step(hwnd, 1), "a step the app doesn't answer is accepted");
-  const RECT stepped = record().floatingRect;
+  const RECT stepped = record().pendingFloatingPlacement->retryFrame;
   runDeadline();
   check(!Layout::RectsNear(frame(), stepped), "the step isn't applied while the app is busy");
   check(resumeAndDeliverAnswer(), "its answer arrives");
@@ -4472,6 +4567,146 @@ static void RunAnswerRecoveryTests() {
   Reconcile::ForgetManagedWindow(hwnd);
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u answer recovery checks.\n", check.passed);
+}
+
+// Start with an unanswered tile placement, then deliver each event ordering
+// through the production handlers. The second answer is a duplicate delivery.
+static void RunExhaustivePlacementRetryTests() {
+  CheckCounter check;
+  FloatingWindowFixture fixture(check);
+  const HWND window = fixture.hwnd;
+  const HWND neighbor = fixture.CreateTestWindow(nullptr);
+  DesktopMonitorKey destination = fixture.key;
+  ++destination.desktopId.Data1;
+  fixture.SetWindowDesktop(destination.desktopId, neighbor);
+
+  constexpr wchar_t excludedTitle[] = L"Exclude this placement retry test window";
+  WindowRule exclude;
+  exclude.treatment = WindowRuleTreatment::Exclude;
+  exclude.matchGroups = {StaticClassGroup()};
+  exclude.matchGroups.front().title.values = {excludedTitle};
+  g_settings.windowRules = {exclude};
+  g_settings.automaticWindowLimit = 0;
+
+  enum Event { Move, SwitchDesktop, Exclude, Answer, Deadline };
+  constexpr const char* eventNames[] = {"move", "switch desktop", "exclude", "answer", "deadline"};
+  size_t schedules = 0;
+  size_t recoveredAtSource = 0;
+  size_t recoveredAtDestination = 0;
+  ScriptedWindows windows;
+  std::vector<RECT> requests;
+  windows[window].requestedFrames = &requests;
+  for (const ManagementMode mode : {ManagementMode::Automatic, ManagementMode::Manual}) {
+    g_wm.managementMode = mode;
+    std::array events{Move, SwitchDesktop, Exclude, Answer, Answer, Deadline};
+    do {
+      size_t step = 0;
+      auto verify = [&](bool matches, const char* reason) {
+        if (!matches) {
+          std::fprintf(stderr, "%s schedule, after %zu events:", mode == ManagementMode::Automatic ? "Automatic" : "Manual", step);
+          for (const Event event : events) std::fprintf(stderr, " [%s]", eventNames[event]);
+          std::fprintf(stderr, "\n");
+        }
+        check(matches, reason);
+      };
+
+      Reconcile::ForgetManagedWindow(window);
+      Placement::DiscardAllPendingProofs();
+      g_wm.lifecycle.answers.Forget(window);
+      SetWindowTextW(window, L"Ready");
+      fixture.SetWindowDesktop(fixture.key.desktopId, window);
+      fixture.SwitchToDesktop(fixture.key.desktopId);
+      FloatingWindowFixture::AppMove(window, fixture.workArea.left + 20, fixture.workArea.top + 20, 400, 300);
+      fixture.Seed(TileLayout::Columns);
+      Workspace target;
+      target.SetLayout(TileLayout::Rows);
+      target.AdmitTiled(FloatingWindowFixture::Record(neighbor));
+      target.MarkSettled(neighbor);
+      g_workspaces.Save(destination, target);
+
+      windows[window].answer = ScriptedWindows::Answer::NotAtAll;
+      requests.clear();
+      Placement::ArrangeWorkspace(fixture.key);
+      const Workspace source = fixture.Load();
+      verify(!requests.empty() && source.Find(window) &&
+                 source.Find(window)->lastPlacementResult == PlacementResult::Unresponsive,
+             "schedule starts with a real placement timeout on the source desktop");
+      const RECT sourceTile = requests.back();
+      // WatchForAnswer skips same-thread windows. Drive the same delivery as
+      // the cross-thread callback for this scripted timeout.
+      g_wm.lifecycle.answers.Await(window);
+
+      bool moved = false;
+      bool switched = false;
+      bool excluded = false;
+      bool answered = false;
+      for (const Event event : events) {
+        ++step;
+        requests.clear();
+        switch (event) {
+          case Move:
+            fixture.SetWindowDesktop(destination.desktopId, window);
+            Reconcile::ReconcileManagedWindowStateNow(window, Reconcile::ReconcileScope::Desktop);
+            moved = true;
+            break;
+          case SwitchDesktop:
+            fixture.SwitchToDesktop(destination.desktopId);
+            Placement::ArrangeWorkspace(destination);
+            switched = true;
+            break;
+          case Exclude:
+            SetWindowTextW(window, excludedTitle);
+            Reconcile::HandleWindowTitleChange(window);
+            excluded = true;
+            break;
+          case Answer: {
+            windows[window].answer = ScriptedWindows::Answer::Normally;
+            const MSG answer{.message = WM_APP_WINDOW_ANSWERED, .lParam = reinterpret_cast<LPARAM>(window)};
+            RuntimeLifecycle::DispatchWmThreadMessage(answer);
+            if (!answered && !moved && !switched && !excluded) {
+              verify(Layout::RectsNear(FloatingWindowFixture::Frame(window), sourceTile),
+                     "an answer on the active source desktop completes the placement");
+              ++recoveredAtSource;
+            }
+            answered = true;
+            break;
+          }
+          case Deadline:
+            RunLeaseDeadline(window);
+            break;
+        }
+
+        const auto owners = g_workspaces.OwnersOf(window);
+        if (excluded || (moved && mode == ManagementMode::Manual)) {
+          verify(owners.empty() && requests.empty(), "a released window receives no further placement");
+        } else {
+          verify(owners.size() == 1 && owners.front() == (moved ? destination : fixture.key),
+                 "a tracked window has exactly one owner on its observed desktop");
+          if (moved || switched) {
+            verify(std::ranges::none_of(requests, [&](const RECT& frame) { return Layout::RectsNear(frame, sourceTile); }),
+                   "no event reapplies the old tile after moving the window or switching desktops");
+          }
+          if (moved != switched) {
+            verify(requests.empty(), "a window on an inactive desktop receives no placement");
+          }
+          if (moved && switched && answered) {
+            Workspace active;
+            std::vector<RECT> tiles;
+            verify(g_workspaces.Load(destination, &active) && active.IsTiled(window) &&
+                       Layout::BuildWorkspaceLayoutPlan(active, fixture.workArea, fixture.metrics.gap, &tiles) ==
+                           Layout::LayoutPlanStatus::Success &&
+                       Layout::RectsNear(FloatingWindowFixture::Frame(window), tiles.at(active.TiledIndex(window))),
+                   "an answering window reaches its destination tile when that desktop is active");
+            ++recoveredAtDestination;
+          }
+        }
+      }
+      ++schedules;
+    } while (std::next_permutation(events.begin(), events.end()));
+  }
+  check(schedules == 720 && recoveredAtSource > 0 && recoveredAtDestination > 0,
+        "visit every ordering in both modes and exercise successful placements on both desktops");
+  std::printf("Passed %zu exhaustive placement retry schedules (%u checks).\n", schedules, check.passed);
 }
 
 // Local floats are reported with their reason. Routing only reports after the
@@ -4636,6 +4871,231 @@ static void RunRuleFloatedSizeTests() {
   placed = placeRuleFloated();
   check(Layout::RectWidth(placed) == 400 && Layout::RectHeight(placed) == 300,
         "a Floating Size of \"App\" keeps its own size");
+
+  // "App": the app owns the size, also while the lease holds the window. One it
+  // resizes keeps the new size and is centred again; one it only moves goes back.
+  auto lease = [&] { return FloatingWindowFixture::Lease(hwnd); };
+  auto sizeIs = [](const RECT& r, LONG width, LONG height) {
+    return Layout::RectWidth(r) == width && Layout::RectHeight(r) == height;
+  };
+  auto holdsAppSize = [&](Placement::FloatingPlacementIntent intent, const char* what) {
+    FloatingWindowFixture::ClearLeases();
+    check(lease() == nullptr, "start without a lease");
+    FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 10, f.workArea.top + 10, 400, 300);
+    check(f.Place(hwnd, intent) && lease() && sizeIs(FloatingWindowFixture::Frame(hwnd), 400, 300),
+          "place it at the app's size, under a lease");
+    const ULONGLONG deadline = lease()->expiresAtTickMs;
+    FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 30, f.workArea.top + 30, 520, 360);
+    check(Placement::HandleTiledWindowLocationChange(hwnd), "the app resizes it inside the lease");
+    RECT now = FloatingWindowFixture::Frame(hwnd);
+    check(sizeIs(now, 520, 360) && IsCenteredIn(now, f.center), what);
+    check(lease() && Layout::RectsNear(lease()->expectedRect, now) && lease()->expiresAtTickMs == deadline &&
+              Layout::RectsNear(f.Load().Find(hwnd)->floatingRect, now),
+          "the lease and the remembered frame follow the app's size; the deadline doesn't move");
+    // The companion centres the new size itself: nothing is left to repair.
+    const unsigned attempts = lease()->attempts;
+    const RECT resized = SharedGeometry::CenteredRect(f.center, 600, 420);
+    FloatingWindowFixture::AppMove(hwnd, resized.left, resized.top, 600, 420);
+    check(Placement::HandleTiledWindowLocationChange(hwnd) && lease() && lease()->attempts == attempts &&
+              Layout::RectsNear(lease()->expectedRect, resized),
+          "a new size already centred is taken without a repair");
+    RunLeaseDeadline(hwnd);
+    check(sizeIs(FloatingWindowFixture::Frame(hwnd), 600, 420), "and is kept at the deadline");
+  };
+  Workspace floated;
+  floated.SetLayout(TileLayout::Columns);
+  check(floated.AdmitFloating(FloatingWindowFixture::Record(hwnd)), "seed a rule-floated window");
+  g_workspaces.Save(f.key, floated);
+  holdsAppSize(Placement::FloatingPlacementIntent::RuleFloatedCenter,
+               "rule-floated: the app's new size is kept and centred again");
+  f.Seed(TileLayout::Floating);
+  holdsAppSize(Placement::FloatingPlacementIntent::NewWindowCenter,
+               "Floating layout: the app's new size is kept and centred again");
+
+  // A size MultiWM chose is still held.
+  g_settings.windowRules = {sizeRule};
+  FloatingWindowFixture::ClearLeases();
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::NewWindowCenter) && lease(), "place it at a named size");
+  placed = FloatingWindowFixture::Frame(hwnd);
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 30, f.workArea.top + 30, 520, 360);
+  check(Placement::HandleTiledWindowLocationChange(hwnd) &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), placed),
+        "a Floating Size that names a size is put back");
+
+  // A tile's size isn't the app's: a window leaving its tile gets its remembered
+  // size, else the default, also when its rules keep the app's size.
+  WindowRule appRule = sizeRule;
+  appRule.preserveFloatingSize = true;
+  WindowRule alwaysRule;
+  alwaysRule.treatment = WindowRuleTreatment::AlwaysFloating;
+  alwaysRule.matchGroups = {StaticClassGroup()};
+  const LONG defaultWidth = SharedGeometry::ScaleDip(g_settings.floatingDefaultSizeDip.width, f.metrics.dpi);
+  const LONG defaultHeight = SharedGeometry::ScaleDip(g_settings.floatingDefaultSizeDip.height, f.metrics.dpi);
+  auto tile = [&](bool remembered) {
+    g_settings.windowRules.clear();
+    FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 10, f.workArea.top + 10, 400, 300);
+    f.Seed(TileLayout::Columns);
+    if (remembered) {
+      Workspace workspace = f.Load();
+      workspace.RememberFloatingGeometry(hwnd, FloatingWindowFixture::Frame(hwnd), f.metrics.dpi);
+      g_workspaces.Save(f.key, workspace);
+    }
+    Placement::ArrangeWorkspace(f.key);
+    check(Layout::RectWidth(FloatingWindowFixture::Frame(hwnd)) > defaultWidth, "tile it, larger than it floats");
+  };
+  tile(true);
+  g_settings.windowRules = {alwaysRule, appRule};
+  Reconcile::ReconcileManagedWindowStateNow(hwnd);
+  check(sizeIs(FloatingWindowFixture::Frame(hwnd), 400, 300), "Always Float starts matching: back to its floating size");
+  tile(false);
+  g_settings.windowRules = {alwaysRule};
+  Reconcile::ReconcileManagedWindowStateNow(hwnd);
+  check(sizeIs(FloatingWindowFixture::Frame(hwnd), 400, 300), "never floated: the app's observed size is available");
+  tile(true);
+  g_settings.windowRules = {alwaysRule, sizeRule};
+  Reconcile::ReconcileManagedWindowStateNow(hwnd);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), f.Centered(489, 384), 1), "a named size still wins");
+  tile(false);
+  g_settings.windowRules = {appRule};
+  Workspace leaving = f.Load();
+  check(Reconcile::FloatTiledWindow(f.key, leaving, hwnd, {Placement::FloatingPlacementIntent::CenterWithFloatingSize}) &&
+            sizeIs(FloatingWindowFixture::Frame(hwnd), 400, 300),
+        "Float Focused can use its App rule when there's no saved floating size");
+
+  // Also when MultiWM didn't have to resize it: the companion put it on its tile,
+  // up to the placement tolerance off, or it had that size elsewhere.
+  tile(false);
+  const RECT onTile = FloatingWindowFixture::Frame(hwnd);
+  for (const POINT off : {POINT{0, 0}, POINT{0, 1}, POINT{0, Model::kPlacementTolerancePx}, POINT{40, 0}}) {
+    g_settings.windowRules.clear();
+    FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, onTile.left + off.x, onTile.top, Layout::RectWidth(onTile) - off.y,
+                                   Layout::RectHeight(onTile));
+    AppFrame::MarkCompanionPlacement(hwnd);
+    f.Seed(TileLayout::Columns);
+    Placement::ArrangeWorkspace(f.key);
+    g_settings.windowRules = {appRule};
+    leaving = f.Load();
+    check(Reconcile::FloatTiledWindow(f.key, leaving, hwnd, {Placement::FloatingPlacementIntent::CenterWithFloatingSize}) &&
+              sizeIs(FloatingWindowFixture::Frame(hwnd), defaultWidth, defaultHeight),
+          "a window that was on its tile from the start doesn't float at the tile's size");
+    AppFrame::Forget(hwnd);
+  }
+
+  // Paused, a window that never floated stays on its tile, and floating it then
+  // leaves it where the user moved it since, also after a second pause.
+  auto pauseAndMove = [&] {
+    Workspace workspace = f.Load();
+    workspace.SetLayout(TileLayout::Floating);
+    Placement::AwaitRememberedFloatingFrames(workspace, f.metrics.dpi);
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+    FloatingWindowFixture::ClearLeases();
+    RECT moved = FloatingWindowFixture::Frame(hwnd);
+    OffsetRect(&moved, 100, 80);
+    FloatingWindowFixture::AppMove(hwnd, moved.left, moved.top, Layout::RectWidth(moved), Layout::RectHeight(moved));
+    return moved;
+  };
+  for (const bool byRule : {false, true}) {
+    for (const bool pausedBefore : {false, true}) {
+      tile(false);
+      if (pausedBefore) {
+        pauseAndMove();
+        Workspace resumed = f.Load();
+        resumed.SetLayout(TileLayout::Columns);
+        g_workspaces.Save(f.key, resumed);
+        Placement::ArrangeWorkspace(f.key);
+      }
+      const RECT moved = pauseAndMove();
+      if (byRule) {
+        g_settings.windowRules = {alwaysRule};
+        Reconcile::ReconcileManagedWindowStateNow(hwnd);
+      } else {
+        leaving = f.Load();
+        Reconcile::FloatTiledWindow(f.key, leaving, hwnd, {Placement::FloatingPlacementIntent::CenterWithFloatingSize});
+      }
+      check(f.Load().Find(hwnd)->state == ManageState::Floating &&
+                Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), moved, 0),
+            "floated while paused, a window stays where the user put it");
+    }
+  }
+  g_settings.windowRules = {appRule};
+
+  // Minimized and restored in the Floating layout, it keeps the size the app has
+  // given it since; one minimized from a tile returns to its floating size.
+  auto minimizeAndRestore = [&](TileLayout restoredIn) {
+    Workspace workspace = f.Load();
+    check(workspace.Suspend(hwnd, SuspensionReason::Minimized), "minimize it");
+    workspace.SetLayout(restoredIn);
+    check(workspace.Restore(hwnd), "restore it");
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+    return FloatingWindowFixture::Frame(hwnd);
+  };
+  auto floatAtAppSize = [&] {
+    FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 10, f.workArea.top + 10, 400, 300);
+    f.Seed(TileLayout::Floating);
+    check(f.Place(hwnd, Placement::FloatingPlacementIntent::NewWindowCenter), "float it at the app's size");
+  };
+  floatAtAppSize();
+  RunLeaseDeadline(hwnd);
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 60, f.workArea.top + 60, 520, 360);
+  placed = minimizeAndRestore(TileLayout::Floating);
+  check(sizeIs(placed, 520, 360) && IsCenteredIn(placed, f.center), "a restore keeps the app's size");
+  g_settings.windowRules.clear();
+  FloatingWindowFixture::ClearLeases();
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 60, f.workArea.top + 60, 640, 420);
+  check(sizeIs(minimizeAndRestore(TileLayout::Floating), 520, 360), "without the rule, the remembered size returns");
+  tile(true);
+  g_settings.windowRules = {appRule};
+  check(sizeIs(minimizeAndRestore(TileLayout::Floating), 400, 300), "minimized from a tile: its floating size returns");
+
+  // Moved with the keyboard, the app still owns the size.
+  floatAtAppSize();
+  Workspace stepped = f.Load();
+  check(Placement::StepFloatingWindowToward(f.key, stepped, hwnd, Direction::Right, false) ==
+            Placement::StepResult::Done,
+        "move it with an arrow key");
+  g_workspaces.Save(f.key, stepped);
+  const POINT steppedCenter = SharedGeometry::RectCenter(FloatingWindowFixture::Frame(hwnd));
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 60, f.workArea.top + 60, 520, 360);
+  check(Placement::HandleTiledWindowLocationChange(hwnd), "the app resizes it inside the lease");
+  placed = FloatingWindowFixture::Frame(hwnd);
+  check(sizeIs(placed, 520, 360) && IsCenteredIn(placed, steppedCenter), "its new size is kept where the user moved it");
+  auto sizeHint = [&] {
+    return CompanionSnapshot::MakeTrackedWindowHint(*f.Load().Find(hwnd), f.key.desktopId, f.workArea);
+  };
+  check(sizeHint().holdAppSize, "a moved App-size window still publishes an app-size hold");
+  {
+    ScriptedWindows windows;
+    windows[hwnd].answer = ScriptedWindows::Answer::NotAtAll;
+    check(f.Step(hwnd, 1) && f.Load().Find(hwnd)->sizeOrigin == Model::SizeOrigin::App &&
+              lease() && !lease()->followAppSize && !sizeHint().holdAppSize,
+          "an unanswered Grow keeps the size origin, but the companion no longer lets the app resize it");
+  }
+  RunLeaseRepair(hwnd);
+  check(f.Load().Find(hwnd)->sizeOrigin == Model::SizeOrigin::Chosen && lease() &&
+            !lease()->followAppSize && !sizeHint().holdAppSize,
+        "once Grow lands, MultiWM publishes a fixed hold");
+  const RECT grown = FloatingWindowFixture::Frame(hwnd);
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 60, f.workArea.top + 60, 520, 360);
+  AdvanceLeaseClockTo(lease()->lastRepairTickMs + g_settings.conformanceRepairIntervalMs);
+  check(Placement::HandleTiledWindowLocationChange(hwnd) &&
+            Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), grown),
+        "a size the user chose is held");
+  RunLeaseDeadline(hwnd);
+  const RECT previous = FloatingWindowFixture::Frame(hwnd);
+  FloatingWindowFixture::AppMove(hwnd, previous.left + 5, previous.top + 5,
+                                 Layout::RectWidth(previous), Layout::RectHeight(previous));
+  Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd);
+  check(f.Load().Find(hwnd)->sizeOrigin == Model::SizeOrigin::Chosen, "a free move keeps the size origin");
+  FloatingWindowFixture::AppMove(hwnd, previous.left, previous.top, 490, 340);
+  Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd);
+  check(f.Load().Find(hwnd)->sizeOrigin == Model::SizeOrigin::App, "a free app resize takes ownership of the new size");
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.lifecycle);
+  g_wm.lifecycle.dirtyWindows.clear();
   std::printf("Passed %u rule-floated size checks.\n", check.passed);
 }
 
@@ -5239,6 +5699,257 @@ static void RunFloatingPlacementTests() {
   Placement::g_pendingProofs.DiscardLayoutMutation(f.key);
   TrayUi::g_preferences.showToasts = savedToasts;
   std::printf("Passed %u floating placement checks.\n", check.passed);
+}
+
+// An app that resizes itself to 450x350 whenever it is moved, as one does for
+// another monitor's scaling.
+static LRESULT CALLBACK ResizeWhenMovedProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == WM_WINDOWPOSCHANGED) {
+    const auto& position = *reinterpret_cast<const WINDOWPOS*>(lparam);
+    if (!(position.flags & SWP_NOMOVE)) {
+      SetWindowPos(hwnd, nullptr, 0, 0, 450, 350, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+  return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+static void RunFloatingSizeOriginTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  g_wm.managementMode = ManagementMode::Automatic;
+  WindowRule app;
+  app.treatment = WindowRuleTreatment::FloatingPlacementOverride;
+  app.matchGroups = {StaticClassGroup()};
+  app.preserveFloatingSize = true;
+  WindowRule named = app;
+  named.preserveFloatingSize = false;
+  named.floatingSizeDip = {489, 384};
+  WindowRule always;
+  always.treatment = WindowRuleTreatment::AlwaysFloating;
+  always.matchGroups = {StaticClassGroup()};
+
+  auto frame = [&] { return FloatingWindowFixture::Frame(hwnd); };
+  auto hasSize = [&](LONG width, LONG height) {
+    const RECT current = frame();
+    return Layout::RectWidth(current) == width && Layout::RectHeight(current) == height;
+  };
+  auto tile = [&](bool remember = true) {
+    g_settings.windowRules.clear();
+    FloatingWindowFixture::ClearLeases();
+    FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 10, f.workArea.top + 10, 400, 300);
+    f.Seed(TileLayout::Columns);
+    if (!remember) AppFrame::MarkCompanionPlacement(hwnd);
+    if (remember) {
+      Workspace workspace = f.Load();
+      workspace.RememberFloatingGeometry(hwnd, frame(), f.metrics.dpi);
+      g_workspaces.Save(f.key, workspace);
+    }
+    Placement::ArrangeWorkspace(f.key);
+    if (!remember) AppFrame::Forget(hwnd);
+    check(!hasSize(400, 300), "lay out a tile larger than the app's frame");
+  };
+  auto minimize = [&] {
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    Reconcile::ReconcileManagedWindowStateNow(hwnd);
+    check(f.Load().Find(hwnd)->state == ManageState::Suspended, "suspend the minimized tile");
+  };
+  auto restore = [&] {
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Reconcile::ReconcileManagedWindowStateNow(hwnd);
+    Placement::ArrangeWorkspace(f.key);
+  };
+
+  tile();
+  // The companion can have put a new window exactly on its first tile.
+  const RECT rememberedBeforeAdmission = f.Load().Find(hwnd)->floatingRect;
+  f.Seed(TileLayout::Columns);
+  Workspace workspace = f.Load();
+  workspace.RememberFloatingGeometry(hwnd, rememberedBeforeAdmission, f.metrics.dpi);
+  g_workspaces.Save(f.key, workspace);
+  const auto placements = Diagnostics::g_runtime.counters.setWindowPosCalls;
+  Placement::ArrangeWorkspace(f.key);
+  check(f.Load().Find(hwnd)->sizeOrigin == Model::SizeOrigin::Tile &&
+            Diagnostics::g_runtime.counters.setWindowPosCalls == placements,
+        "an exact companion tile initializes the size origin without another native placement");
+  minimize();
+  workspace = f.Load();
+  workspace.SetLayout(TileLayout::Floating);
+  g_workspaces.Save(f.key, workspace);
+  g_settings.windowRules = {app};
+  DesktopMonitorKey other = f.key;
+  other.desktopId.Data1 ^= 0x77;
+  Workspace destination;
+  destination.SetLayout(TileLayout::Floating);
+  g_workspaces.Save(other, destination);
+  const DesktopMonitorKey home = f.key;
+  check(Reconcile::MigrateManagedWindow(hwnd, home, other), "move the minimized window to another Floating workspace");
+  f.SetWindowDesktop(other.desktopId, hwnd);
+  f.SwitchToDesktop(other.desktopId);
+  f.key = other;
+  restore();
+  check(hasSize(400, 300), "restoring after migration recovers the remembered size");
+  Reconcile::ForgetManagedWindow(hwnd);
+  f.key = home;
+  f.SetWindowDesktop(home.desktopId, hwnd);
+  f.SwitchToDesktop(home.desktopId);
+
+  enum class ExpectedSize { Named, Remembered, Default };
+  for (ExpectedSize sizeSource : {ExpectedSize::Named, ExpectedSize::Remembered, ExpectedSize::Default}) {
+    tile(sizeSource != ExpectedSize::Default);
+    minimize();
+    workspace = f.Load();
+    if (sizeSource == ExpectedSize::Remembered) {
+      check(workspace.Pause(), "pause the workspace while the tile is minimized");
+    } else {
+      workspace.SetLayout(TileLayout::Floating);
+    }
+    g_workspaces.Save(f.key, workspace);
+    g_settings.windowRules = sizeSource == ExpectedSize::Named ? std::vector{always, named} : std::vector{always};
+    Reconcile::ReconcileManagedWindowStateNow(hwnd);
+    restore();
+    check(f.Load().Find(hwnd)->state == ManageState::Floating, "Always Float takes effect while minimized");
+    const RECT expected = sizeSource == ExpectedSize::Named ? f.Centered(489, 384)
+        : sizeSource == ExpectedSize::Remembered ? SharedGeometry::CenteredRect(f.center, 400, 300)
+                          : f.Centered(g_settings.floatingDefaultSizeDip.width, g_settings.floatingDefaultSizeDip.height);
+    check(Layout::RectsNear(frame(), expected, 1), "a restored tile floated by a rule gets a named, remembered or default size");
+  }
+
+  tile();
+  const RECT remembered = f.Load().Find(hwnd)->floatingRect;
+  const RECT tiled = frame();
+  {
+    ScriptedWindows windows;
+    windows[hwnd].answer = ScriptedWindows::Answer::NotAtAll;
+    f.SetWindowDesktop(GUID{0xC2DDEA68, 0x66F2, 0x4CF9, {0x82, 0x64, 0x1B, 0xFD, 0x00, 0xFB, 0xBB, 0xAC}}, hwnd);
+    Reconcile::ReconcileSettledKnownWindows({hwnd}, false, nullptr);
+    Placement::ArrangeWorkspace(f.key);
+    workspace = f.Load();
+    check(workspace.Find(hwnd)->pinned && workspace.Find(hwnd)->lastPlacementResult == PlacementResult::Unresponsive &&
+              Layout::RectsNear(frame(), tiled), "the unanswered pin placement leaves the tile frame in place");
+  }
+  f.SetWindowDesktop(f.key.desktopId, hwnd);
+  Reconcile::ReconcileSettledKnownWindows({hwnd}, false, nullptr);
+  check(!f.Load().Find(hwnd)->pinned && EqualRect(&f.Load().Find(hwnd)->floatingRect, &remembered),
+        "unpinning after an unanswered placement preserves the remembered floating frame");
+
+  FloatingWindowFixture::ClearLeases();
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 10, f.workArea.top + 10, 400, 300);
+  Workspace floated;
+  floated.SetLayout(TileLayout::Columns);
+  floated.AdmitFloating(FloatingWindowFixture::Record(hwnd));
+  g_workspaces.Save(f.key, floated);
+  g_settings.windowRules = {always, app};
+  const auto previousProc = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ResizeWhenMovedProc));
+  f.Place(hwnd, Placement::FloatingPlacementIntent::RuleFloatedCenter);
+  const auto* lease = FloatingWindowFixture::Lease(hwnd);
+  check(lease && hasSize(450, 350), "a synchronous app resize keeps its new size and its lease");
+  const auto deadline = lease->expiresAtTickMs;
+  const auto generation = lease->generation;
+  RunLeaseRepair(hwnd);
+  lease = FloatingWindowFixture::Lease(hwnd);
+  check(hasSize(450, 350) && IsCenteredIn(frame(), f.center) && lease &&
+            lease->generation == generation && lease->expiresAtTickMs == deadline,
+        "recenter the synchronous resize under the original lease deadline");
+  const auto attempts = lease->attempts;
+  Placement::HandleTiledWindowLocationChange(hwnd);
+  check(FloatingWindowFixture::Lease(hwnd) && FloatingWindowFixture::Lease(hwnd)->attempts == attempts,
+        "a recentered app resize needs no further repair");
+  RunLeaseDeadline(hwnd);
+  check(!FloatingWindowFixture::Lease(hwnd) && hasSize(450, 350) && IsCenteredIn(frame(), f.center),
+        "the app's centered size survives the original deadline");
+  SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previousProc);
+  std::printf("Passed %u floating size origin checks.\n", check.passed);
+}
+
+static void RunAppFrameHandoffTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  g_wm.managementMode = ManagementMode::Automatic;
+  WindowRule app;
+  app.treatment = WindowRuleTreatment::FloatingPlacementOverride;
+  app.matchGroups = {StaticClassGroup()};
+  app.preserveFloatingSize = true;
+  WindowRule named = app;
+  named.preserveFloatingSize = false;
+  named.floatingSizeDip = {560, 420};
+
+  enum class Handoff { Missing, BeforeAdmission, AfterAdmission };
+  enum class RuleSize { App, Named, Manual };
+  const RECT requested = SharedGeometry::CenteredRect(f.center, 500, 360);
+  const RECT remembered = SharedGeometry::CenteredRect(f.center, 340, 280);
+  for (Handoff handoff : {Handoff::Missing, Handoff::BeforeAdmission, Handoff::AfterAdmission}) {
+    for (RuleSize rule : {RuleSize::App, RuleSize::Named, RuleSize::Manual}) {
+      for (bool saved : {false, true}) {
+        FloatingWindowFixture::ClearLeases();
+        AppFrame::Forget(hwnd);
+        AppFrame::MarkCompanionPlacement(hwnd);
+        FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 20, f.workArea.top + 40, 650, 500);
+        if (handoff == Handoff::BeforeAdmission) AppFrame::Publish(hwnd, {requested, f.metrics.dpi});
+        f.Seed(TileLayout::Columns);
+        Workspace workspace = f.Load();
+        if (saved) workspace.RememberFloatingGeometry(hwnd, remembered, f.metrics.dpi);
+        g_workspaces.Save(f.key, workspace);
+        Placement::ArrangeWorkspace(f.key);
+        if (handoff == Handoff::AfterAdmission) AppFrame::Publish(hwnd, {requested, f.metrics.dpi});
+        g_settings.windowRules = rule == RuleSize::Manual ? std::vector<WindowRule>{}
+                                 : std::vector{rule == RuleSize::App ? app : named};
+        workspace = f.Load();
+        const auto intent = rule == RuleSize::Manual ? Placement::FloatingPlacementIntent::CenterWithFloatingSize
+                                                     : Placement::FloatingPlacementIntent::RuleFloatedCenter;
+        check(Reconcile::FloatTiledWindow(f.key, workspace, hwnd, {intent}), "apply the floating decision");
+        const RECT expected = rule == RuleSize::Named ? f.Centered(560, 420)
+            : rule == RuleSize::App && handoff != Handoff::Missing ? requested
+            : saved ? remembered : f.Centered(g_settings.floatingDefaultSizeDip.width,
+                                               g_settings.floatingDefaultSizeDip.height);
+        check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), expected, 1),
+              "app handoff, named size and manual float follow their respective precedence");
+      }
+    }
+  }
+  AppFrame::Forget(hwnd);
+  FloatingWindowFixture::ClearLeases();
+  g_settings.windowRules = {app};
+  f.Seed(TileLayout::Floating);
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 20, f.workArea.top + 40, 400, 300);
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::NewWindowCenter), "place at App size");
+  {
+    ScriptedWindows windows;
+    windows[hwnd].answer = ScriptedWindows::Answer::NotAtAll;
+    FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 30, f.workArea.top + 30, 510, 380);
+    RunLeaseRepair(hwnd);
+    const auto retry = f.Load().Find(hwnd)->pendingFloatingPlacement;
+    check(retry && retry->followAppSize, "an unanswered center repair records its center-only policy");
+    RunLeaseDeadline(hwnd);
+    check(FloatingWindowFixture::Lease(hwnd) == nullptr, "the unanswered repair keeps its original deadline");
+  }
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 40, f.workArea.top + 40, 540, 410);
+  Placement::RetryAfterAnswer(hwnd);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), SharedGeometry::CenteredRect(f.center, 540, 410), 1) &&
+            !f.Load().Find(hwnd)->pendingFloatingPlacement && FloatingWindowFixture::Lease(hwnd) &&
+            FloatingWindowFixture::Lease(hwnd)->followAppSize,
+        "late recovery centers the latest app size and holds it centered, as a tile's would be held");
+
+  f.Seed(TileLayout::Floating);
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 20, f.workArea.top + 40, 410, 310);
+  {
+    ScriptedWindows windows;
+    windows[hwnd].answer = ScriptedWindows::Answer::NotAtAll;
+    check(!f.Place(hwnd, Placement::FloatingPlacementIntent::NewWindowCenter) &&
+              f.Load().Find(hwnd)->pendingFloatingPlacement->alreadyAttempted,
+          "an unanswered initial center keeps the placement pending");
+    RunLeaseDeadline(hwnd);
+    Workspace workspace = f.Load();
+    check(workspace.Suspend(hwnd, SuspensionReason::Minimized) && workspace.Restore(hwnd) &&
+              workspace.Find(hwnd)->pendingFloatingPlacement->intent == Placement::FloatingPlacementIntent::NewWindowCenter,
+          "a suspend and restore preserve the pending center request");
+    g_workspaces.Save(f.key, workspace);
+  }
+  Placement::RetryAfterAnswer(hwnd);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), SharedGeometry::CenteredRect(f.center, 410, 310), 1) &&
+            FloatingWindowFixture::Lease(hwnd), "a late initial placement is held too");
+  std::printf("Passed %u app-frame handoff and retry checks.\n", check.passed);
 }
 
 // Constraint recovery for settled windows and new or returning members.
@@ -6913,6 +7624,8 @@ int main() {
   RunPinnedWindowTests();
   RunKeepPinnedOnTopTests();
   RunFloatingPlacementTests();
+  RunFloatingSizeOriginTests();
+  RunAppFrameHandoffTests();
   RunOverflowDestinationProbeTests();
   RunOverflowDestinationFitTests();
   RunCommandReleaseTests();
@@ -6920,6 +7633,7 @@ int main() {
   RunLeasedPlacementTests();
   RunUnresponsiveFloatingPlacementTests();
   RunAnswerRecoveryTests();
+  RunExhaustivePlacementRetryTests();
   RunBspDragTests();
   RunTileWorkspaceGeometryTests();
   RunTileWorkspaceToggleTests();

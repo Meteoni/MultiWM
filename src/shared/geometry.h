@@ -23,6 +23,10 @@ struct FrameLimits {
 inline LONG Width(const RECT& rect) { return rect.right - rect.left; }
 inline LONG Height(const RECT& rect) { return rect.bottom - rect.top; }
 
+inline bool SameSize(const RECT& a, const RECT& b) {
+  return Width(a) == Width(b) && Height(a) == Height(b);
+}
+
 inline POINT RectCenter(const RECT& rect) {
   return {rect.left + (rect.right - rect.left) / 2,
           rect.top + (rect.bottom - rect.top) / 2};
@@ -266,7 +270,8 @@ struct FloatingRequest {
 
 struct FloatingPlacement {
   RECT frame{};
-  bool moveOnly = false;       // Keeps its own size, unclamped; only moved.
+  bool moveOnly = false;       // The app owns its size: only moved, unclamped, and
+                               // centred again if the app resizes it while held.
   bool appliesLimits = false;  // Its size still has to fit the window's size
                                // limits (FitFloatingPlacementToLimits).
   POINT center{};              // Where it is centred, and the work area it is
@@ -292,6 +297,7 @@ inline std::optional<FloatingPlacement> PlanFloatingPlacement(const FloatingRequ
   } else if (request.source == FloatingSizeSource::Remembered && request.remembered) {
     size = request.remembered;
   } else if (rule && rule->preserveSize && request.current) {
+    placement.moveOnly = true;
     size = request.current;
   } else {
     size = ruleNamesSize ? std::optional<SIZE>{rule->size} : request.defaultSize;

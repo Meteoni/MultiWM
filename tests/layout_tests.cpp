@@ -405,7 +405,11 @@ static void RunFloatingPlacementTests() {
   r.rule = sizeRule;
   check(is(plan(r), {200, 250, 1000, 750}, false), "fallback: a size rule names the size");
   r.rule = preserveRule;
-  check(is(plan(r), {450, 400, 750, 600}, false), "fallback: a Floating Size of \"App\" keeps the current size");
+  check(is(plan(r), {450, 400, 750, 600}, true) && !appliesLimits(plan(r)),
+        "fallback: a Floating Size of \"App\" only moves the window");
+  r.current = SIZE{300, 1100};
+  check(is(plan(r), {450, -50, 750, 1050}, true),
+        "fallback: \"App\" never shrinks a window taller than the work area, only centres it");
   r.honorPreserveSize = false;
   check(is(plan(r), {300, 300, 900, 700}, false), "fallback: an ignored Floating Size of \"App\" gives the default");
   r = request(FloatingSizeSource::Fallback);

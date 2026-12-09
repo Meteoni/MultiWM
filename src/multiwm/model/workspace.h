@@ -152,6 +152,8 @@ static uint64_t NextTilingGeneration() {
   return generation;
 }
 
+enum class SizeOrigin { Tile, App, Chosen };
+
 struct WindowRecord {
   HWND hwnd = nullptr;
   DWORD pid = 0;
@@ -199,7 +201,10 @@ struct WindowRecord {
 
   PlacementResult lastPlacementResult = PlacementResult::Success;
   RECT lastRequestedRect{};
-  RECT lastObservedRect{};
+  RECT lastObservedRect{};  // Last accepted frame, also used to detect an app resize.
+  SizeOrigin sizeOrigin = SizeOrigin::App;
+  std::optional<AppFrame::Sample> appFrame;
+  DWORD companionAppFrameRevision = 0;
 
   // Last meaningful floating frame in physical screen pixels. Its monitor is
   // the one holding the rectangle; the capture DPI lets migration restore its
@@ -241,6 +246,7 @@ struct PlacementObservation {
   // True only when PlaceWindowChecked actually issued SetWindowPos. A successful
   // no-op does not create/extend a conformance lease.
   bool placementIssued = false;
+  RECT before{};  // The frame immediately before placement, when known.
 };
 
 struct WorkspaceGeometryItem {
@@ -342,9 +348,16 @@ class Workspace {
   // Stores the floating frame (physical pixels, captured at `dpi`) to restore
   // when floated again. Returns false for an empty frame or an unchanged value.
   bool RememberFloatingGeometry(HWND hwnd, const RECT& frame, UINT dpi);
+  // Records an accepted resize and its observed frame. A move leaves the origin alone.
+  bool AcceptSizeChange(HWND hwnd, const RECT& before, const RECT& after, SizeOrigin origin);
+  void ObserveAppFrame(HWND hwnd, const AppFrame::Sample& sample);
+  void ImportAppFrame(HWND hwnd);
+  // The size `hwnd` has is its floating size from now on, also if it was a tile's.
+  void KeepSizeWhenFloating(HWND hwnd);
   // Records the outcome of a placement attempt and says what to do next:
   // Float on access denied, Forget for a dead or unknown window, else None.
-  PlacementAction ApplyPlacementObservation(HWND hwnd, const PlacementObservation& observation);
+  PlacementAction ApplyPlacementObservation(HWND hwnd, const PlacementObservation& observation,
+                                            std::optional<SizeOrigin> origin = std::nullopt);
 
   // --- Layout and order ------------------------------------------------------
 

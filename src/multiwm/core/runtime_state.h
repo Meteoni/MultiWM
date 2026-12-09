@@ -733,6 +733,7 @@ enum class ConformanceLeaseKind {
 struct ConformanceLease {
   ConformanceLeaseKind kind = ConformanceLeaseKind::Tiled;
   RECT expectedRect{};
+  bool followAppSize = false;  // The rectangle specifies the center; the app supplies the size.
   // Preserve the user action that produced this target through asynchronous
   // constraint discovery and its subsequent arrangement.
   HWND preferredTiledWindow = nullptr;
@@ -791,7 +792,9 @@ class PendingProofs {
   // a new lease was started.
   bool BeginLease(HWND hwnd, ConformanceLeaseKind kind, const RECT& expectedRect,
                   HWND preferredTiledWindow, bool scheduleRepair, ULONGLONG nowMs,
-                  const ConformanceLeaseTiming& timing);
+                  const ConformanceLeaseTiming& timing, bool followAppSize);
+  // Records the frame a placement settled on. Keeps the lease's deadline.
+  void SettleLeaseFrame(HWND hwnd, uint64_t generation, const RECT& expectedRect);
   // generation==0 cancels unconditionally; otherwise only that generation.
   bool CancelLease(HWND hwnd, uint64_t generation);
   // Moves an active lease's next repair earlier (never later).
@@ -809,6 +812,9 @@ class PendingProofs {
   size_t CountActiveLeases(ULONGLONG nowMs) const;
   // Earliest expiry or repair time over all leases; 0 when there are none.
   ULONGLONG NextLeaseDeadline() const;
+  // Goes up whenever a lease starts or ends, or the frame or size it holds
+  // changes: what the companion snapshot publishes of it.
+  uint64_t LeaseRevision() const { return leaseRevision_; }
 
   // --- User layout mutations (one per workspace) ---
   void RememberLayoutMutation(const DesktopMonitorKey& key,
@@ -839,6 +845,7 @@ class PendingProofs {
 
   std::unordered_map<HWND, ConformanceLease> leases_;
   uint64_t nextGeneration_ = 1;
+  uint64_t leaseRevision_ = 0;
   std::unordered_map<DesktopMonitorKey, PendingLayoutMutation,
                      Model::DesktopMonitorKeyHash, Model::DesktopMonitorKeyEqual>
       mutations_;

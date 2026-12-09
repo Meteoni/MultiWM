@@ -126,24 +126,25 @@ static void SteerHeldMove(HWND hwnd, WINDOWPOS& position, bool fromOtherThread, 
     return;  // Z-order or activation only.
   }
   GUITHREADINFO gui{sizeof(gui)};
-  WindowFacts facts;
+  WindowFacts facts = g_held.facts;
   if (fromOtherThread || (position.flags & (SWP_HIDEWINDOW | kSwpStateChanged)) || IsIconic(hwnd) ||
       IsZoomed(hwnd) || (GetGUIThreadInfo(GetCurrentThreadId(), &gui) && (gui.flags & GUI_INMOVESIZE)) ||
-      !ReadWindowFacts(hwnd, &facts) || !KeepHolding(facts)) {
+      (!ReadWindowFacts(hwnd, &facts) && !IsMultiWmRunning()) || !KeepHolding(facts)) {
     EndHold();
     return;
   }
   // Once taken, a frame other than the held one is MultiWM's placement. Seen
   // here for apps that keep WM_WINDOWPOSCHANGED from DefWindowProc (Firefox).
-  if (g_held.taken) {
+  if (g_held.taken && IsRectEmpty(&g_held.facts.entry.leaseFrame)) {
     PhysicalCoordinatesScope physical;
     RECT now{};
-    if (GetWindowRect(hwnd, &now) && !EqualRect(&now, &g_held.windowRect)) FollowMultiWmPlacement(hwnd);
+    if (GetWindowRect(hwnd, &now) && !IsWhereHeld(now)) FollowMultiWmPlacement(hwnd, false);
     if (!g_held.hwnd) return;
   }
   const RECT appRect = g_held.appRect;
   const auto requested = ProposedPhysicalWindowRect(position, IsRectEmpty(&appRect) ? nullptr : &appRect);
   if (const char* release = HoldReleaseForRequest(hwnd, requested)) {
+    if (!g_held.taken) AppFrame::Forget(hwnd);
     EndHold();
     // This move becomes the app's whole request, including what the hold kept.
     if (requested) SetWindowPosFrame(position, *requested);
@@ -151,24 +152,43 @@ static void SteerHeldMove(HWND hwnd, WINDOWPOS& position, bool fromOtherThread, 
     LogDecision(hwnd, path, "released the predicted frame: moved to the app's own frame");
     return;
   }
+  // A request for the held frame is one already steered (a DeferWindowPos
+  // batch arriving), not the app's own: keep the app's.
+  const bool keepLiveSize = g_held.appSize && (position.flags & SWP_NOSIZE);
+  const bool newRequest = requested && !EqualRect(&*requested, &g_held.windowRect);
+  if (newRequest) {
+    g_held.appRect = *requested;
+    if (!(position.flags & SWP_NOSIZE)) HoldAtRequestedSize(*requested);
+    if (!keepLiveSize && (!(position.flags & SWP_NOSIZE) || AppFrame::Read(hwnd))) PublishAppRequest(hwnd, *requested);
+  }
+  if (keepLiveSize) {
+    PhysicalCoordinatesScope physical;
+    RECT live{};
+    if (!GetWindowRect(hwnd, &live)) return;
+    HoldAtRequestedSize(live);
+    if (newRequest && AppFrame::Read(hwnd)) {
+      g_held.appRect.right = g_held.appRect.left + Width(live);
+      g_held.appRect.bottom = g_held.appRect.top + Height(live);
+      PublishAppRequest(hwnd, g_held.appRect);
+    }
+  }
   const auto target = ConvertScreenRect(hwnd, g_held.windowRect, PhysicalToLogicalPointForPerMonitorDPI);
   if (!target) {
     EndHold();
     return;
   }
-  // A request for the held frame is one already steered (a DeferWindowPos
-  // batch arriving), not the app's own: keep the app's.
-  if (requested && !EqualRect(&*requested, &g_held.windowRect)) g_held.appRect = *requested;
   position.x = target->left;
   position.y = target->top;
   position.cx = Width(*target);
   position.cy = Height(*target);
-  position.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+  position.flags &= ~SWP_NOMOVE;
+  if (!keepLiveSize) position.flags &= ~SWP_NOSIZE;
   LogDecision(hwnd, path, g_held.taken ? "held where MultiWM placed it"
                                            : "held at the companion's frame until MultiWM takes the window");
 }
 
-// Keeps a held window (placement.h) at the companion's frame. Every
+// Keeps a held window (placement.h) at the companion's frame, or only centred
+// when its size is the app's. Every
 // positioning call (SetWindowPos, MoveWindow, SetWindowPlacement, the end of a
 // DeferWindowPos batch) sends WM_WINDOWPOSCHANGING, and changing its WINDOWPOS
 // changes the move (documented), so this one place covers them all. Runs before
@@ -187,7 +207,8 @@ static void SteerHeldMove(HWND hwnd, WINDOWPOS& position, bool fromOtherThread, 
 //    it, or it is minimized, maximized, hidden or destroyed;
 //  - when an untracked window turns ineligible (HoldIneligibility), or the
 //    app asks for fullscreen (its whole monitor, maximized or not). The window
-//    then gets the frame the app last asked for, which the hold had replaced.
+//    then gets the frame the app last asked for, which the hold had replaced;
+//  - when a new title makes the window ineligible (FollowHeldTitle).
 // From then on MultiWM handles the app's moves as before. Each request is read
 // against the app's last one, not the held frame: an app that sizes a window to
 // its monitor in two steps (move, then size) asks for the whole monitor.
@@ -206,12 +227,24 @@ static void SteerHeldWindow(HWND hwnd, UINT message, LPARAM lparam) {
   if (!position || position->hwnd != hwnd) return;
   const bool fromOtherThread = InSendMessageEx(nullptr) != ISMEX_NOSEND;
   if (message == WM_WINDOWPOSCHANGED) {
-    if (!fromOtherThread && !(position->flags & SWP_NOSENDCHANGING)) return;
+    if (!fromOtherThread && !(position->flags & SWP_NOSENDCHANGING)) {
+      if (g_held.appSize && !(position->flags & SWP_NOSIZE)) {
+        PhysicalCoordinatesScope physical;
+        RECT live{};
+        if (GetWindowRect(hwnd, &live) && !SharedGeometry::SameSize(live, g_held.windowRect)) {
+          g_held.appRect.right = g_held.appRect.left + Width(live);
+          g_held.appRect.bottom = g_held.appRect.top + Height(live);
+          HoldAtRequestedSize(live);
+          PublishAppRequest(hwnd, g_held.appRect);
+        }
+      }
+      return;
+    }
     if (position->flags & (SWP_HIDEWINDOW | kSwpStateChanged)) {
       EndHold();
     } else if ((position->flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
       PhysicalCoordinatesScope physical;
-      FollowMultiWmPlacement(hwnd);
+      FollowMultiWmPlacement(hwnd, !(position->flags & SWP_NOSIZE));
     } else if (!g_held.facts.holdMs) {
       EndHold();  // As before holdMs: any outside change ends the hold.
     }
@@ -257,8 +290,12 @@ static LRESULT DefWindowProcWithHint(
   }
   SteerHeldWindow(hwnd, message, lparam);
   const bool attaching = MayAttachUwpFrame(hwnd, message);
+  if (attaching || (message == WM_NCDESTROY && hwnd && AppFrame::HasCompanionPlacement(hwnd))) AppFrame::Forget(hwnd);
+  const bool retitling = message == WM_SETTEXT && !g_placing && hwnd && hwnd == g_held.hwnd;
+  const auto matchesBefore = retitling ? MatchRules(hwnd) : std::vector<SharedRules::RuleMatch>{};
   const LRESULT result = defWindowProc(hwnd, message, wparam, lparam);
   if (attaching) PlaceAttachingUwpFrame(hwnd);
+  if (retitling) FollowHeldTitle(hwnd, matchesBefore);
   return result;
 }
 
@@ -273,15 +310,22 @@ static LRESULT WINAPI DefWindowProcAHook(HWND hwnd, UINT message, WPARAM wparam,
 // Both immediate and deferred placement take the same geometry. Rewrite it
 // without committing a move; a deferred batch must remain deferred. Callers
 // hold PlacementScope through the original API call to prevent nested hints.
-// Returns the frame to hold at (physical) when the hint placed the window,
-// with the app's request it replaced in `*appRect`.
-static std::optional<RECT> AdjustPositionForHint(WINDOWPOS& position, const char* path, RECT* appRect) {
+// Returns the placement to hold when the hint placed the window, with the
+// app's request it replaced in `*appRect`.
+static std::optional<PredictedPlacement> AdjustPositionForHint(WINDOWPOS& position, const char* path, RECT* appRect) {
   const HWND hwnd = position.hwnd;
   // A held window's frame is the companion's; its app's is the last request.
   const bool held = hwnd == g_held.hwnd && !IsRectEmpty(&g_held.appRect);
   const RECT heldApp = g_held.appRect;
-  if (const auto proposed = ProposedPhysicalWindowRect(position, held ? &heldApp : nullptr)) {
+  if (auto proposed = ProposedPhysicalWindowRect(position, held ? &heldApp : nullptr)) {
     *appRect = *proposed;
+    const bool keepLiveSize = held && g_held.appSize && (position.flags & SWP_NOSIZE);
+    if (keepLiveSize) {
+      const auto live = ProposedPhysicalWindowRect(position);
+      if (!live) return std::nullopt;
+      proposed->right = proposed->left + Width(*live);
+      proposed->bottom = proposed->top + Height(*live);
+    }
     NoHint noHint = NoHint::Unmanaged;
     const auto prediction = PredictWindowPlacement(hwnd, *proposed, path, &noHint);
     const auto target = prediction ? ConvertScreenRect(hwnd, prediction->windowRect,
@@ -290,26 +334,30 @@ static std::optional<RECT> AdjustPositionForHint(WINDOWPOS& position, const char
       position.x = target->left;
       position.y = target->top;
       position.flags &= ~SWP_NOMOVE;
-      if (!prediction->keepSize) {
+      if (!prediction->appSize) {
         position.cx = Width(*target);
         position.cy = Height(*target);
         position.flags &= ~SWP_NOSIZE;
       }
       LogDecision(hwnd, path, "using MultiWM's predicted placement");
-      // keepSize: the prediction is centred at the requested size, so exact too.
-      return prediction->windowRect;
+      // appSize: the prediction is centred at the requested size, so exact too.
+      return prediction;
     }
     // A held window this show finds ineligible gets the app's whole request,
     // including what the hold kept from it. One the snapshot can't place yet
     // stays held, with the request remembered for a later release.
     if (!prediction && hwnd == g_held.hwnd) {
       if (noHint == NoHint::Undecided) {
-        g_held.appRect = *proposed;
+        g_held.appRect = *appRect;
+        if (!(position.flags & SWP_NOSIZE) || AppFrame::Read(hwnd)) PublishAppRequest(hwnd, *proposed);
+        if (keepLiveSize || !(position.flags & SWP_NOSIZE)) HoldAtRequestedSize(*proposed);
         SetWindowPosFrame(position, g_held.windowRect);
+        if (keepLiveSize) position.flags |= SWP_NOSIZE;
         LogDecision(hwnd, path, "no hint yet: kept at the held frame");
       } else {
+        if (!g_held.taken) AppFrame::Forget(hwnd);
         EndHold();
-        SetWindowPosFrame(position, *proposed);
+        SetWindowPosFrame(position, *appRect);
       }
     }
   }
@@ -331,12 +379,13 @@ static BOOL WINAPI SetWindowPosHook(HWND hwnd, HWND after, int x, int y, int cx,
   }
   AttachMinimumSizeOverride(hwnd);
   BOOL result = FALSE;
-  std::optional<RECT> holdAt;
+  std::optional<PredictedPlacement> holdAt;
   RECT appRect{};
   {
     PlacementScope placing;
     WINDOWPOS position{hwnd, after, x, y, cx, cy, flags};
     holdAt = AdjustPositionForHint(position, "SetWindowPos", &appRect);
+    if (holdAt) PrepareAppFrameHandoff(hwnd, appRect);
     // Preserve the app's single native call, flags and result, including failure.
     result = g_unhookedSetWindowPos(hwnd, after, position.x, position.y, position.cx, position.cy, position.flags);
   }
@@ -429,7 +478,7 @@ static BOOL WINAPI SetWindowPlacementHook(HWND hwnd, const WINDOWPLACEMENT* plac
     return g_unhookedSetWindowPlacement(hwnd, placement);
   }
   AttachMinimumSizeOverride(hwnd);
-  std::optional<RECT> holdAt;
+  std::optional<PredictedPlacement> holdAt;
   RECT appRect{};
   BOOL result = FALSE;
   {
@@ -448,10 +497,11 @@ static BOOL WINAPI SetWindowPlacementHook(HWND hwnd, const WINDOWPLACEMENT* plac
         adjusted = *placement;
         adjusted->rcNormalPosition = ScreenToWorkspace(*target, monitorInfo);
         LogDecision(hwnd, "SetWindowPlacement", "using MultiWM's predicted placement");
-        holdAt = prediction->windowRect;
+        holdAt = prediction;
         appRect = *proposed;
       }
     }
+    if (holdAt) PrepareAppFrameHandoff(hwnd, appRect);
     result = g_unhookedSetWindowPlacement(hwnd, adjusted ? &*adjusted : placement);
   }
   if (result && holdAt) BeginHold(hwnd, *holdAt, appRect);
