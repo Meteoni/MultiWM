@@ -984,14 +984,13 @@ static void RunPinnedWindowTests() {
   g_vd.abi.notification = profile.notification;
   auto* sink = CreateVirtualDesktopNotificationObject();
   check(sink != nullptr, "create a notification sink");
-  const auto viewChanged = reinterpret_cast<decltype(&VirtualDesktopNotification_ViewChanged)>(
-      sink->vtable[9]);
+  const auto& callbacks = *static_cast<const NotificationVTable<VirtualDesktopSwitchType>*>(sink->vtable);
   const auto savedThread = g_wm.threadId.exchange(GetCurrentThreadId());
   auto savedDirty = std::exchange(g_wm.lifecycle.dirtyWindows, {neighbor});
   MSG message{};
   const UINT viewMessage = WM_APP_VIEW_VIRTUAL_DESKTOP_CHANGED;
   PeekMessageW(&message, nullptr, viewMessage, viewMessage, PM_NOREMOVE);
-  check(viewChanged(sink, nullptr) == S_OK && viewChanged(sink, nullptr) == S_OK &&
+  check(callbacks.viewChanged(sink, nullptr) == S_OK && callbacks.viewChanged(sink, nullptr) == S_OK &&
             g_wm.lifecycle.dirtyWindows == std::vector<HWND>{neighbor},
         "the COM callback only posts");
   check(PeekMessageW(&message, nullptr, viewMessage, viewMessage, PM_REMOVE) &&

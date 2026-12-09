@@ -476,7 +476,7 @@ struct SettingsState {
 
   UINT tilingModifiers = MOD_ALT;
   UINT tileKey = 'T';
-  UINT pauseWorkspaceKey = 'P';
+  UINT pauseWorkspaceKey = 'U';
   UINT layoutKey = 'L';
   UINT swapMasterKey = 'M';
   UINT promoteWindowKey = VK_OEM_COMMA;

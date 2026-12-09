@@ -1,6 +1,6 @@
 param(
   [string]$CompilerRoot,
-  [ValidateSet('all', 'layout', 'reconciliation', 'companion', 'restore')][string]$Suite = 'all'
+  [ValidateSet('all', 'layout', 'reconciliation', 'companion', 'restore', 'notification')][string]$Suite = 'all'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -22,15 +22,16 @@ $isolatedRunner = Join-Path $buildDirectory 'isolated_runner.exe'
 & $compilerPath '-std=c++23' '-target' 'x86_64-w64-mingw32' '-D_WIN32_WINNT=0x0A00' `
   '-municode' '-static' (Join-Path $PSScriptRoot 'isolated_runner.cpp') '-o' $isolatedRunner
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed: isolated test runner' }
-$suites = if ($Suite -eq 'all') { @('layout', 'reconciliation', 'companion', 'restore') } else { @($Suite) }
+$suites = if ($Suite -eq 'all') { @('layout', 'reconciliation', 'companion', 'restore', 'notification') } else { @($Suite) }
 # Every suite runs even when an earlier one fails, so one failure doesn't hide
 # the others' results; all failures are reported together at the end.
 $failures = @()
 foreach ($name in $suites) {
   $source = Join-Path $PSScriptRoot ($name + '_tests.cpp')
   $executable = Join-Path $buildDirectory ($name + '_tests.exe')
+  $target = if ($name -eq 'notification') { 'i686-w64-mingw32' } else { 'x86_64-w64-mingw32' }
   $compilerArguments = @(
-    '-std=c++23', '-target', 'x86_64-w64-mingw32', '-DUNICODE', '-D_UNICODE',
+    '-std=c++23', '-target', $target, '-DUNICODE', '-D_UNICODE',
     '-DWINVER=0x0A00', '-D_WIN32_WINNT=0x0A00', '-D_WIN32_IE=0x0A00',
     '-DNTDDI_VERSION=0x0A000008', '-D__USE_MINGW_ANSI_STDIO=0', '-DWH_MOD', '-DWH_EDITING',
     '-include', $apiHeader, $source, '-lole32', '-loleaut32', '-luuid', '-ldwmapi',

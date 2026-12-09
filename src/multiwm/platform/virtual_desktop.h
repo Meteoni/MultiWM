@@ -3,6 +3,8 @@
 // reconciliation policy, commands, and WinEvent adapter above depend only on the
 // narrow declarations near the top of the source.
 
+#include <winstring.h>
+
 namespace Platform::VirtualDesktop {
 
 template <typename T>
@@ -113,9 +115,58 @@ IVirtualDesktopNotificationService : public IUnknown {
 };
 
 struct VirtualDesktopNotificationObject {
-  void** vtable = nullptr;
+  const void* vtable;
+  IID iid;
   LONG refCount = 1;
 };
+
+struct IApplicationView;
+enum class VirtualDesktopSwitchType : int;
+
+template <typename... Args>
+using NotificationCallback = HRESULT(STDMETHODCALLTYPE*)(VirtualDesktopNotificationObject*, Args...);
+
+struct NotificationIUnknownVTable {
+  NotificationCallback<REFIID, void**> queryInterface;
+  ULONG(STDMETHODCALLTYPE* addRef)(VirtualDesktopNotificationObject*);
+  ULONG(STDMETHODCALLTYPE* release)(VirtualDesktopNotificationObject*);
+};
+
+// Slot order and argument widths match the shell's private COM interfaces.
+struct OldNotificationVTable {
+  NotificationIUnknownVTable unknown;
+  NotificationCallback<IObjectArray*, IVirtualDesktop*> created;
+  NotificationCallback<IObjectArray*, IVirtualDesktop*, IVirtualDesktop*> destroyBegin;
+  NotificationCallback<IObjectArray*, IVirtualDesktop*, IVirtualDesktop*> destroyFailed;
+  NotificationCallback<IObjectArray*, IVirtualDesktop*, IVirtualDesktop*> destroyed;
+  NotificationCallback<BOOL> isPerMonitorChanged;
+  NotificationCallback<IObjectArray*, IVirtualDesktop*, UINT, UINT> moved;
+  NotificationCallback<IVirtualDesktop*, HSTRING> nameChanged;
+  NotificationCallback<IApplicationView*> viewChanged;
+  NotificationCallback<IObjectArray*, IVirtualDesktop*, IVirtualDesktop*> currentChanged;
+  NotificationCallback<IVirtualDesktop*, HSTRING> wallpaperChanged;
+};
+
+// The current interface adds a switch type to slot 12.
+template <typename... SwitchArgs>
+struct NotificationVTable {
+  NotificationIUnknownVTable unknown;
+  NotificationCallback<IVirtualDesktop*> created;
+  NotificationCallback<IVirtualDesktop*, IVirtualDesktop*> destroyBegin;
+  NotificationCallback<IVirtualDesktop*, IVirtualDesktop*> destroyFailed;
+  NotificationCallback<IVirtualDesktop*, IVirtualDesktop*> destroyed;
+  NotificationCallback<IVirtualDesktop*, UINT, UINT> moved;
+  NotificationCallback<IVirtualDesktop*, HSTRING> nameChanged;
+  NotificationCallback<IApplicationView*> viewChanged;
+  NotificationCallback<IVirtualDesktop*, IVirtualDesktop*> currentChanged;
+  NotificationCallback<IVirtualDesktop*, HSTRING> wallpaperChanged;
+  NotificationCallback<IVirtualDesktop*, SwitchArgs...> switched;
+  NotificationCallback<IVirtualDesktop*> remoteConnected;
+};
+
+static_assert(sizeof(OldNotificationVTable) == 13 * sizeof(void*));
+static_assert(sizeof(NotificationVTable<>) == 14 * sizeof(void*));
+static_assert(sizeof(NotificationVTable<VirtualDesktopSwitchType>) == 14 * sizeof(void*));
 
 bool UsesHMonitorParameter() { return g_vd.abi.usesHMonitor; }
 
@@ -241,23 +292,19 @@ static bool SelectVirtualDesktopAbiProfile(
     profile.removeDesktopIndex = profile.createDesktopIndex + 2;
   }
 
-  // Mirrors Windhawk's Taskbar Desktop Indicator notification ABI table. The
-  // architecture metadata guarantees a 64-bit caller-cleanup ABI; retain the
-  // compile guard as a belt-and-braces constraint around the manual sink.
-#if defined(_WIN64)
+  // Build cutoffs follow Windhawk's Taskbar Desktop Indicator notification table.
   if (build >= 22000) {
     if (build < 22483 ||
         (build == 22621 && revision < 2215)) {
       profile.notification = {IID_IVirtualDesktopNotification_Old, 13, 11, true};
-    } else if (build < 22631 ||
-               (build == 22631 && revision < 3085)) {
+    } else if (build <= 22631 && revision < 3085) {
+      // 22H2 and 23H2 share the system files updated in revision 3085.
       profile.notification = {
           IID_IVirtualDesktopNotification_Intermediate, 14, 10, false};
     } else {
       profile.notification = {IID_IVirtualDesktopNotification_Current, 14, 10, false};
     }
   }
-#endif
 
   *outProfile = profile;
   return true;
@@ -349,11 +396,6 @@ static bool ResolveVirtualDesktopAbiProfile() {
   return true;
 }
 
-static bool IsCurrentNotificationInterface(REFIID riid) {
-  NotificationInterfaceConfig config = GetNotificationInterfaceConfig();
-  return config.methodCount > 0 && InlineIsEqualGUID(riid, config.iid);
-}
-
 static void QueueVirtualDesktopChangedNotification() {
   const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire);
   if (!threadId) return;
@@ -377,7 +419,7 @@ static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_QueryInterface(
   if (!object) return E_POINTER;
   *object = nullptr;
 
-  if (InlineIsEqualGUID(riid, IID_IUnknown) || IsCurrentNotificationInterface(riid)) {
+  if (InlineIsEqualGUID(riid, IID_IUnknown) || InlineIsEqualGUID(riid, self->iid)) {
     *object = self;
     InterlockedIncrement(&self->refCount);
     return S_OK;
@@ -393,20 +435,18 @@ static ULONG STDMETHODCALLTYPE VirtualDesktopNotification_AddRef(
 static ULONG STDMETHODCALLTYPE VirtualDesktopNotification_Release(
     VirtualDesktopNotificationObject* self) {
   LONG refCount = InterlockedDecrement(&self->refCount);
-  if (refCount == 0) {
-    delete[] self->vtable;
-    delete self;
-  }
+  if (refCount == 0) delete self;
   return static_cast<ULONG>(std::max<LONG>(refCount, 0));
 }
 
-static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_NoOp() {
+template <typename... Args>
+static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_NoOp(VirtualDesktopNotificationObject*, Args...) {
   return S_OK;
 }
 
 // The IApplicationView belongs to the callback. The WM thread re-queries HWNDs.
 static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_ViewChanged(
-    VirtualDesktopNotificationObject*, void*) {
+    VirtualDesktopNotificationObject*, IApplicationView*) {
   const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire);
   if (threadId && InterlockedExchange(&g_vd.viewChangeQueued, 1) == 0 &&
       !PostThreadMessage(threadId, WM_APP_VIEW_VIRTUAL_DESKTOP_CHANGED, 0, 0)) {
@@ -422,7 +462,7 @@ static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_ViewChanged(
 // GUID through its already-versioned manager interface. This follows Windhawk's
 // compatibility pattern and avoids COM lifetime/cross-thread pointer hazards.
 static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_CurrentChanged(
-    VirtualDesktopNotificationObject*, void*, void*) {
+    VirtualDesktopNotificationObject*, IVirtualDesktop*, IVirtualDesktop*) {
   QueueVirtualDesktopChangedNotification();
   return S_OK;
 }
@@ -431,47 +471,58 @@ static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_CurrentChanged(
 // before old/new desktop arguments. The values are callback-owned COM inputs and
 // are intentionally ignored rather than AddRef/Release'd.
 static HRESULT STDMETHODCALLTYPE VirtualDesktopNotification_CurrentChangedWithMonitors(
-    VirtualDesktopNotificationObject*, void*, void*, void*) {
+    VirtualDesktopNotificationObject*, IObjectArray*, IVirtualDesktop*, IVirtualDesktop*) {
   QueueVirtualDesktopChangedNotification();
   return S_OK;
 }
 
-// Builds the minimal COM sink required by the selected private ABI: IUnknown,
-// desktop and view change callbacks, and no-ops for unrelated slots.
+static constexpr NotificationIUnknownVTable kNotificationIUnknownVTable{
+    VirtualDesktopNotification_QueryInterface,
+    VirtualDesktopNotification_AddRef,
+    VirtualDesktopNotification_Release,
+};
+
+static constexpr OldNotificationVTable kOldNotificationVTable{
+    .unknown = kNotificationIUnknownVTable,
+    .created = VirtualDesktopNotification_NoOp,
+    .destroyBegin = VirtualDesktopNotification_NoOp,
+    .destroyFailed = VirtualDesktopNotification_NoOp,
+    .destroyed = VirtualDesktopNotification_NoOp,
+    .isPerMonitorChanged = VirtualDesktopNotification_NoOp,
+    .moved = VirtualDesktopNotification_NoOp,
+    .nameChanged = VirtualDesktopNotification_NoOp,
+    .viewChanged = VirtualDesktopNotification_ViewChanged,
+    .currentChanged = VirtualDesktopNotification_CurrentChangedWithMonitors,
+    .wallpaperChanged = VirtualDesktopNotification_NoOp,
+};
+
+template <typename... SwitchArgs>
+static constexpr NotificationVTable<SwitchArgs...> kNotificationVTable{
+    .unknown = kNotificationIUnknownVTable,
+    .created = VirtualDesktopNotification_NoOp,
+    .destroyBegin = VirtualDesktopNotification_NoOp,
+    .destroyFailed = VirtualDesktopNotification_NoOp,
+    .destroyed = VirtualDesktopNotification_NoOp,
+    .moved = VirtualDesktopNotification_NoOp,
+    .nameChanged = VirtualDesktopNotification_NoOp,
+    .viewChanged = VirtualDesktopNotification_ViewChanged,
+    .currentChanged = VirtualDesktopNotification_CurrentChanged,
+    .wallpaperChanged = VirtualDesktopNotification_NoOp,
+    .switched = VirtualDesktopNotification_NoOp,
+    .remoteConnected = VirtualDesktopNotification_NoOp,
+};
+
 static VirtualDesktopNotificationObject* CreateVirtualDesktopNotificationObject() {
-  NotificationInterfaceConfig config = GetNotificationInterfaceConfig();
-  if (config.methodCount <= 0 || config.currentChangedIndex < 4 ||
-      config.currentChangedIndex >= config.methodCount) {
-    return nullptr;
-  }
+  const auto& config = GetNotificationInterfaceConfig();
+  if (!config.methodCount) return nullptr;
 
-  auto* object = new (std::nothrow) VirtualDesktopNotificationObject();
-  if (!object) return nullptr;
-
-  object->vtable = new (std::nothrow) void*[config.methodCount];
-  if (!object->vtable) {
-    delete object;
-    return nullptr;
-  }
-
-  for (int i = 0; i < config.methodCount; ++i) {
-    object->vtable[i] = reinterpret_cast<void*>(&VirtualDesktopNotification_NoOp);
-  }
-  object->vtable[0] = reinterpret_cast<void*>(&VirtualDesktopNotification_QueryInterface);
-  object->vtable[1] = reinterpret_cast<void*>(&VirtualDesktopNotification_AddRef);
-  object->vtable[2] = reinterpret_cast<void*>(&VirtualDesktopNotification_Release);
-  // ViewVirtualDesktopChanged precedes CurrentVirtualDesktopChanged in the
-  // published layouts. Only the Current ABI has been verified on Explorer.
-  object->vtable[config.currentChangedIndex - 1] =
-      reinterpret_cast<void*>(&VirtualDesktopNotification_ViewChanged);
+  const void* vtable = &kNotificationVTable<>;
   if (config.currentChangedHasMonitors) {
-    object->vtable[config.currentChangedIndex] =
-        reinterpret_cast<void*>(&VirtualDesktopNotification_CurrentChangedWithMonitors);
-  } else {
-    object->vtable[config.currentChangedIndex] =
-        reinterpret_cast<void*>(&VirtualDesktopNotification_CurrentChanged);
+    vtable = &kOldNotificationVTable;
+  } else if (InlineIsEqualGUID(config.iid, IID_IVirtualDesktopNotification_Current)) {
+    vtable = &kNotificationVTable<VirtualDesktopSwitchType>;
   }
-  return object;
+  return new (std::nothrow) VirtualDesktopNotificationObject{vtable, config.iid};
 }
 
 // Clears local notification ownership and, when Explorer is responsive, also

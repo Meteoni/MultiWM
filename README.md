@@ -67,7 +67,7 @@ Drag a tiled window to **float it** or **swap it with the window underneath**. I
 
 Hotkeys tile, pause and float windows, change layouts, and move and resize the focused window. See [Hotkeys](#hotkeys) for the full list.
 
-Alt+P pauses tiling on the current workspace. You can move windows freely, and in Automatic mode new windows are centered as in the Floating layout. The tray icon shows the layout dimmed. Alt+P again resumes tiling with the remembered order and sizes. The next pause puts each window back where you left it, so Alt+P switches between the tiles and your own arrangement. The first pause leaves windows where they are. In Manual mode, it restores their positions from before Alt+T tiled them. While paused or in the Floating layout, Alt+F leaves a window where it is and marks it to stay floating when tiling resumes. On a tiled window, Alt+F in Manual mode puts it back where it was before Alt+T tiled it; in Automatic mode it centers the window.
+Alt+U pauses tiling on the current workspace. You can move windows freely, and in Automatic mode new windows are centered as in the Floating layout. The tray icon shows the layout dimmed. Alt+U again resumes tiling with the remembered order and sizes. The next pause puts each window back where you left it, so Alt+U switches between the tiles and your own arrangement. The first pause leaves windows where they are. In Manual mode, it restores their positions from before Alt+T tiled them. While paused or in the Floating layout, Alt+F leaves a window where it is and marks it to stay floating when tiling resumes. On a tiled window, Alt+F in Manual mode puts it back where it was before Alt+T tiled it; in Automatic mode it centers the window.
 
 In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: pressing it again puts the windows back where they were, and the tray icon shows the layout dimmed. The next Alt+T tiles them again in that layout; changing layout (Alt+L or the tray menu) also tiles them, in the layout you pick.
 
@@ -123,7 +123,7 @@ and the remaining live-check checklist.
 | Hotkey | Action |
 |---|---|
 | Alt+T | Tile the workspace |
-| Alt+P | Pause or resume tiling on this workspace |
+| Alt+U | Pause or resume tiling on this workspace |
 | Alt+L | Change layout |
 | Alt+M | Make the focused window the master |
 | Alt+, / Alt+. | Move the focused window back / forward in the order (BSP: rotate its split counter-clockwise / clockwise) |

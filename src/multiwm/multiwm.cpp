@@ -6,7 +6,10 @@
 // @author          meteoni
 // @github          https://github.com/Meteoni
 // @license         MIT
-// @include         explorer.exe
+// @include         windhawk.exe
+// @include         windhawk-mod.exe
+// @include         windhawk-mod-uiaccess.exe
+// @architecture    x86
 // @architecture    x86-64
 // @compilerOptions -lole32 -loleaut32 -luuid -ldwmapi -lversion -lgdi32 -ladvapi32
 // ==/WindhawkMod==
@@ -23,7 +26,6 @@ including floating - and simple, predictable controls.
 ![GIF](https://raw.githubusercontent.com/Meteoni/meteoni-assets/main/MultiWM/MultiWM.gif)
 
 ## Notes
-- *Windhawk 2.0 (or higher) users can change the target process (`explorer.exe` -> `windhawk.exe, windhawk-mod.exe, windhawk-mod-uiaccess.exe`) for a better experience.*
 - *MultiWM's virtual-desktop notification integration is based on [Taskbar Desktop Indicator by Simon Benedict](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-desktop-indicator.wh.cpp) (MIT).*
 
 ## Features
@@ -70,7 +72,7 @@ MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)!
 | Hotkey | Action |
 |---|---|
 | Alt+T | Tile the workspace |
-| Alt+P | Pause or resume tiling on this workspace |
+| Alt+U | Pause or resume tiling on this workspace |
 | Alt+L | Change layout |
 | Alt+M | Make the focused window the master |
 | Alt+, / Alt+. | Move the focused window back / forward in the order (BSP: rotate its split counter-clockwise / clockwise) |
@@ -338,7 +340,7 @@ If another program already uses one of these shortcuts, a toast names it.
   - TileToggles: false
     $name: Tile Workspace Toggles (Manual Mode Only)
     $description: Pressing it again puts the windows back where they were and dims the tray icon. The next press tiles them again.
-  - PauseKey: "P"
+  - PauseKey: "U"
     $name: Pause Tiling
     $description: Press again to resume.
   - LayoutKey: "L"
