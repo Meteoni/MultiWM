@@ -2655,6 +2655,78 @@ static void RunBspPropertyTests() {
   std::printf("Passed BSP properties over %d random operations.\n", operations);
 }
 
+static void RunExhaustiveBspTests() {
+  const std::array windows{reinterpret_cast<HWND>(1), reinterpret_cast<HWND>(2), reinterpret_cast<HWND>(3)};
+  const std::array workAreas{RECT{-1200, -10, -1, 791}, RECT{0, 0, 801, 1199}};
+  constexpr size_t maxOperations = 5;
+  std::vector<std::string> trace;
+  size_t checkedStates = 0;
+  auto require = [&](bool ok, const char* reason) {
+    if (ok) return;
+    std::fprintf(stderr, "FAILED: %s\n", reason);
+    for (const std::string& step : trace) std::fprintf(stderr, "  %s\n", step.c_str());
+    std::exit(1);
+  };
+  auto explore = [&](auto&& visit, const Workspace& workspace) -> void {
+    std::vector<std::wstring> errors;
+    require(workspace.Validate(DesktopMonitorKey{}, L"exhaustive BSP", &errors, false), "BSP workspace invariants");
+    ++checkedStates;
+    if (!workspace.NoTiledWindows()) {
+      for (const RECT& area : workAreas) {
+        std::vector<RECT> tiles;
+        require(Layout::BuildWorkspaceLayoutPlan(workspace, area, 6, &tiles) == Layout::LayoutPlanStatus::Success &&
+                    tiles.size() == workspace.TiledWindows().size(), "every active window gets a tile");
+        for (size_t i = 0; i < tiles.size(); ++i) {
+          const RECT& tile = tiles[i];
+          require(!IsRectEmpty(&tile) && tile.left >= area.left && tile.top >= area.top &&
+                      tile.right <= area.right && tile.bottom <= area.bottom, "BSP tiles fit inside the work area");
+          for (size_t j = 0; j < i; ++j) {
+            RECT overlap{};
+            require(!IntersectRect(&overlap, &tile, &tiles[j]), "BSP tiles do not overlap");
+          }
+        }
+      }
+    }
+    if (trace.size() == maxOperations) return;
+
+    auto follow = [&](std::string step, auto apply) {
+      trace.push_back(std::move(step));
+      Workspace next = workspace;
+      require(apply(next), "legal BSP operation succeeds");
+      visit(visit, next);
+      trace.pop_back();
+    };
+    for (size_t i = 0; i < windows.size(); ++i) {
+      const HWND window = windows[i];
+      const std::string number = std::to_string(i + 1);
+      if (!workspace.HasRecord(window)) {
+        follow("admit " + number, [&](Workspace& next) { return next.AdmitTiled({.hwnd = window}); });
+        for (size_t j = 0; j < windows.size(); ++j) {
+          if (!workspace.IsTiled(windows[j])) continue;
+          follow("admit " + number + " after " + std::to_string(j + 1),
+                 [&](Workspace& next) { return next.AdmitTiledAfter({.hwnd = window}, windows[j]); });
+        }
+      } else {
+        follow("close " + number, [&](Workspace& next) { return next.Forget(window); });
+        if (workspace.IsTiled(window)) {
+          follow("minimize " + number, [&](Workspace& next) { return next.Suspend(window, SuspensionReason::Minimized); });
+          for (size_t j = i + 1; j < windows.size(); ++j) {
+            if (!workspace.IsTiled(windows[j])) continue;
+            follow("swap " + number + " and " + std::to_string(j + 1),
+                   [&](Workspace& next) { return next.SwapTiled(window, windows[j]); });
+          }
+        } else {
+          follow("restore " + number, [&](Workspace& next) { return next.Restore(window); });
+        }
+      }
+    }
+  };
+  Workspace empty;
+  empty.SetLayout(TileLayout::Bsp);
+  explore(explore, empty);
+  std::printf("Passed %zu exhaustive BSP sequences (up to %zu operations).\n", checkedStates - 1, maxOperations);
+}
+
 // What arrangement does with a BSP arrival of minimum `minWidth` x `minHeight`
 // admitted into `workspace` (after `anchor` when given): its tile, or no
 // value when it floats. The same steps as ArrangeWorkspace: the plan with the
@@ -2985,6 +3057,7 @@ int main() {
   RunRememberedGeometryTests();
   RunBspLayoutTests();
   RunBspPropertyTests();
+  RunExhaustiveBspTests();
   RunBspArrivalTileTests();
   RunMaximumSizeTests();
   RunSettingsParserDigest();
