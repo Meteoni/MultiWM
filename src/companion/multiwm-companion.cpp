@@ -2,7 +2,7 @@
 // @id              multiwm-companion
 // @name            MultiWM Companion
 // @description     Opens new windows directly in the slot MultiWM will give them, so they don't appear elsewhere first and jump.
-// @version         0.5.0
+// @version         0.5.1
 // @author          meteoni
 // @github          https://github.com/Meteoni
 // @license         MIT
@@ -64,7 +64,7 @@ Enable logging for this mod in Windhawk to see each placement decision.
 
 | Companion | MultiWM |
 | --------- | ------- |
-| 0.5.0     | 1.18.0+ |
+| 0.5.1     | 1.18.1+ |
 | 0.4.0     | 1.17.0  |
 | 0.3.2     | 1.16.1  |
 */

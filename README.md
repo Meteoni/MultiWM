@@ -97,8 +97,8 @@ geometry-based overflow and routing to another monitor can still need correction
 Known tiled windows shown on another desktop or monitor can use that workspace's
 insertion tile; explicitly floated windows retain their treatment. Hidden arrivals
 follow the configured destination insertion position, including after focus.
-Both mods must use snapshot ABI major 8: update MultiWM to 1.18.0 and Companion to
-0.5.0 together. Older major versions give no companion hints.
+Both mods must use snapshot ABI major 10. Update MultiWM to 1.18.1 and Companion to
+0.5.1 together. Older major versions give no companion hints.
 
 Build the companion separately; WHAM produces
 `output/companion/multiwm-companion.wh.cpp`. The companion requires a running

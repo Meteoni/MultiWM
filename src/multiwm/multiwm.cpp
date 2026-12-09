@@ -2,7 +2,7 @@
 // @id              multiwm
 // @name            MultiWM
 // @description     Lightweight, low-cortisol window manager with true per-virtual-desktop layouts. 
-// @version         1.18.0
+// @version         1.18.1
 // @author          meteoni
 // @github          https://github.com/Meteoni
 // @license         MIT
@@ -16,14 +16,19 @@
 
 // ==WindhawkModReadme==
 /*
+## Recommended Add-ons
+- [Virtual Desktop Helper by u2x1](https://windhawk.net/mods/virtual-desktop-helper) for switching and moving windows between virtual desktops.
+- [Virtual Desktop Indicators](https://windhawk.net/mods/virtual-desktop-indicators) for taskbar workspace markers. Original by Simon Benedict.
+- [Custom Border Width](https://windhawk.net/mods/custom-border-width) to make focused and pinned window borders easier to see. 
+- [MultiWM Companion](https://windhawk.net/mods/multiwm-companion) to let windows open in their tiles directly without a jump. 
+
 # MultiWM
 
-MultiWM is a continuation of the original [Tiling Helper](https://windhawk.net/mods/tiling-helper) by [U2X1](https://github.com/u2x1).
-
-A lightweight, low-cortisol window manager for Windows 11 with true per-virtual-desktop layouts - 
-including floating - and simple, predictable controls. 
+A lightweight, low-cortisol window manager for Windows 11 with true per-virtual-desktop layouts (floating included). 
 
 ![GIF](https://raw.githubusercontent.com/Meteoni/meteoni-assets/main/MultiWM/MultiWM.gif)
+
+MultiWM is a continuation of the original [Tiling Helper](https://windhawk.net/mods/tiling-helper) by [u2x1](https://github.com/u2x1).
 
 ## Notes
 - *MultiWM's virtual-desktop notification integration is based on [Taskbar Desktop Indicator by Simon Benedict](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/taskbar-desktop-indicator.wh.cpp) (MIT).*
@@ -60,12 +65,6 @@ A small tray indicator shows the active workspace layout, dimmed while MultiWM i
 
 ## Contributing
 MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)! Pull requests are welcome!
-
-
-## Also check out
-- [Virtual Desktop Helper by u2x1](https://windhawk.net/mods/virtual-desktop-helper)
-- [Taskbar Desktop Indicator by Simon Benedict](https://windhawk.net/mods/taskbar-desktop-indicator)
-- [GNOME-like dynamic virtual desktops by Giggig](https://windhawk.net/mods/gnome-dynamic-desktops)
 
 ## Hotkeys
 
