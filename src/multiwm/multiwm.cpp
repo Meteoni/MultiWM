@@ -105,8 +105,11 @@ If another program already uses one of these shortcuts, a toast names it.
     $options:
       - last_slot: Last slot / Biggest tile (BSP)
       - after_focused: After focused / Focused tile (BSP)
+  - ShowTrayIcon: true
+    $name: Show Tray Icon
   - TrayClickAction: cycle_layout
     $name: Tray Icon Click
+    #! $showIf: {ShowTrayIcon: true}
     $options:
       - cycle_layout: Switch layout
       - context_menu: Open context menu
@@ -321,6 +324,7 @@ If another program already uses one of these shortcuts, a toast names it.
           $name: Icon File (.ico)
           #! $format: filePath
     $name: Custom Tray Layout Icons
+    #! $showIf: {general.ShowTrayIcon: true}
     $description: Choose a .ico file for each layout. Blank or invalid files use the built-in icon.
   $name: Appearance
 

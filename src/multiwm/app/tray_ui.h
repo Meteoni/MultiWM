@@ -29,6 +29,7 @@ using LayoutIconSet = std::array<HICON, static_cast<size_t>(TileLayout::COUNT)>;
 // User choices read by LoadSettings. They survive Shutdown so a settings reload
 // applies them to the next session.
 struct TrayPreferences {
+  bool showTrayIcon = true;
   bool showToasts = true;
   bool toastAtTop = false;
   bool clickOpensMenu = false;
@@ -101,6 +102,7 @@ static TileLayout IconLayoutFor(const DesktopMonitorKey& key, bool* dimmed) {
 
 static void LoadSettings() {
   using WindhawkUtils::StringSetting;
+  g_preferences.showTrayIcon = Wh_GetIntSetting(L"general.ShowTrayIcon") != 0;
   auto trayClickAction = StringSetting::make(L"general.TrayClickAction");
   g_preferences.clickOpensMenu = _wcsicmp(trayClickAction.get(), L"context_menu") == 0;
   g_preferences.showToasts = Wh_GetIntSetting(L"appearance.ShowToasts") != 0;
@@ -467,7 +469,7 @@ static void UpdateIcon(TileLayout layout, HMONITOR monitor, bool dimmed) {
 // entry vanished. Remove any surviving entry first, then rebuild from current
 // model state. UpdateIcon still has ADD/MODIFY recovery for shell-state races.
 static void RecreateIconInShell() {
-  if (!g_session.trayWindow) return;
+  if (!g_preferences.showTrayIcon || !g_session.trayWindow) return;
 
   NOTIFYICONDATAW identity{};
   identity.cbSize = sizeof(identity);
@@ -486,6 +488,7 @@ static void RecreateIconInShell() {
 // old handles, so the shell never observes an HICON after it has been released.
 // Builds them at the tray's current size (TrayIconSize).
 static void RebuildIcons() {
+  if (!g_preferences.showTrayIcon) return;
   const int size = TrayIconSize();
   LayoutIconSet icons{};
   LayoutIconSet dimmed{};
@@ -719,7 +722,7 @@ static void ShowContextMenu() {
 // The icon is intentionally a view onto one workspace, while the tooltip can
 // summarize all current monitor workspaces when multiple displays are connected.
 static void RefreshForMonitor(HMONITOR monitor) {
-  if (!monitor) return;
+  if (!g_preferences.showTrayIcon || !monitor) return;
 
   TileLayout layout = g_settings.defaultLayout;
   bool dimmed = false;
@@ -856,6 +859,8 @@ static bool Initialize() {
     Wh_Log(L"Failed to register shell activation listener: %lu", GetLastError());
     g_session.shellHookMessage = 0;
   }
+  // The hidden window still handles shell, display and theme messages.
+  if (!g_preferences.showTrayIcon) return true;
   g_session.displayedLayout = g_settings.defaultLayout;
   RefreshForCurrentWorkspace(g_wm.front);
   return g_session.iconAdded;

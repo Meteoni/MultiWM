@@ -6862,6 +6862,27 @@ static void RunDirtyWindowShellQueryTests() {
   std::printf("Passed %u dirty window shell query checks.\n", check.passed);
 }
 
+static void RunHiddenTrayIconTests() {
+  CheckCounter check;
+  TrayUi::Shutdown();  // The theme test builds icons without starting a tray session.
+  const bool savedShowTrayIcon = std::exchange(TrayUi::g_preferences.showTrayIcon, false);
+  check(TrayUi::Initialize() && TrayUi::g_session.trayWindow,
+        "start the shell message window with the tray icon hidden");
+
+  TrayUi::RefreshForMonitor(MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY));
+  const auto shellRestartSignals = Diagnostics::g_runtime.counters.shellRestartSignals;
+  check(TrayUi::g_session.taskbarCreatedMessage != 0, "register for taskbar creation messages");
+  SendMessageW(TrayUi::g_session.trayWindow, TrayUi::g_session.taskbarCreatedMessage, 0, 0);
+  check(Diagnostics::g_runtime.counters.shellRestartSignals == shellRestartSignals + 1,
+        "handle Explorer recovery with the tray icon hidden");
+  check(!TrayUi::g_session.iconAdded && !TrayUi::g_session.notifyData.hWnd && TrayUi::g_session.iconSize == 0,
+        "workspace changes and Explorer recovery leave the tray icon hidden");
+
+  TrayUi::Shutdown();
+  TrayUi::g_preferences.showTrayIcon = savedShowTrayIcon;
+  std::printf("Passed %u hidden tray icon checks.\n", check.passed);
+}
+
 int main() {
   // This thread goes long stretches without pumping messages, so Windows would
   // ghost its test windows as hung, and MultiWM never places a ghosted window.
@@ -6914,4 +6935,5 @@ int main() {
   RunSettledWindowRecoveryTests();
   RunConstraintRecoveryDigest();
   RunOverflowFloatPredictionTests();
+  RunHiddenTrayIconTests();
 }
