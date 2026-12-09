@@ -5701,6 +5701,185 @@ static void RunFloatingPlacementTests() {
   std::printf("Passed %u floating placement checks.\n", check.passed);
 }
 
+// Float and Make master run on a minimized window take effect once it is
+// restored, though a Run once rule counts as run at once.
+static void RunSuspendedRuleActionTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  const HWND first = f.CreateTestWindow(nullptr);
+  const bool savedToasts = std::exchange(TrayUi::g_preferences.showToasts, false);
+  g_wm.managementMode = ManagementMode::Automatic;
+  auto state = [&] { return f.Load().Find(hwnd)->state; };
+  auto restore = [&] {
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Workspace workspace = f.Load();
+    workspace.Restore(hwnd);
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+    Reconcile::RunDiscoveredWindowRules();
+  };
+  // Tiles `first` as master and `hwnd` beside it, minimizes `hwnd` and runs
+  // `treatment` on it.
+  auto runMinimized = [&](WindowRuleTreatment treatment, bool inactive = false) {
+    FloatingWindowFixture::ClearLeases();
+    g_settings.windowRules.clear();
+    g_wm.ruleRuns.Forget(hwnd);
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::MasterStack);
+    for (HWND window : {first, hwnd}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+    Reconcile::RunDiscoveredWindowRules();
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    workspace = f.Load();
+    check(workspace.TiledIndex(hwnd) == 1 && workspace.Suspend(hwnd, SuspensionReason::Minimized), "minimize it");
+    g_workspaces.Save(f.key, workspace);
+    Placement::ArrangeWorkspace(f.key);
+    WindowRule rule;
+    rule.treatment = treatment;
+    rule.events = kRuleOnTitleChange;
+    rule.runOnce = true;
+    rule.ruleNumber = 1;
+    rule.runKey = 1;
+    rule.matchGroups = {StaticClassGroup()};
+    g_settings.windowRules = {rule};
+    if (inactive) g_wm.desktop.reconciled.Data1 ^= 0x1;
+    Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);
+  };
+
+  runMinimized(WindowRuleTreatment::DefaultToFloating);
+  check(state() == ManageState::Floating && f.Load().Find(hwnd)->pendingFloatingPlacement,
+        "Float floats a minimized window, which waits for its placement");
+  restore();
+  const RECT floated = FloatingWindowFixture::Frame(hwnd);
+  check(state() == ManageState::Floating && !f.Load().Find(hwnd)->pendingFloatingPlacement &&
+            IsCenteredIn(floated, f.center) &&
+            Layout::RectWidth(floated) == 400,
+        "restored, it is centered at a floating size, not its tile's");
+
+  runMinimized(WindowRuleTreatment::MakeMaster);
+  Reconcile::RunDiscoveredWindowRules();
+  check(state() == ManageState::Suspended && f.Load().TiledIndex(first) == 0, "a minimized window waits for the master slot");
+  g_wm.ruleRuns.RediscoverAfterReload();
+  const GUID activeDesktop = g_wm.desktop.reconciled;
+  g_wm.desktop.reconciled.Data1 ^= 0x1;  // Another desktop is active.
+  restore();
+  check(f.Load().TiledIndex(first) == 0 && !g_wm.ruleRuns.masterOnRestore.empty(),
+        "restored on an inactive desktop, it waits on");
+  g_wm.desktop.reconciled = activeDesktop;
+  Placement::ArrangeWorkspace(f.key);
+  check(f.Load().TiledIndex(hwnd) == 0 && g_wm.ruleRuns.masterOnRestore.empty(), "then Make master gives it the slot");
+  Workspace swapped = f.Load();
+  check(swapped.MakeMaster(first), "the user gives the slot back");
+  g_workspaces.Save(f.key, swapped);
+  Reconcile::RunDiscoveredWindowRules();
+  check(f.Load().TiledIndex(first) == 0, "and the rule doesn't take it again");
+
+  runMinimized(WindowRuleTreatment::MakeMaster);
+  std::vector<RECT> requests;
+  {
+    ScriptedWindows windows;
+    windows[hwnd].requestedFrames = &requests;
+    restore();
+  }
+  check(f.Load().TiledIndex(hwnd) == 0 && g_wm.ruleRuns.masterOnRestore.empty(),
+        "the first restored arrangement consumes the queued promotion");
+  check(!requests.empty() && Layout::RectsNear(requests.front(), FloatingWindowFixture::Frame(hwnd)),
+        "the first native placement on restore is the master frame");
+  runMinimized(WindowRuleTreatment::MakeMaster, true);
+  check(g_wm.ruleRuns.pendingEvents.contains(hwnd) && g_wm.ruleRuns.masterOnRestore.empty(),
+        "a title action on an inactive desktop first waits as an event");
+  check(CompanionSnapshot::MakeTrackedWindowHint(*f.Load().Find(hwnd), f.key.desktopId, f.workArea).restorePendingRules,
+        "the companion withholds an old-slot hint even while that action is waiting as an event");
+  g_wm.desktop.reconciled = activeDesktop;
+  requests.clear();
+  {
+    ScriptedWindows windows;
+    windows[hwnd].requestedFrames = &requests;
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Reconcile::ReconcileManagedWindowStateNow(hwnd);
+  }
+  check(f.Load().TiledIndex(hwnd) == 0 && !requests.empty() &&
+            Layout::RectsNear(requests.front(), FloatingWindowFixture::Frame(hwnd)),
+        "an inactive title action participates in its first active restored placement");
+
+  runMinimized(WindowRuleTreatment::MakeMaster);
+  Reconcile::ForgetManagedWindow(hwnd);
+  Reconcile::RunDiscoveredWindowRules();
+  check(g_wm.ruleRuns.masterOnRestore.empty(), "a window MultiWM stops managing no longer waits");
+
+  // A queued promotion that doesn't fit is told, as an immediate one is, and
+  // no longer waits.
+  {
+    const HWND third = f.CreateTestWindow(nullptr);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::MasterStack);
+    for (HWND window : {first, hwnd, third}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.MarkSettled(window);
+    }
+    // Stacked together, `first` and `third` need more than the stack's height.
+    const LONG height = Layout::RectHeight(f.workArea);
+    workspace.UpdateConstraints(first, {1, height * 7 / 10, f.metrics.dpi, true});
+    workspace.UpdateConstraints(third, {1, height * 4 / 10, f.metrics.dpi, true});
+    g_wm.ruleRuns.masterOnRestore = {hwnd};
+    const auto rejected = Diagnostics::g_runtime.counters.rejectedOrderCommands;
+    const HWND promoted = Reconcile::ApplyDeferredMasterActions(f.key, workspace, f.metrics, f.key.ResolveMonitor());
+    check(!promoted && workspace.TiledIndex(first) == 0 && g_wm.ruleRuns.masterOnRestore.empty() &&
+              Diagnostics::g_runtime.counters.rejectedOrderCommands == rejected + 1,
+          "a queued Make master that doesn't fit is reported and no longer waits");
+  }
+
+  g_wm.ruleRuns.Forget(hwnd);
+  g_wm.ruleRuns.Forget(first);
+  Placement::g_pendingProofs.DiscardLayoutMutation(f.key);
+  TrayUi::g_preferences.showToasts = savedToasts;
+  std::printf("Passed %u suspended rule action checks.\n", check.passed);
+}
+
+static void RunRuleDispatchSequenceTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  g_wm.managementMode = ManagementMode::Automatic;
+  const HWND hwnd = f.hwnd;
+  f.Seed(TileLayout::Columns);
+  Placement::ArrangeWorkspace(f.key);
+  WindowRule floatRule;
+  floatRule.treatment = WindowRuleTreatment::DefaultToFloating;
+  floatRule.events = kRuleOnTitleChange | kRuleOnFocus;
+  floatRule.runOnce = true;
+  floatRule.runKey = 1;
+  floatRule.ruleNumber = 1;
+  floatRule.matchGroups = {StaticClassGroup()};
+  WindowRule exclude = floatRule;
+  exclude.treatment = WindowRuleTreatment::Exclude;
+  exclude.matchGroups.back().title.values = {L"Excluded while title event waits"};
+  exclude.ruleNumber = 2;
+  g_settings.windowRules = {floatRule, exclude};
+
+  SetWindowTextW(hwnd, L"Excluded while title event waits");
+  const auto before = Diagnostics::g_runtime.counters.windowRuleCommands;
+  Reconcile::RunWindowRules(hwnd, kRuleOnFocus);
+  check(Diagnostics::g_runtime.counters.windowRuleCommands == before &&
+            !g_wm.ruleRuns.ran.contains(hwnd) && f.Load().IsTiled(hwnd),
+        "focus respects a fresh Exclude before the deferred title event reconciles it");
+
+  SetWindowTextW(hwnd, L"Ready");
+  ScriptedWindows windows;
+  windows[hwnd].onPlacement = [](HWND window) { Reconcile::RunWindowRules(window, kRuleOnFocus); };
+  Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);
+  check(Diagnostics::g_runtime.counters.windowRuleCommands == before + 1 &&
+            g_wm.ruleRuns.ran[hwnd].size() == 1 && f.Load().Find(hwnd)->state == ManageState::Floating,
+        "a nested focus event cannot run the same reserved Run Once rule");
+  g_wm.ruleRuns.Forget(hwnd);
+  std::printf("Passed %u rule dispatch sequence checks.\n", check.passed);
+}
+
 // An app that resizes itself to 450x350 whenever it is moved, as one does for
 // another monitor's scaling.
 static LRESULT CALLBACK ResizeWhenMovedProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -7667,6 +7846,8 @@ int main() {
   RunPinnedWindowTests();
   RunKeepPinnedOnTopTests();
   RunFloatingPlacementTests();
+  RunSuspendedRuleActionTests();
+  RunRuleDispatchSequenceTests();
   RunFloatingSizeOriginTests();
   RunAppFrameHandoffTests();
   RunMoveActionTests();

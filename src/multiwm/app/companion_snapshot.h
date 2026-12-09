@@ -47,6 +47,8 @@ struct Publisher {
   bool published = false;
   uint64_t repositoryRevision = 0;
   uint64_t leaseRevision = 0;  // Placement::PendingProofs::LeaseRevision
+  std::vector<HWND> masterOnRestore;
+  std::unordered_map<HWND, uint8_t> pendingRuleEvents;
   ManagementMode mode = ManagementMode::Manual;
   GUID desktop{};
   bool displayChanged = false;
@@ -117,6 +119,11 @@ static void RememberFrameMargins(const Workspace& workspace, UINT dpi) {
   }
 }
 
+static bool RestoreHintWaitsForRules(HWND hwnd) {
+  return g_wm.ruleRuns.pendingEvents.contains(hwnd) ||
+         std::ranges::find(g_wm.ruleRuns.masterOnRestore, hwnd) != g_wm.ruleRuns.masterOnRestore.end();
+}
+
 // Ownership and treatment survive hiding and migration. Border measurements are
 // shared by restore and arrival hints, including owners on inactive desktops.
 static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
@@ -124,6 +131,7 @@ static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
   CompanionAbi::TrackedWindowHint hint{};
   hint.hwnd = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(record.hwnd));
   hint.processId = record.pid;
+  hint.restorePendingRules = RestoreHintWaitsForRules(record.hwnd);
   Placement::ConformanceLease lease;
   if (Placement::ReadConformanceLease(record.hwnd, &lease) == Placement::ConformanceLeaseReadResult::Active) {
     hint.leaseUntilTick = lease.expiresAtTickMs;
@@ -213,7 +221,8 @@ static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody
     });
     for (const WindowRecord* record : suspended) {
       if (body->restoreWindowCount == CompanionAbi::kMaxRestoreWindows) break;
-      const auto frame = Placement::PredictRestoredFrame(workspace, record->hwnd, metrics);
+      const auto frame = RestoreHintWaitsForRules(record->hwnd)
+                             ? std::nullopt : Placement::PredictRestoredFrame(workspace, record->hwnd, metrics);
       body->restoreWindows[body->restoreWindowCount++] = {
           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(record->hwnd)), record->pid, workspaceIndex,
           frame ? 1u : 0u, frame.value_or(RECT{})};
@@ -448,12 +457,16 @@ static void PublishIfChanged() {
   const bool inputsChanged = !g_publisher.published || g_publisher.displayChanged ||
                              revision != g_publisher.repositoryRevision ||
                              leaseRevision != g_publisher.leaseRevision || mode != g_publisher.mode ||
+                             g_publisher.masterOnRestore != g_wm.ruleRuns.masterOnRestore ||
+                             g_publisher.pendingRuleEvents != g_wm.ruleRuns.pendingEvents ||
                              !IsEqualGUID(desktop, g_publisher.desktop) ||
                              overflowRoutes != g_publisher.overflowRoutes;
   if (!inputsChanged) return;
 
   g_publisher.repositoryRevision = revision;
   g_publisher.leaseRevision = leaseRevision;
+  g_publisher.masterOnRestore = g_wm.ruleRuns.masterOnRestore;
+  g_publisher.pendingRuleEvents = g_wm.ruleRuns.pendingEvents;
   g_publisher.mode = mode;
   g_publisher.desktop = desktop;
   g_publisher.displayChanged = false;

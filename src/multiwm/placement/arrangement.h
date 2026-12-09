@@ -1007,6 +1007,12 @@ static void ArrangeWorkspace(
   size_t pass = 0;
   for (; pass < maxPasses; ++pass) {
     ++Diagnostics::g_runtime.counters.arrangePasses;
+    if (pass == 0) {
+      if (workspace.Layout() != TileLayout::Floating) RefreshWorkspaceNativeConstraints(workspace, false, L"arrange");
+      if (HWND promoted = Reconcile::ApplyDeferredMasterActions(key, workspace, metrics, monitor)) {
+        context.preferredTiledWindow = promoted;
+      }
+    }
     if (workspace.Layout() == TileLayout::Floating || workspace.NoTiledWindows()) {
       if (workspace.Layout() == TileLayout::Floating) {
         for (HWND hwnd : workspace.TiledWindows()) workspace.MarkSettled(hwnd);
@@ -1014,10 +1020,6 @@ static void ArrangeWorkspace(
       g_workspaces.Save(key, workspace);
       ClearSettledLayoutMutation(key, workspace);
       break;
-    }
-
-    if (pass == 0) {
-      RefreshWorkspaceNativeConstraints(workspace, false, L"arrange");
     }
 
     std::vector<RECT> rects;

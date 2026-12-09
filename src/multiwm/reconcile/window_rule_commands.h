@@ -61,23 +61,78 @@ static bool TileFloatingWindow(HWND hwnd) {
   return true;
 }
 
-// Gives `hwnd` the master slot as Set Master does (in BSP, the largest window's
-// place), as a layout change that is refused if the windows can't fit. Nothing
-// when it isn't tiled or holds that slot already.
+static bool PromoteRuleWindow(Workspace& workspace, HWND hwnd, HMONITOR monitor) {
+  const OrderKeys orderKeys = LayoutPolicyOf(workspace.Layout()).orderKeys;
+  if (!workspace.IsTiled(hwnd) || orderKeys == OrderKeys::None) return false;
+  const HWND partner = Commands::SetMasterPartner(workspace, hwnd, monitor);
+  if (!partner || partner == hwnd) return false;
+  return orderKeys == OrderKeys::SplitTree ? workspace.SwapTiled(hwnd, partner) : workspace.MakeMaster(hwnd);
+}
+
+// A suspended window's promotion joins its first restored arrangement.
 static void MakeWindowMaster(HWND hwnd) {
   auto owner = Placement::LoadConformanceWorkspace(hwnd);
-  if (!owner || !owner->workspace.IsTiled(hwnd)) return;
+  if (!owner) return;
   const Workspace& workspace = owner->workspace;
-  const OrderKeys orderKeys = LayoutPolicyOf(workspace.Layout()).orderKeys;
+  const WindowRecord* record = workspace.Find(hwnd);
+  if (!record || record->state == ManageState::Floating) return;
+  if (record->state == ManageState::Suspended ||
+      Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) {
+    if (std::ranges::find(g_wm.ruleRuns.masterOnRestore, hwnd) == g_wm.ruleRuns.masterOnRestore.end()) {
+      g_wm.ruleRuns.masterOnRestore.push_back(hwnd);
+    }
+    return;
+  }
+  std::erase(g_wm.ruleRuns.masterOnRestore, hwnd);
   const HMONITOR monitor = owner->key.ResolveMonitor();
-  const HWND partner =
-      orderKeys == OrderKeys::None ? nullptr : Commands::SetMasterPartner(workspace, hwnd, monitor);
-  if (!partner || partner == hwnd) return;
   Workspace candidate = workspace;
-  if (orderKeys == OrderKeys::SplitTree ? !candidate.SwapTiled(hwnd, partner) : !candidate.MakeMaster(hwnd)) return;
+  if (!PromoteRuleWindow(candidate, hwnd, monitor)) return;
   Placement::CommitUserLayoutMutation(
       {owner->key, monitor, workspace, hwnd, Placement::UserLayoutMutationKind::Order, L"Make master (rule)"},
       std::move(candidate));
+}
+
+// Uses the same fit check as a user order change. If several windows return
+// together, the last queued promotion that fits wins the single master slot.
+static HWND ApplyDeferredMasterActions(const DesktopMonitorKey& key, Workspace& workspace,
+                                       const Platform::Monitors::WorkspaceMetrics& metrics, HMONITOR monitor) {
+  if (g_wm.ruleRuns.masterOnRestore.empty()) return nullptr;
+  const auto queued = g_wm.ruleRuns.masterOnRestore;
+  std::optional<Workspace> previous;
+  HWND promoted = nullptr;
+  for (HWND hwnd : queued) {
+    const auto* record = workspace.Find(hwnd);
+    if (!record || record->state == ManageState::Suspended || record->pinned ||
+        !Platform::Windows::IsSameLiveWindow(hwnd, record->pid) ||
+        Platform::Windows::IsSuspendedOrCloaked(hwnd)) continue;
+    std::erase(g_wm.ruleRuns.masterOnRestore, hwnd);
+    Workspace candidate = workspace;
+    if (!PromoteRuleWindow(candidate, hwnd, monitor)) continue;
+    const Placement::UserLayoutMutation mutation{
+        key, monitor, workspace, hwnd, Placement::UserLayoutMutationKind::Order, L"Make master (rule)"};
+    const Placement::UserLayoutMutationPlan plan = Placement::PlanCandidate(mutation, candidate, metrics);
+    if (plan.status == Layout::LayoutPlanStatus::Unsatisfiable) {
+      // Told as an immediate Make master is (ValidateUserLayoutMutation).
+      Placement::ReportRejectedLayoutMutation(key, monitor, mutation.kind, mutation.action, hwnd, candidate,
+                                              plan.rects);
+      continue;
+    }
+    if (plan.status != Layout::LayoutPlanStatus::Success ||
+        Placement::RefuseMovingAGhost(&mutation.previous, candidate, plan.rects, metrics, monitor, mutation.action)) {
+      continue;
+    }
+    if (!previous) previous = workspace;
+    workspace = std::move(candidate);
+    promoted = hwnd;
+  }
+  if (promoted) {
+    Placement::RememberPendingLayoutMutation(key, *previous, workspace, promoted, Placement::UserLayoutMutationKind::Order,
+                                              L"Make master (rule)");
+    for (HWND hwnd : Placement::WindowsWhoseTilesChange(*previous, workspace, monitor)) {
+      Gestures::ClearMoveSizeSamples(hwnd);
+    }
+  }
+  return promoted;
 }
 
 // Runs one command of a matching rule on the managed window `hwnd`.
@@ -88,7 +143,8 @@ static void RunRuleCommand(const WindowRule& rule, HWND hwnd, bool admitted) {
   switch (rule.treatment) {
     case WindowRuleTreatment::DefaultToFloating:
       if (admitted) return;
-      if (auto owner = Placement::LoadConformanceWorkspace(hwnd); owner && owner->workspace.IsTiled(hwnd)) {
+      // Does nothing to one that floats already.
+      if (auto owner = Placement::LoadConformanceWorkspace(hwnd)) {
         FloatTiledWindow(owner->key, owner->workspace, hwnd,
                          Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RuleFloatedCenter});
       }
@@ -237,9 +293,10 @@ static void RunDiscoveredCommandsOnce(HWND hwnd) {
 static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
   // Nothing to run, or to wait for, when no action runs on `event`.
   if (std::ranges::none_of(g_settings.windowRules, [&](const WindowRule& rule) {
-        return !IsRuleProperty(rule.treatment) && (rule.events & event);
+        return !IsRuleProperty(rule.treatment) && rule.treatment != WindowRuleTreatment::InitialPlacement &&
+               (rule.events & event);
       }) ||
-      !IsWindow(hwnd)) {
+      !IsWindow(hwnd) || Platform::Windows::IsWindowExcludedByRules(hwnd)) {
     return;
   }
   // Actions change the window's workspace, which must be on the active desktop
@@ -262,6 +319,8 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
     return;
   }
   if (event != kRuleOnDiscovered) RunDiscoveredCommandsOnce(hwnd);
+  DWORD processId = 0;
+  if (!GetWindowThreadProcessId(hwnd, &processId)) return;
   SharedRules::LazyWindowFacts facts(hwnd, Platform::Windows::GetWindowProcessName);
   // A copy: actions call into Windows, where a window's destruction can be
   // handled and its entry erased.
@@ -272,7 +331,8 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
   std::vector<uint64_t> ranOnce;
   bool placed = false;  // A Float or Tile ran.
   for (const WindowRule& rule : g_settings.windowRules) {
-    if (IsRuleProperty(rule.treatment) || !(rule.events & event)) continue;
+    if (IsRuleProperty(rule.treatment) || rule.treatment == WindowRuleTreatment::InitialPlacement ||
+        !(rule.events & event)) continue;
     if (rule.runOnce && std::ranges::find(ranBefore, rule.runKey) != ranBefore.end()) continue;
     const bool placement =
         rule.treatment == WindowRuleTreatment::DefaultToFloating || rule.treatment == WindowRuleTreatment::Tile;
@@ -284,18 +344,23 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
       known = matched.end() - 1;
     }
     if (!known->second) continue;
+    if (!Platform::Windows::IsSameLiveWindow(hwnd, processId) ||
+        !Platform::Windows::IsWindowTrackedInAnyState(hwnd) ||
+        Platform::Windows::IsWindowExcludedByRules(hwnd)) break;
+    // Reserve before dispatch. Arrangement and native calls can re-enter rule
+    // handling; nested events must see the reservation, while this event can
+    // still run the remaining commands of the same rule.
+    if (rule.runOnce && std::ranges::find(ranOnce, rule.runKey) == ranOnce.end()) {
+      auto& accepted = g_wm.ruleRuns.ran[hwnd];
+      if (std::ranges::find(accepted, rule.runKey) != accepted.end()) continue;
+      accepted.push_back(rule.runKey);
+      ranOnce.push_back(rule.runKey);
+    }
     placed |= placement;
     RunRuleCommand(rule, hwnd, admitted);
     ++Diagnostics::g_runtime.counters.windowRuleCommands;
     Diagnostics::RecordEvent(L"window rule %d command %d hwnd=%p event=%u", rule.ruleNumber,
                              static_cast<int>(rule.treatment), hwnd, static_cast<unsigned>(event));
-    if (rule.runOnce && std::find(ranOnce.begin(), ranOnce.end(), rule.runKey) == ranOnce.end()) {
-      ranOnce.push_back(rule.runKey);
-    }
-  }
-  if (!ranOnce.empty()) {
-    std::vector<uint64_t>& ran = g_wm.ruleRuns.ran[hwnd];
-    ran.insert(ran.end(), ranOnce.begin(), ranOnce.end());
   }
 }
 
@@ -303,11 +368,13 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
 // each window whose desktop is now active. Discovered first, as always. A
 // waiting Discovered event runs as after a settings reload: admission may not
 // have applied Float or Tile, and both do nothing if already so.
-static void RunPendingRuleEvents() {
+static void RunPendingRuleEvents(HWND onlyWindow = nullptr) {
   // A copy: the desktop check and the actions call into Windows, where a
   // window's destruction can be handled and its entry erased.
   std::vector<HWND> waiting;
-  for (const auto& entry : g_wm.ruleRuns.pendingEvents) waiting.push_back(entry.first);
+  for (const auto& entry : g_wm.ruleRuns.pendingEvents) {
+    if (!onlyWindow || entry.first == onlyWindow) waiting.push_back(entry.first);
+  }
   for (HWND hwnd : waiting) {
     const std::vector<DesktopMonitorKey> owners = g_workspaces.OwnersOf(hwnd);
     if (owners.size() != 1 || !IsRuleWorkspaceActive(owners.front())) continue;
@@ -334,6 +401,7 @@ static void RunDiscoveredWindowRules() {
   std::erase_if(g_wm.ruleRuns.managedBeforeReload, unmanaged);
   std::erase_if(g_wm.ruleRuns.ran, [&](const auto& entry) { return unmanaged(entry.first); });
   std::erase_if(g_wm.ruleRuns.pendingEvents, [&](const auto& entry) { return unmanaged(entry.first); });
+  std::erase_if(g_wm.ruleRuns.masterOnRestore, unmanaged);
   const std::vector<HWND> onTop(g_wm.ruleRuns.onTop.begin(), g_wm.ruleRuns.onTop.end());
   for (HWND hwnd : onTop) {
     if (unmanaged(hwnd)) ApplyKeepOnTop(hwnd);

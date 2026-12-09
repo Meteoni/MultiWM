@@ -1515,6 +1515,9 @@ static void ReconcileDeferredLifecycle() {
   if (!snapshotStillCurrent()) return;
 
   // 4. Discover, arrange, and give slow new windows one more look.
+  // A now-active window's queued rule can change its first restored frame.
+  RunPendingRuleEvents();
+  if (!snapshotStillCurrent()) return;
   const std::vector<DesktopMonitorKey> arrangedKeys = DiscoverAndArrangeMonitors(
       currentDesktop, monitors, snapshots, suspendedSnapshots, &globallyChanged);
   ScheduleDiscoveryRetries(dirtyWindows);
@@ -1551,6 +1554,7 @@ static void ReconcileManagedWindowStateNow(
     HWND hwnd, ReconcileScope scope = ReconcileScope::Participation) {
   std::vector<DesktopMonitorKey> changedKeys;
   ReconcileKnownWindows(scope, &changedKeys, hwnd);
+  if (!changedKeys.empty() && g_wm.ruleRuns.pendingEvents.contains(hwnd)) RunPendingRuleEvents(hwnd);
   for (const auto& key : changedKeys) Placement::ArrangeWorkspace(key);
 }
 

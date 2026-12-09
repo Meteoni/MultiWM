@@ -208,7 +208,8 @@ are 16 workspaces, 2048 tracked HWNDs, 128 restore hints and 32 KiB of encoded r
 Encoded rules carry their match groups and events.
 The reader caches the body by generation and writer PID and decodes rules only
 when their bytes change. ABI 10 uses 96-byte tracked entries with MultiWM's hold
-target, deadline and size policy. It uses 32-byte restore
+target, deadline and size policy, plus whether queued rule actions can change
+the restored slot. It uses 32-byte restore
 entries, and adds each workspace's BSP arrival tiles (up to 16 tiles of up to 16
 splits, 6552 bytes per workspace); its fixed snapshot section is 339528 bytes. Ownership publication walks
 repository metadata and validates cached borders, without planning inactive

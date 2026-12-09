@@ -179,7 +179,7 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
       out->tracked = true;
       out->intent = PlacementIntent::Unavailable;
       // A stale or ambiguous record must never fall back to new admission.
-      if (window->processId == GetCurrentProcessId()) {
+      if (window->processId == GetCurrentProcessId() && !window->restorePendingRules) {
         if (window->marginsDpi) {
           out->restoreFrameMargins = window->frameMargins;
           out->restoreMarginsDpi = window->marginsDpi;

@@ -18,7 +18,8 @@ below are separate steps.
   contents skip the write. There is no background minimized-window seeding.
 - **ABI 10.0.** The section is `Local\MultiWM.Companion.Snapshot.v10`; the
   liveness event is `Local\MultiWM.Companion.Alive.v10`. Tracked entries include
-  the lease target, deadline and whether the lease follows the app's size. Rules carry match
+  the lease target, deadline and whether the lease follows the app's size. A
+  queued Make master suppresses the old-slot restore hint. Rules carry match
   groups with their comparisons; the companion doesn't evaluate regular
   expressions, so a window one could decide gets no hint. Rules also carry
   their events: a window a title-change or focus action matches gets no hint,

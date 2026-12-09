@@ -438,7 +438,7 @@ struct WmRuntime {
   // runs then. `onTop` outlives a reload too. A destroyed window is forgotten.
   struct RuleRuns {
     std::unordered_set<HWND> discovered;                  // Discovered actions have run.
-    std::unordered_map<HWND, std::vector<uint64_t>> ran;  // Run once rules done, by runKey.
+    std::unordered_map<HWND, std::vector<uint64_t>> ran;  // Run once rules accepted, by runKey.
     // Windows MultiWM made always-on-top for a Keep on Top property; only
     // these does it make ordinary again.
     std::unordered_set<HWND> onTop;
@@ -464,6 +464,10 @@ struct WmRuntime {
     // Events (WindowRuleEvent bits) whose actions waited because the window's
     // desktop wasn't active; they run once it is.
     std::unordered_map<HWND, uint8_t> pendingEvents;
+    // Minimized or maximized windows a Make master action ran on: each gets the
+    // master slot once it is restored. Kept across a settings reload, as `ran` is:
+    // a Run once rule wouldn't ask again.
+    std::vector<HWND> masterOnRestore;
     // During Reconcile::RunDiscoveredWindowRules: the active desktop, asked
     // for once when first needed (a zero GUID if it couldn't be).
     bool sweeping = false;
@@ -476,6 +480,7 @@ struct WmRuntime {
       titleManageable.erase(hwnd);
       managedBeforeReload.erase(hwnd);
       pendingEvents.erase(hwnd);
+      std::erase(masterOnRestore, hwnd);
       if (pendingFocus == hwnd) pendingFocus = nullptr;
     }
     // MultiWM stopped managing `hwnd`: if it comes back, it is discovered
@@ -486,6 +491,7 @@ struct WmRuntime {
       ran.erase(hwnd);
       managedBeforeReload.erase(hwnd);
       pendingEvents.erase(hwnd);
+      std::erase(masterOnRestore, hwnd);
     }
     // A settings reload: every managed window runs its Discovered actions again.
     // Events still waiting (for a desktop, or for admission) are dropped, so

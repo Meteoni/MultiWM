@@ -106,6 +106,7 @@ struct TrackedWindowHint {
   // one. The companion holds a window it placed until then (placement.h).
   uint64_t leaseUntilTick;
   uint32_t holdAppSize;  // 1 when the lease keeps the app's size centered.
+  uint32_t restorePendingRules;  // Queued actions can change the first restored frame.
   RECT leaseFrame;  // Visible frame, or the frame whose center the lease holds.
 };
 
@@ -223,7 +224,7 @@ static_assert(sizeof(TrackedWindowHint) == 96, "TrackedWindowHint layout");
 static_assert(offsetof(TrackedWindowHint, frameMargins) == 44, "TrackedWindowHint margins");
 static_assert(offsetof(TrackedWindowHint, leaseUntilTick) == 64, "TrackedWindowHint lease");
 static_assert(offsetof(TrackedWindowHint, holdAppSize) == 72, "TrackedWindowHint app size");
-static_assert(offsetof(TrackedWindowHint, leaseFrame) == 76, "TrackedWindowHint frame");
+static_assert(offsetof(TrackedWindowHint, leaseFrame) == 80, "TrackedWindowHint frame");
 static_assert(sizeof(RestoreWindowHint) == 32, "RestoreWindowHint layout");
 static_assert(sizeof(BspArrivalTile) == 24 + sizeof(SharedSplits::BspPathSplit) * kMaxBspPathSplits, "BspArrivalTile layout");
 static_assert(offsetof(BspArrivalTiles, tiles) == 24, "BspArrivalTiles layout");

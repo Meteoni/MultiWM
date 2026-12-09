@@ -33,7 +33,14 @@ namespace Platform::WindowEvents {
 static bool HasTrackedMonitorOwnershipMismatch(HWND hwnd);
 }  // namespace Platform::WindowEvents
 
+namespace Platform::Monitors {
+struct WorkspaceMetrics;
+}
+
 namespace Reconcile {
+// Defined in reconcile/window_rule_commands.h.
+static HWND ApplyDeferredMasterActions(const DesktopMonitorKey& key, Workspace& workspace,
+                                       const Platform::Monitors::WorkspaceMetrics& metrics, HMONITOR monitor);
 // Defined in reconcile/reconcile.h.
 static void ScheduleLifecycleReconcile(HWND hwnd);
 // Defined in reconcile/window_routing.h.
