@@ -196,7 +196,7 @@ static std::optional<WindowRecord> MakeFloatingAdmissionRecord(
 
 static WindowRecord MakeTiledAdmissionRecord(HWND hwnd) {
   WindowRecord record = Platform::Windows::MakeWindowRecord(hwnd, ManageState::Tiled);
-  record.automaticOverflowMonitorFixed = Platform::Windows::HasMonitorPlacementRule(hwnd);
+  record.automaticOverflowMonitorFixed = g_wm.routing.monitorPlaced.contains(hwnd);
   return record;
 }
 

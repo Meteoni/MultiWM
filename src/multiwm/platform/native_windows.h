@@ -572,9 +572,13 @@ static bool IsWindowAwaitingInitialPlacement(HWND hwnd) {
            FindMatchingWindowRule(hwnd, WindowRuleTreatment::InitialPlacement)));
 }
 
-static bool HasMonitorPlacementRule(HWND hwnd) {
-  const WindowRule* rule = FindMatchingWindowRule(hwnd, WindowRuleTreatment::InitialPlacement);
-  return rule && (rule->monitor != RuleMonitor::Any || !rule->monitorId.empty());
+// True for the spare frame Windows keeps, shown but cloaked and untitled, for
+// the next Store app to open in: not a window of any app yet.
+static bool IsSpareUwpFrame(HWND hwnd) {
+  wchar_t className[32];
+  wchar_t title[2];
+  return GetClassNameW(hwnd, className, ARRAYSIZE(className)) && wcscmp(className, L"ApplicationFrameWindow") == 0 &&
+         !InternalGetWindowText(hwnd, title, ARRAYSIZE(title)) && IsWindowCloaked(hwnd);
 }
 
 static bool IsWindowExcludedByRules(HWND hwnd) {

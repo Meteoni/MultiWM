@@ -423,6 +423,7 @@ struct WmRuntime {
     bool ready = false;                     // Hooks needed for routing are installed.
     std::unordered_set<HWND> evaluated;     // Rules already checked for these windows.
     std::unordered_map<HWND, PendingWindowRoute> pending;
+    std::unordered_set<HWND> monitorPlaced;  // A Move rule confirmed its requested monitor.
     PendingDesktopFollow follow{};          // "Follow window" desktop switch.
   } routing;
 

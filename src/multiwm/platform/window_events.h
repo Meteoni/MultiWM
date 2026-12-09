@@ -162,6 +162,7 @@ static void OnWindowDestroyed(HWND hwnd, bool tracked) {
   Platform::Windows::ForgetWindowProcessName(hwnd);
   const bool routingKnown = g_wm.routing.evaluated.erase(hwnd) != 0;
   const bool routingPending = g_wm.routing.pending.erase(hwnd) != 0;
+  g_wm.routing.monitorPlaced.erase(hwnd);
   if (tracked || routingKnown || routingPending) QueueWindowEvent(EVENT_OBJECT_DESTROY, hwnd);
 }
 

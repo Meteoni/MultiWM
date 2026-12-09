@@ -648,19 +648,12 @@ DWORD WINAPI HotkeyThreadProc(LPVOID) {
     Wh_Log(L"COM initialization failed; virtual desktop integration unavailable for this WM session");
   }
 
-  // Existing HWNDs, including hidden windows and windows on other desktops,
-  // form a baseline before discovery or hook-driven placement can route them.
+  // Marks the open windows before discovery or hook-driven placement can route them.
   if (std::any_of(g_settings.windowRules.begin(), g_settings.windowRules.end(),
                   [](const WindowRule& rule) {
                     return rule.treatment == WindowRuleTreatment::InitialPlacement;
                   })) {
-    ++Diagnostics::g_runtime.counters.enumWindowsPasses;
-    g_wm.routing.ready = Platform::WindowEvents::g_hooks.hideDestroy && EnumWindows(
-        [](HWND hwnd, LPARAM) WINAPI -> BOOL {
-          ++Diagnostics::g_runtime.counters.enumWindowsVisited;
-          g_wm.routing.evaluated.insert(hwnd);
-          return TRUE;
-        }, 0) != FALSE;
+    g_wm.routing.ready = Platform::WindowEvents::g_hooks.hideDestroy && Reconcile::MarkOpenWindowsRouted();
     if (!g_wm.routing.ready) Wh_Log(L"Initial placement baseline failed");
   }
 

@@ -5952,6 +5952,49 @@ static void RunAppFrameHandoffTests() {
   std::printf("Passed %u app-frame handoff and retry checks.\n", check.passed);
 }
 
+// Move actions: which open windows count as new, and what counts as arrived.
+static void RunMoveActionTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+
+  // A Store app opens in a frame Windows keeps ready: it is a new window, though
+  // the frame was there when MultiWM started.
+  WNDCLASSW frameClass{};
+  frameClass.lpfnWndProc = DefWindowProcW;
+  frameClass.hInstance = GetModuleHandleW(nullptr);
+  frameClass.lpszClassName = L"ApplicationFrameWindow";
+  check(RegisterClassW(&frameClass) != 0, "register a stand-in UWP frame class");
+  const HWND frame = CreateWindowExW(WS_EX_NOACTIVATE, frameClass.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0,
+                                     100, 100, nullptr, nullptr, frameClass.hInstance, nullptr);
+  check(frame != nullptr, "create a spare frame");
+  f.Cloak(frame, true);
+  ShowWindow(frame, SW_SHOWNOACTIVATE);
+  auto marked = [&](HWND window) {
+    g_wm.routing.evaluated.clear();
+    check(Reconcile::MarkOpenWindowsRouted(), "list the open windows");
+    return g_wm.routing.evaluated.contains(window);
+  };
+  check(!marked(frame) && marked(f.hwnd), "the spare frame isn't marked as open; an ordinary window is");
+  std::vector<HMONITOR> monitors;
+  check(!Reconcile::BeginInitialRoute(frame, monitors) && !g_wm.routing.evaluated.contains(frame),
+        "the first routing pass leaves the spare frame available for a real app");
+  SetWindowTextW(frame, L"Settings");
+  check(marked(frame), "a frame an app uses is marked, also while cloaked on another desktop");
+  g_wm.routing.evaluated.clear();
+  DestroyWindow(frame);
+  UnregisterClassW(frameClass.lpszClassName, frameClass.hInstance);
+
+  SetWindowLongPtrW(f.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ResizeWhenMovedProc));
+  Reconcile::InitialRouteAttempt route;
+  route.hwnd = f.hwnd;
+  route.sourceMonitor = route.targetMonitor = f.key.ResolveMonitor();
+  RECT source{};
+  check(Reconcile::MoveToRouteMonitor(route, &source, monitors) == Reconcile::RouteStep::Continue &&
+            Layout::RectWidth(source) == 400 && Layout::RectWidth(FloatingWindowFixture::Frame(f.hwnd)) == 450,
+        "an app that resizes itself on the target monitor has arrived");
+  std::printf("Passed %u Move action checks.\n", check.passed);
+}
+
 // Constraint recovery for settled windows and new or returning members.
 // Fake HWNDs only; toasts disabled; no native window is moved.
 static void RunSettledWindowRecoveryTests() {
@@ -7626,6 +7669,7 @@ int main() {
   RunFloatingPlacementTests();
   RunFloatingSizeOriginTests();
   RunAppFrameHandoffTests();
+  RunMoveActionTests();
   RunOverflowDestinationProbeTests();
   RunOverflowDestinationFitTests();
   RunCommandReleaseTests();

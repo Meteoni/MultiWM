@@ -16,6 +16,19 @@ static void ReportMissingRouteTarget(HWND hwnd, const wchar_t* target) {
                        Platform::Windows::GetWindowPhysicalMonitor(hwnd));
 }
 
+// Marks every window open now, hidden or on another desktop too, as checked for
+// Move actions, which are for new windows. A spare UWP frame isn't marked: the
+// app that opens in it is new. False when the windows can't be listed.
+static bool MarkOpenWindowsRouted() {
+  ++Diagnostics::g_runtime.counters.enumWindowsPasses;
+  return EnumWindows(
+             [](HWND hwnd, LPARAM) WINAPI -> BOOL {
+               ++Diagnostics::g_runtime.counters.enumWindowsVisited;
+               if (!Platform::Windows::IsSpareUwpFrame(hwnd)) g_wm.routing.evaluated.insert(hwnd);
+               return TRUE;
+             }, 0) != FALSE;
+}
+
 // Freezes a matching Move action into a pending request. Native
 // calls may deliver events, so rule data is copied and HWND identity rechecked.
 // False can mean deferred observation or an evaluated rule with no destination;
@@ -132,6 +145,7 @@ static bool IsInitialRouteStillValid(const InitialRouteAttempt& route) {
   if (pending == g_wm.routing.pending.end() || pending->second.processId != route.processId) return false;
   return Platform::Windows::IsSameLiveWindow(hwnd, route.processId) &&
       !Platform::Windows::IsWindowTrackedInAnyState(hwnd) &&
+      Platform::Windows::WindowCanBeManaged(hwnd, true) &&
       !Gestures::IsMoveSizeGestureInProgress(hwnd) && !Platform::Windows::IsWindowCloaked(hwnd) &&
       Platform::Windows::GetPhysicalSuspensionReason(hwnd) == SuspensionReason::None &&
       Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, route.sourceDesktop) &&
@@ -164,7 +178,8 @@ static RouteStep CheckRouteDesktopExists(const InitialRouteAttempt& route) {
 }
 
 // Centers the window on the target monitor, keeping its size, and confirms it
-// arrived. `sourceFrame` receives the original frame for rollback.
+// arrived, also when the app resized itself there (for the monitor's scaling,
+// say). `sourceFrame` receives the original frame for rollback.
 static RouteStep MoveToRouteMonitor(
     const InitialRouteAttempt& route, RECT* sourceFrame, std::vector<HMONITOR>& monitors) {
   const HWND hwnd = route.hwnd;
@@ -180,7 +195,7 @@ static RouteStep MoveToRouteMonitor(
   if (placed.result == PlacementResult::SuppressedByPhysicalState ||
       placed.result == PlacementResult::Unresponsive) return RouteStep::Retry;
   AddUniqueMonitor(monitors, Platform::Windows::GetWindowPhysicalMonitor(hwnd));
-  if (placed.result != PlacementResult::Success ||
+  if ((placed.result != PlacementResult::Success && placed.result != PlacementResult::AdjustedByWindow) ||
       Platform::Windows::GetWindowPhysicalMonitor(hwnd) != route.targetMonitor) {
     Diagnostics::RecordEvent(L"initial placement monitor refused hwnd=%p target=%p result=%d",
                              hwnd, route.targetMonitor, static_cast<int>(placed.result));
@@ -192,9 +207,20 @@ static RouteStep MoveToRouteMonitor(
 // After a failed desktop move, puts the window back on its original monitor, but
 // only if we moved it, the user has not acted since, and the request is still live.
 static void UndoRouteMonitorMove(const InitialRouteAttempt& route, const RECT& sourceFrame, DWORD inputTickMs) {
-  if (route.ChangesMonitor() && Platform::Input::NoInputSince(inputTickMs) &&
-      IsInitialRouteStillValid(route)) {
-    Platform::Windows::PlaceWindowChecked(route.hwnd, true, sourceFrame, true);
+  const HWND hwnd = route.hwnd;
+  if (!route.ChangesMonitor() || IsRectEmpty(&sourceFrame) || !Platform::Input::NoInputSince(inputTickMs) ||
+      !IsInitialRouteStillValid(route)) return;
+  Platform::Windows::PlaceWindowChecked(hwnd, true, sourceFrame, true);
+  if (Platform::Windows::GetWindowPhysicalMonitor(hwnd) == route.sourceMonitor) return;
+  RECT current{}, workArea{};
+  if (Platform::Input::NoInputSince(inputTickMs) && IsInitialRouteStillValid(route) &&
+      Platform::Windows::GetWindowFrameRect(hwnd, &current) &&
+      Platform::Monitors::GetWorkspaceWorkArea(route.sourceMonitor, &workArea)) {
+    const RECT target = SharedGeometry::CenteredIn(workArea, Layout::RectWidth(current), Layout::RectHeight(current));
+    Platform::Windows::PlaceWindowChecked(hwnd, true, target, true);
+  }
+  if (Platform::Windows::GetWindowPhysicalMonitor(hwnd) != route.sourceMonitor) {
+    Diagnostics::RecordEvent(L"initial placement rollback left hwnd=%p off monitor=%p", hwnd, route.sourceMonitor);
   }
 }
 
@@ -228,7 +254,8 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
     g_wm.routing.pending.erase(hwnd);
     return std::nullopt;
   }
-  if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) || IsHungAppWindow(hwnd)) {
+  if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) || IsHungAppWindow(hwnd) ||
+      Platform::Windows::IsWindowCloaked(hwnd)) {
     return std::nullopt;
   }
   if (!Platform::Windows::WindowCanBeManaged(hwnd, true)) {
@@ -276,6 +303,9 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
     // Already at its destination: normal suspended admission must still count
     // maximized windows, without waiting for an unnecessary physical move.
     g_wm.routing.pending.erase(hwnd);
+    if (route.request.monitor != RuleMonitor::Any || !route.request.monitorId.empty()) {
+      g_wm.routing.monitorPlaced.insert(hwnd);
+    }
     return std::nullopt;
   }
   const SuspensionReason suspensionReason = Platform::Windows::GetPhysicalSuspensionReason(hwnd);
@@ -308,7 +338,11 @@ static void ProcessInitialWindowRoute(
   const std::optional<DWORD> inputTick = Platform::Input::LastInputTick();
   if (!inputTick || !IsInitialRouteStillValid(route)) return;
   RECT sourceFrame{};
-  if (route.ChangesMonitor() && !proceed(MoveToRouteMonitor(route, &sourceFrame, monitors))) return;
+  if (route.ChangesMonitor()) {
+    const RouteStep step = MoveToRouteMonitor(route, &sourceFrame, monitors);
+    if (step == RouteStep::Abandon) UndoRouteMonitorMove(route, sourceFrame, *inputTick);
+    if (!proceed(step)) return;
+  }
   if (!IsInitialRouteStillValid(route)) return;
   if (route.ChangesDesktop() && !Platform::VirtualDesktop::MoveWindowToDesktop(
           hwnd, processId, sourceDesktop, route.request.targetDesktop,
@@ -321,6 +355,10 @@ static void ProcessInitialWindowRoute(
   // 4. Confirm and commit.
   if (!Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, route.request.targetDesktop)) return;
   if (!g_wm.routing.pending.count(hwnd) || !Platform::Windows::IsSameLiveWindow(hwnd, processId)) return;
+  if ((route.request.monitor != RuleMonitor::Any || !route.request.monitorId.empty()) &&
+      Platform::Windows::GetWindowPhysicalMonitor(hwnd) == route.targetMonitor) {
+    g_wm.routing.monitorPlaced.insert(hwnd);
+  }
   g_wm.routing.pending.erase(hwnd);  // Overflow must never reapply this rule.
   AddUniqueMonitor(monitors, route.targetMonitor);
   if (route.ChangesDesktop()) PrepareRouteDestination(route, foregroundWindow, *inputTick);
