@@ -1355,6 +1355,51 @@ static void RunFloatingLeaseTests() {
   } else {
     std::printf("Skipped the other-monitor lease checks: one monitor.\n");
   }
+
+  // A tiled window the app resizes on its own monitor has the app's size. On
+  // another monitor, Windows may have rescaled it for that monitor's DPI.
+  f.Seed(TileLayout::Columns);
+  Placement::ArrangeWorkspace(f.key);
+  FloatingWindowFixture::ClearLeases();
+  const RECT tile = FloatingWindowFixture::Frame(hwnd);
+  FloatingWindowFixture::AppMove(hwnd, tile.left + 10, tile.top + 10, 500, 400);
+  check(Placement::HandleTiledWindowLocationChange(hwnd), "the app resizes its tiled window");
+  auto appSize = [&] {
+    const auto sample = f.Load().Find(hwnd)->appFrame;
+    return sample ? SIZE{Layout::RectWidth(sample->frame), Layout::RectHeight(sample->frame)} : SIZE{};
+  };
+  check(appSize().cx == 500 && appSize().cy == 400, "a tiled window's new size on its own monitor is the app's");
+  if (other) {
+    FloatingWindowFixture::AppMove(hwnd, other->left + 30, other->top + 30, 750, 600);
+    check(Placement::HandleTiledWindowLocationChange(hwnd) && appSize().cx == 500 && appSize().cy == 400,
+          "a new size on another monitor isn't taken as the app's");
+  }
+
+  // A suspended window's floating restore frame can follow its frame, so a
+  // change to it rebuilds the companion snapshot; a tiled window's doesn't.
+  auto frameChangeWakes = [&] {
+    CompanionSnapshot::g_publisher.suspendedFrameChanged = false;
+    MSG stale{};
+    while (PeekMessageW(&stale, nullptr, WM_APP_SUSPENDED_FRAME_CHANGED, WM_APP_SUSPENDED_FRAME_CHANGED, PM_REMOVE)) {}
+    Platform::WindowEvents::OnWindowLocationChanged(hwnd, true);
+    MSG wake{};
+    const bool posted =
+        PeekMessageW(&wake, nullptr, WM_APP_SUSPENDED_FRAME_CHANGED, WM_APP_SUSPENDED_FRAME_CHANGED, PM_REMOVE);
+    const bool flagged = std::exchange(CompanionSnapshot::g_publisher.suspendedFrameChanged, false);
+    return posted && flagged;
+  };
+  FloatingWindowFixture::ClearLeases();
+  const DWORD savedThread = g_wm.threadId.exchange(GetCurrentThreadId());
+  check(!frameChangeWakes(), "a tiled window's frame change leaves the snapshot alone");
+  {
+    Workspace suspended;
+    suspended.SetLayout(TileLayout::Columns);
+    check(suspended.AdmitInitial(FloatingWindowFixture::Record(hwnd), SuspensionReason::Minimized),
+          "hold the window suspended");
+    g_workspaces.Save(f.key, suspended);
+  }
+  check(frameChangeWakes(), "a suspended window's frame change rebuilds the snapshot, and wakes the loop for it");
+  g_wm.threadId.store(savedThread);
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u floating lease checks.\n", check.passed);
 }
@@ -4273,6 +4318,30 @@ static void RunUnresponsiveFloatingPlacementTests() {
         "the next retry centers it");
   check(lease() && Layout::RectsNear(lease()->expectedRect, FloatingWindowFixture::Frame(hwnd)),
         "and then holds it there like any placement");
+
+  // A retry that stops before placing anything still counts.
+  awaitCenter(TileLayout::Floating, false);
+  check(pause(), "pause the window before a retry that can't place");
+  Placement::ArrangeWorkspace(f.key);
+  check(lease() && lease()->attempts == 0 && record().pendingFloatingPlacement, "the busy window waits for a retry");
+  // It can't be moved now: the retry stops before placing.
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Floating);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(f.hwnd));
+    workspace.MarkSettled(f.hwnd);
+    WindowRecord fixed = FloatingWindowFixture::Record(hwnd);
+    fixed.canMove = false;
+    workspace.AdmitTiled(fixed);
+    workspace.MarkSettled(hwnd);
+    workspace.AwaitFloatingPlacement(
+        hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::NewWindowCenter});
+    g_workspaces.Save(f.key, workspace);
+  }
+  runRepair();
+  check(lease() && lease()->attempts == 1 && record().pendingFloatingPlacement && !centered(),
+        "a retry that places nothing is counted");
+  check(resume(), "the app answers once more");
 
   // The deadline, as for a tile: a window that still doesn't answer keeps
   // waiting; one that answers again is placed.

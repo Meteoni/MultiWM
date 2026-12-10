@@ -284,6 +284,9 @@ constexpr UINT WM_APP_SHELL_FOREGROUND_CHANGED = WM_APP + 20;
 // Taskbar is on: workspaces are laid out again if their area moved
 // (Platform::Monitors::TaskbarClipsChanged).
 constexpr UINT WM_APP_TASKBAR_CHANGED = WM_APP + 21;
+// A suspended window's frame changed: wakes the loop so the companion snapshot
+// is rebuilt (CompanionSnapshot::NotifySuspendedFrameChanged).
+constexpr UINT WM_APP_SUSPENDED_FRAME_CHANGED = WM_APP + 22;
 enum class WmMessageDisposition {
   Handled,
   DispatchToWindows,

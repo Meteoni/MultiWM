@@ -108,6 +108,7 @@ struct WorkspaceMetrics {
   RECT workArea{};
   UINT dpi = 96;
   LONG gap = 0;
+  RECT workAreaBeforeInsets{};  // After any taskbar clipping. Set even when the insets leave no room.
 };
 
 // Moves in the edge of `workArea` that a taskbar shows at, so tiles stay clear
@@ -163,12 +164,40 @@ static bool IsTaskbarWindow(HWND hwnd) {
   return std::ranges::any_of(kTaskbarClasses, [&](const wchar_t* name) { return wcscmp(className, name) == 0; });
 }
 
-// Clips the taskbars on this monitor out of `workArea` (ClipAutoHideBar). They
+// Clips `bars` out of `workArea` of the monitor at `monitorRect`, one of
+// `monitors` (ClipAutoHideBar). A bar over the edge this monitor shares with
+// another can be either one's: hidden, the bar of the monitor above shows as a
+// sliver there and lies over the monitor below, just as the lower one's own bar
+// would. Each monitor has one bar, so it is the other monitor's when this one
+// has a bar of its own, lying on no other monitor. Otherwise it is clipped
+// from both.
+static void ClipAutoHideBars(const std::vector<RECT>& bars, const std::vector<RECT>& monitors,
+                             const RECT& monitorRect, RECT* workArea) {
+  auto overlaps = [](const RECT& a, const RECT& b) {
+    RECT common{};
+    return IntersectRect(&common, &a, &b) != FALSE;
+  };
+  auto onOtherMonitor = [&](const RECT& bar) {
+    return std::ranges::any_of(monitors, [&](const RECT& monitor) {
+      return !EqualRect(&monitor, &monitorRect) && overlaps(bar, monitor);
+    });
+  };
+  const bool hasOwnBar = std::ranges::any_of(
+      bars, [&](const RECT& bar) { return overlaps(bar, monitorRect) && !onOtherMonitor(bar); });
+  for (const RECT& bar : bars) {
+    const bool onThisMonitor = overlaps(bar, monitorRect);
+    if (onThisMonitor && hasOwnBar && onOtherMonitor(bar)) continue;
+    ClipAutoHideBar(bar, monitorRect, onThisMonitor || onOtherMonitor(bar), workArea);
+  }
+}
+
+// Clips the taskbars on this monitor out of `workArea` (ClipAutoHideBars). They
 // are found by class, as Explorer's answers about auto-hidden bars can be
 // wrong (the same bar for any monitor and edge), stale, or empty, and asking
 // runs a nested message loop on this thread. A bar hidden from view (cloaked,
 // as "Disable taskbar per monitor" does) never shows, so it is skipped.
 static void ClipAutoHideTaskbars(const RECT& monitorRect, RECT* workArea) {
+  std::vector<RECT> bars;
   for (const wchar_t* taskbarClass : kTaskbarClasses) {
     for (HWND bar = nullptr; (bar = FindWindowExW(nullptr, bar, taskbarClass, nullptr)) != nullptr;) {
       DWORD cloaked = 0;
@@ -178,10 +207,16 @@ static void ClipAutoHideTaskbars(const RECT& monitorRect, RECT* workArea) {
           !GetWindowRect(bar, &barRect)) {
         continue;
       }
-      const bool onAnyMonitor = MonitorFromRect(&barRect, MONITOR_DEFAULTTONULL) != nullptr;
-      ClipAutoHideBar(barRect, monitorRect, onAnyMonitor, workArea);
+      bars.push_back(barRect);
     }
   }
+  if (bars.empty()) return;
+  std::vector<RECT> monitors;
+  EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT rect, LPARAM data) WINAPI -> BOOL {
+    reinterpret_cast<std::vector<RECT>*>(data)->push_back(*rect);
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&monitors));
+  ClipAutoHideBars(bars, monitors, monitorRect, workArea);
 }
 
 // The area each monitor was last tiled in, after taskbars were clipped from
@@ -216,8 +251,8 @@ static bool GetWorkspaceMetrics(HMONITOR monitor, WorkspaceMetrics* out) {
   RECT monitorWork = monitorInfo.rcWork;
   if (g_settings.autoHideTaskbarSpace) {
     ClipAutoHideTaskbars(monitorInfo.rcMonitor, &monitorWork);
-    RememberTaskbarClip(monitor, monitorWork);
   }
+  out->workAreaBeforeInsets = monitorWork;
 
   const UINT dpi = GetMonitorEffectiveDpi(monitor);
   const WorkspaceInsets insets{

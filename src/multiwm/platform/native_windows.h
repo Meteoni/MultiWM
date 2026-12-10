@@ -220,6 +220,17 @@ static HWND HungWindowOfGhost(HWND ghost) {
   return hung && hung != ghost && IsWindow(hung) ? hung : nullptr;
 }
 
+// Whether Windows snapped `hwnd` (user32 IsWindowArranged): a size the user
+// chose, not the app. False where user32 doesn't export it.
+static bool IsWindowSnapped(HWND hwnd) {
+  using ArrangedLookup = BOOL(WINAPI*)(HWND);
+  static const ArrangedLookup isArranged = [] {
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    return user32 ? reinterpret_cast<ArrangedLookup>(GetProcAddress(user32, "IsWindowArranged")) : nullptr;
+  }();
+  return isArranged && hwnd && isArranged(hwnd);
+}
+
 static bool GetDisplayedWindowFrameRect(HWND hwnd, RECT* frame) {
   const HWND ghost = GhostWindowOf(hwnd);
   return GetWindowFrameRect(ghost ? ghost : hwnd, frame);

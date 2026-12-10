@@ -408,15 +408,22 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       if (Platform::Monitors::TaskbarClipsChanged()) {
         Diagnostics::RecordEvent(L"a taskbar moved the area tiles keep clear of it");
         RuntimeLifecycle::NotifyDisplayTopologyChanged();
+      } else {
+        // A monitor with nothing tiled isn't watched, but the companion still
+        // places new windows in its area. A rebuild publishes only a change.
+        CompanionSnapshot::NotifyDisplayChanged();
       }
       return WmMessageDisposition::Handled;
+
+    case WM_APP_SUSPENDED_FRAME_CHANGED:
+      return WmMessageDisposition::Handled;  // The loop then publishes.
 
     case WM_APP_FOREGROUND_CHANGED: {
       const HWND reported = reinterpret_cast<HWND>(msg.wParam);
       ObserveForegroundChange();
-      if (!reported || reported != g_wm.front || g_wm.HasPendingOverflow(reported)) {
-        DiscoverForeground(reported);
-      }
+      // Also when it is already in front: activating it again can be the first
+      // sign that it now qualifies.
+      DiscoverForeground(reported);
       return WmMessageDisposition::Handled;
     }
 

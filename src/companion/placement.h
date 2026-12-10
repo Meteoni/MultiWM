@@ -215,6 +215,7 @@ static std::optional<RECT> FitSlotToLimits(
 // size limits.
 enum class TargetKind {
   Tile,      // A tiled slot, fitted to the limits as FitSlotToLimits does.
+  Master,    // A Make master rule's slot: as Tile, but never another BSP arrival tile.
   Float,     // A floating frame, fitted by SharedGeometry::FitFloatingPlacementToLimits.
   KeepSize,  // Only moved; the app keeps its size.
 };
@@ -239,6 +240,37 @@ static std::optional<SharedGeometry::FloatingPlacement> PredictFloatingPlacement
   request.canResize = resizable;
   if (sizeRule) request.rule = SharedGeometry::ResolveFloatingSizeRule(*sizeRule, workspace.workArea, workspace.dpi);
   request.honorPreserveSize = !ignorePreserveSize;
+  return SharedGeometry::PlanFloatingPlacement(request);
+}
+
+// Where MultiWM places a tiled window arriving on a Floating-layout workspace:
+// a passive restore (Placement::PlanFloatingTarget) from the window's own data
+// (HintInputs::rememberedFloatingFrame). Its remembered size, scaled to this
+// DPI, centred where that frame was when it is on this monitor; without one,
+// the default size or what its Floating Size rule `sizeRule` (may be null) says.
+// `frame` is the app's frame. Nothing when the size it needs is unknown.
+static std::optional<SharedGeometry::FloatingPlacement> PredictFloatingArrival(
+    const HintInputs& inputs, const CompanionAbi::SnapshotRule* sizeRule, const RECT& frame) {
+  const CompanionAbi::WorkspaceHint& workspace = *inputs.workspace;
+  SharedGeometry::FloatingRequest request;
+  request.source = SharedGeometry::FloatingSizeSource::Remembered;
+  request.workArea = workspace.workArea;
+  if (workspace.hasFloatingFrame) {
+    request.defaultSize = SIZE{Width(workspace.floatingFrame), Height(workspace.floatingFrame)};
+  }
+  if (inputs.hasAppFrame) request.current = SIZE{Width(frame), Height(frame)};
+  request.canResize = inputs.canResize;
+  if (sizeRule) request.rule = SharedGeometry::ResolveFloatingSizeRule(*sizeRule, workspace.workArea, workspace.dpi);
+  if (const auto& remembered = inputs.rememberedFloatingFrame) {
+    const int dpi = static_cast<int>(workspace.dpi);
+    const int source = static_cast<int>(inputs.rememberedFloatingDpi);
+    request.remembered = SIZE{MulDiv(Width(*remembered), dpi, source), MulDiv(Height(*remembered), dpi, source)};
+    MONITORINFO info{sizeof(info)};
+    const HMONITOR monitor = MonitorFromRect(&*remembered, MONITOR_DEFAULTTONULL);
+    if (monitor && GetMonitorInfoW(monitor, &info) && EqualRect(&info.rcMonitor, &workspace.monitorRect)) {
+      request.center = SharedGeometry::RectCenter(*remembered);
+    }
+  }
   return SharedGeometry::PlanFloatingPlacement(request);
 }
 
@@ -303,14 +335,83 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
   if (undecidedFor(WindowRuleTreatment::Exclude)) return undecided("a regular-expression rule may exclude it");
   const WorkspaceHint& workspace = *inputs.workspace;
   if (inputs.tracked) {
-    if (inputs.intent == PlacementIntent::KeepFloating) return reject("retaining this window's floating treatment");
+    using CompanionAbi::RestoreFrameKind;
+    auto isFloatingFrame = [](const std::optional<RECT>& frame, RestoreFrameKind frameKind) {
+      return frame && frameKind != RestoreFrameKind::Tile && Width(*frame) > 0 && Height(*frame) > 0;
+    };
+    // A floating frame MultiWM published for this show (RestoreWindowHint),
+    // already fitted to the window's limits, or centred at the app's size.
+    auto publishedFloat = [&](const RECT& published, RestoreFrameKind frameKind, const char* why) -> std::optional<RECT> {
+      if (!inputs.restoreFrameMargins || inputs.restoreMarginsDpi != workspace.dpi) {
+        return undecided("no current restore border measurement");
+      }
+      // MultiWM read these from the title as it planned; a title change since
+      // doesn't publish again.
+      if (SharedRules::AnyRuleUndecided(rules, facts)) return undecided("a regular-expression rule may apply");
+      if (CompanionAbi::RuleOrdinal(rules, matches(WindowRuleTreatment::FloatingPlacementOverride)) !=
+              inputs.restoreSizeRule ||
+          FloatedByRule(rules, facts) != inputs.restoreStartsFloating) {
+        return undecided("its rules changed since MultiWM planned its frame");
+      }
+      SharedGeometry::FloatingPlacement placement;
+      placement.moveOnly = frameKind == RestoreFrameKind::FloatingAppSize;
+      placement.appliesLimits = !placement.moveOnly;
+      placement.center = SharedGeometry::RectCenter(published);
+      placement.workArea = workspace.workArea;
+      // The app keeps its size: centred there at the size it asks for.
+      placement.frame = placement.moveOnly
+                            ? SharedGeometry::CenteredRect(placement.center, Width(frame), Height(frame))
+                            : published;
+      *floating = placement;
+      *kind = placement.moveOnly ? TargetKind::KeepSize : TargetKind::Float;
+      *reason = why;
+      return placement.frame;
+    };
+    if (inputs.intent == PlacementIntent::KeepFloating) {
+      if (isFloatingFrame(inputs.restoreFrame, inputs.restoreKind)) {
+        return publishedFloat(*inputs.restoreFrame, inputs.restoreKind, "using MultiWM's waiting floating placement");
+      }
+      return reject("retaining this window's floating treatment");
+    }
     // Always Float follows its match: a title that matches now floats the window.
-    if (matches(WindowRuleTreatment::AlwaysFloating)) return reject("an Always Float rule now floats it");
+    if (matches(WindowRuleTreatment::AlwaysFloating)) {
+      if (inputs.intent == PlacementIntent::Restore && isFloatingFrame(inputs.alwaysFloatFrame, inputs.alwaysFloatKind)) {
+        return publishedFloat(*inputs.alwaysFloatFrame, inputs.alwaysFloatKind,
+                              "using MultiWM's frame for an Always Float rule");
+      }
+      return reject("an Always Float rule now floats it");
+    }
     if (undecidedFor(WindowRuleTreatment::AlwaysFloating)) return undecided("a regular-expression rule may float it");
     if (inputs.intent != PlacementIntent::Restore && inputs.intent != PlacementIntent::Arrival) {
       return undecided("known window has no usable ownership or treatment");
     }
-    if (workspace.floatingLayout) return reject("known window's destination uses the Floating layout");
+    if (workspace.floatingLayout) {
+      if (inputs.intent == PlacementIntent::Arrival) {
+        // As migration places it (Reconcile::MigrateManagedWindow).
+        if (!inputs.floatingArrival) return reject("arrives keeping its frame on a Floating-layout workspace");
+        if (!inputs.canResize) return reject("can't resize: left to MultiWM");
+        if (!inputs.restoreFrameMargins || inputs.restoreMarginsDpi != workspace.dpi) {
+          return undecided("no current restore border measurement");
+        }
+        // Only a window without a remembered frame is sized by a rule.
+        const SnapshotRule* sizeRule = nullptr;
+        if (!inputs.rememberedFloatingFrame) {
+          if (undecidedFor(WindowRuleTreatment::FloatingPlacementOverride)) {
+            return undecided("a regular-expression rule may size it");
+          }
+          sizeRule = matches(WindowRuleTreatment::FloatingPlacementOverride);
+        }
+        *floating = PredictFloatingArrival(inputs, sizeRule, frame);
+        if (!*floating) return reject("no floating frame for the arrival");
+        *kind = (*floating)->moveOnly ? TargetKind::KeepSize : TargetKind::Float;
+        *reason = "a floating arrival, placed as MultiWM restores its frame";
+        return (*floating)->frame;
+      }
+      if (isFloatingFrame(inputs.restoreFrame, inputs.restoreKind)) {
+        return publishedFloat(*inputs.restoreFrame, inputs.restoreKind, "using MultiWM's floating restore frame");
+      }
+      return reject("known window's destination uses the Floating layout");
+    }
     if (!inputs.restoreFrameMargins || inputs.restoreMarginsDpi != workspace.dpi) {
       return undecided("no current restore border measurement");
     }
@@ -324,7 +425,8 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
       *reason = "using MultiWM's destination arrival tile";
       return workspace.tiledFrame;
     }
-    if (!inputs.restoreFrame || Width(*inputs.restoreFrame) <= 0 || Height(*inputs.restoreFrame) <= 0) {
+    if (!inputs.restoreFrame || inputs.restoreKind != RestoreFrameKind::Tile || Width(*inputs.restoreFrame) <= 0 ||
+        Height(*inputs.restoreFrame) <= 0) {
       return reject("no restore tile for this workspace member");
     }
     *reason = "using MultiWM's restore tile";
@@ -340,9 +442,12 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
   if (laterAction) return undecided("a title-change or focus rule may act on it");
   if (matches(WindowRuleTreatment::InitialPlacement)) return reject("routed by a rule's Move action");
   if (matches(WindowRuleTreatment::Minimize) || matches(WindowRuleTreatment::Close) ||
-      matches(WindowRuleTreatment::Maximize) || matches(WindowRuleTreatment::MakeMaster)) {
-    return reject("a rule minimizes, closes, maximizes or moves it to the master slot");
+      matches(WindowRuleTreatment::Maximize)) {
+    return reject("a rule minimizes, closes or maximizes it");
   }
+  // Promoted before its first arrangement, so its first tile is the master
+  // slot. A floating window isn't promoted.
+  const bool makeMaster = matches(WindowRuleTreatment::MakeMaster) != nullptr;
   const bool floatingRule = FloatedByRule(rules, facts);
   const bool resizable = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_SIZEBOX) != 0;
   if (!resizable && !floatingRule) return reject("fixed-size window");
@@ -379,6 +484,12 @@ static std::optional<RECT> PredictFrame(HWND hwnd, const RECT& frame, const Hint
     *kind = TargetKind::Float;
     *reason = "overflow floats it";
     return (*floating)->frame;
+  }
+  if (makeMaster) {
+    if (!workspace.hasMasterFrame) return reject("a rule moves it to the master slot; no master slot hint");
+    *kind = TargetKind::Master;
+    *reason = "using MultiWM's master slot for a Make master rule";
+    return workspace.masterFrame;
   }
   return workspace.tiledFrame;
 }
@@ -440,7 +551,7 @@ static std::optional<RECT> FitTargetToLimits(
     return std::nullopt;
   };
   if (kind == TargetKind::Float) return SharedGeometry::FitFloatingPlacementToLimits(*floating, limits);
-  const bool bspArrival = inputs.bspArrivals && inputs.bspArrivals->count > 0 &&
+  const bool bspArrival = kind == TargetKind::Tile && inputs.bspArrivals && inputs.bspArrivals->count > 0 &&
                           (!inputs.tracked || inputs.intent == PlacementIntent::Arrival);
   if (bspArrival) {
     using CompanionAbi::BspArrivalChoice;
@@ -479,7 +590,7 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
   if (!GetWindowRect(hwnd, &windowRect)) return std::nullopt;
   const RECT currentFrame = FrameOf(hwnd, windowRect);
   RECT margins = SharedGeometry::FrameMargins(windowRect, currentFrame);
-  const RECT frame = SharedGeometry::RemoveFrameMargins(proposed, margins);
+  RECT frame = SharedGeometry::RemoveFrameMargins(proposed, margins);
 
   // The monitor MultiWM will assign: the one holding the frame (GetWindowPhysicalMonitor).
   HMONITOR monitor = MonitorFromRect(&frame, MONITOR_DEFAULTTONULL);
@@ -507,7 +618,10 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
   }
   // Known hidden members use the same measured borders as minimized restores;
   // a hidden window's current DWM bounds can be missing or stale.
-  if (inputs.tracked && inputs.restoreFrameMargins) margins = *inputs.restoreFrameMargins;
+  if (inputs.tracked && inputs.restoreFrameMargins) {
+    margins = *inputs.restoreFrameMargins;
+    frame = SharedGeometry::RemoveFrameMargins(proposed, margins);
+  }
   TargetKind kind = TargetKind::Tile;
   std::optional<SharedGeometry::FloatingPlacement> floating;
   const char* reason = nullptr;
@@ -614,11 +728,15 @@ static void EndHold() { g_held = {}; }
 
 // The window's owning thread writes this before MultiWM can mistake its tile
 // for the app's geometry. The local request also keeps the rollback rectangle.
+// A hidden member's borders are the ones MultiWM measured, as in
+// PredictWindowPlacement: its DWM bounds can be missing or stale.
 static void PublishAppRequest(HWND hwnd, const RECT& request, bool launch = false) {
   PhysicalCoordinatesScope physical;
   RECT live{};
   if (!GetWindowRect(hwnd, &live)) return;
-  const RECT margins = SharedGeometry::FrameMargins(live, FrameOf(hwnd, live));
+  std::optional<RECT> published;
+  if (!IsWindowVisible(hwnd)) published = ReadPublishedFrameMargins(hwnd);
+  const RECT margins = published ? *published : SharedGeometry::FrameMargins(live, FrameOf(hwnd, live));
   const AppFrame::Sample sample{SharedGeometry::RemoveFrameMargins(request, margins), GetDpiForWindow(hwnd)};
   if (!launch || AppFrame::IsUsefulLaunchFrame(sample)) AppFrame::Publish(hwnd, sample);
 }
@@ -777,21 +895,26 @@ static const char* HoldIneligibility(HWND hwnd) {
   return nullptr;
 }
 
-// Ends the hold on `hwnd` because it turned out ineligible after all (a later show
-// found it so, or HoldIneligibility). MultiWM won't tile it, so holding its
-// moves would only fight the app. It goes to the frame the app last asked for,
-// as if the companion had never acted. Callers hold PlacementScope and
-// PhysicalCoordinatesScope.
-static void ReleaseIneligibleHold(HWND hwnd, const char* path) {
-  if (!hwnd || g_held.hwnd != hwnd) return;
-  const RECT appRect = g_held.appRect;
-  EndHold();
+// Moves `hwnd`, which the companion moved, to `appRect`, the frame the app last
+// asked for, as if the companion had never acted. Callers hold PlacementScope
+// and PhysicalCoordinatesScope.
+static void MoveToAppFrame(HWND hwnd, const RECT& appRect, const char* path) {
   if (IsRectEmpty(&appRect)) return;
   if (g_setWindowPosForOwnMoves(hwnd, nullptr, appRect.left, appRect.top, Width(appRect), Height(appRect),
                                 SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE)) {
     AppFrame::Forget(hwnd);
   }
   LogDecision(hwnd, path, "released the predicted frame: moved to the app's own frame");
+}
+
+// Ends the hold on `hwnd` because it turned out ineligible after all (a later show
+// found it so, or HoldIneligibility). MultiWM won't tile it, so holding its
+// moves would only fight the app: it goes to the app's frame (MoveToAppFrame).
+static void ReleaseIneligibleHold(HWND hwnd, const char* path) {
+  if (!hwnd || g_held.hwnd != hwnd) return;
+  const RECT appRect = g_held.appRect;
+  EndHold();
+  MoveToAppFrame(hwnd, appRect, path);
 }
 
 // Used by show and creation hooks that have no geometry arguments to rewrite.
@@ -806,7 +929,8 @@ static bool PlaceAtPredictedFrame(HWND hwnd, const char* path, bool retitling = 
   }
   const RECT appRect = AppFrameBeforePlacing(hwnd, current);
   // Calls into the window can change its title. Reconsider once on the latest
-  // title, then let MultiWM handle a window that keeps changing during placement.
+  // title, then let MultiWM handle a window that keeps changing during placement,
+  // back at the app's frame.
   bool moved = false;
   auto stillProvisional = [&] {
     WindowFacts facts;
@@ -827,8 +951,11 @@ static bool PlaceAtPredictedFrame(HWND hwnd, const char* path, bool retitling = 
     if (titleChanged()) continue;
     if (!prediction) {
       if (noHint == NoHint::Unmanaged) {
-        if (moved && g_held.hwnd != hwnd) BeginHold(hwnd, {current, std::nullopt}, appRect);
-        ReleaseIneligibleHold(hwnd, path);
+        if (moved && g_held.hwnd != hwnd) {
+          MoveToAppFrame(hwnd, appRect, path);
+        } else {
+          ReleaseIneligibleHold(hwnd, path);
+        }
       }
       return false;
     }
@@ -852,7 +979,10 @@ static bool PlaceAtPredictedFrame(HWND hwnd, const char* path, bool retitling = 
     BeginHold(hwnd, *prediction, appRect);
     return true;
   }
-  if (moved) EndHold();
+  if (moved) {
+    EndHold();
+    MoveToAppFrame(hwnd, appRect, path);
+  }
   return false;
 }
 

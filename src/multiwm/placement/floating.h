@@ -159,54 +159,31 @@ static bool GiveUpRefusalWithoutLease(Workspace& workspace, HWND hwnd, Placement
   return true;
 }
 
-// Places a floating window as `hint` asks, by the rule both mods share
+// Where a floating placement puts a window (PlanFloatingTarget).
+struct FloatingTarget {
+  RECT frame{};
+  bool moveOnly = false;       // Only moved: the window keeps its size.
+  bool followAppSize = false;  // Its lease keeps the app's size centred where `frame` is.
+};
+
+// Plans the floating placement `hint` (not RetryFrame) asks for `hwnd`, a
+// window of `workspace` on `monitor`, by the rule both mods share
 // (SharedGeometry::PlanFloatingPlacement). A drag keeps the user's drop point;
 // a passive restore or a failed tile keeps a remembered frame's center on its
 // own monitor. Returning to the Floating layout can reuse a reachable frame
 // outside the work area. Other placements are centered on the work area.
-static bool PlaceFloatingWindowByHint(
-    const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
-    const FloatingPlacementHint& hint, const ConformanceLease* repairing = nullptr) {
+// `sizeLimits()` gives the window's size limits as frames at `metrics.dpi`, or
+// nothing; it is called only when they apply. Reads the window's frame and
+// records the app's frame it learns in `workspace`, but places nothing. No
+// value when the size it needs is unknown.
+template <class SizeLimits>
+static std::optional<FloatingTarget> PlanFloatingTarget(
+    Workspace& workspace, HWND hwnd, const FloatingPlacementHint& hint, HMONITOR monitor,
+    const Platform::Monitors::WorkspaceMetrics& metrics, SizeLimits&& sizeLimits) {
   const WindowRecord* record = workspace.Find(hwnd);
-  // A hung window shown by its ghost can't be placed (see PlaceTiledWindow);
-  // the ghost stays wherever it is, or wherever the user drags it.
-  if (!record || !record->canMove || !IsWindow(hwnd) ||
-      Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None ||
-      Platform::Windows::GhostWindowOf(hwnd)) {
-    return false;
-  }
-
-  HMONITOR monitor = key.ResolveMonitor();
-  if (!monitor) return false;
-
-  Platform::Monitors::WorkspaceMetrics metrics;
-  if (!Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) return false;
+  if (!record) return std::nullopt;
   const RECT& workArea = metrics.workArea;
   const UINT targetDpi = metrics.dpi;
-
-  if (hint.intent == FloatingPlacementIntent::RetryFrame) {
-    RECT target = hint.retryFrame;
-    ConstraintProbeRefresh limits;
-    const bool resizes = !hint.followAppSize && PlacementResizes(hwnd, target);
-    if (hint.followAppSize) {
-      RECT current{};
-      if (!Platform::Windows::GetWindowFrameRect(hwnd, &current)) return false;
-      target = SharedGeometry::CenteredRect(SharedGeometry::RectCenter(target),
-                                            SharedGeometry::Width(current), SharedGeometry::Height(current));
-    } else if (resizes) {
-      const auto frameLimits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits);
-      if (frameLimits && !FrameWithinLimits(target, *frameLimits)) {
-        workspace.ClearPendingFloatingPlacement(hwnd);
-        CancelConformanceLease(hwnd);
-        return false;
-      }
-    }
-    PlacementResult result = PlacementResult::SuppressedByPhysicalState;
-    const bool placed = PlaceFloatingWindow(workspace, hwnd, targetDpi, target, hint.followAppSize, &result,
-                                            resizes ? &limits : nullptr, repairing, hint.followAppSize, false);
-    GiveUpRefusalWithoutLease(workspace, hwnd, result);
-    return placed;
-  }
 
   SharedGeometry::FloatingRequest request;
   workspace.ImportAppFrame(hwnd);
@@ -218,8 +195,8 @@ static bool PlaceFloatingWindowByHint(
   RECT current{};
   const bool hasCurrent = Platform::Windows::GetWindowFrameRect(hwnd, &current) && !IsRectEmpty(&current);
   const AppFrame::Sample live{current, GetDpiForWindow(hwnd)};
-  if (hasCurrent && record->sizeOrigin == Model::SizeOrigin::App && !AppFrame::HasCompanionPlacement(hwnd) &&
-      AppFrame::IsUsefulLaunchFrame(live)) {
+  if (hasCurrent && !IsIconic(hwnd) && record->sizeOrigin == Model::SizeOrigin::App &&
+      !AppFrame::HasCompanionPlacement(hwnd) && AppFrame::IsUsefulLaunchFrame(live)) {
     workspace.ObserveAppFrame(hwnd, live);
   }
   if (hasCurrent && !request.canResize) {
@@ -276,19 +253,14 @@ static bool PlaceFloatingWindowByHint(
 
   const std::optional<SharedGeometry::FloatingPlacement> placement =
       SharedGeometry::PlanFloatingPlacement(request);
-  if (!placement) return false;
+  if (!placement) return std::nullopt;
   // Fit the app's size limits, asked now (PlacementResizes): SWP_NOSENDCHANGING
   // skips Windows' own clamp, so without this the window is forced past them.
   // Only asked when they apply.
-  ConstraintProbeRefresh limits;
-  const ConstraintProbeRefresh* asked = nullptr;
   std::optional<SharedGeometry::FrameLimits> frameLimits;
   const bool restoresAppDimensions = placement->moveOnly && request.canResize &&
                                      PlacementResizes(hwnd, placement->frame);
-  if (placement->appliesLimits || restoresAppDimensions) {
-    asked = &limits;
-    frameLimits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits);
-  }
+  if (placement->appliesLimits || restoresAppDimensions) frameLimits = sizeLimits();
   RECT target = frameLimits ? SharedGeometry::FitFloatingPlacementToLimits(*placement, *frameLimits)
                             : placement->frame;
   bool moveOnly = placement->moveOnly && !restoresAppDimensions;
@@ -307,14 +279,69 @@ static bool PlaceFloatingWindowByHint(
       moveOnly = !request.canResize;
     }
   }
+  return FloatingTarget{target, moveOnly, placement->moveOnly};
+}
+
+// Places a floating window as `hint` asks (PlanFloatingTarget). A retry goes
+// where its placement went before (RetryFrame).
+static bool PlaceFloatingWindowByHint(
+    const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
+    const FloatingPlacementHint& hint, const ConformanceLease* repairing = nullptr) {
+  const WindowRecord* record = workspace.Find(hwnd);
+  // A hung window shown by its ghost can't be placed (see PlaceTiledWindow);
+  // the ghost stays wherever it is, or wherever the user drags it.
+  if (!record || !record->canMove || !IsWindow(hwnd) ||
+      Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None ||
+      Platform::Windows::GhostWindowOf(hwnd)) {
+    return false;
+  }
+
+  HMONITOR monitor = key.ResolveMonitor();
+  if (!monitor) return false;
+
+  Platform::Monitors::WorkspaceMetrics metrics;
+  if (!Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) return false;
+  const UINT targetDpi = metrics.dpi;
+
+  if (hint.intent == FloatingPlacementIntent::RetryFrame) {
+    RECT target = hint.retryFrame;
+    ConstraintProbeRefresh limits;
+    const bool resizes = !hint.followAppSize && PlacementResizes(hwnd, target);
+    if (hint.followAppSize) {
+      RECT current{};
+      if (!Platform::Windows::GetWindowFrameRect(hwnd, &current)) return false;
+      target = SharedGeometry::CenteredRect(SharedGeometry::RectCenter(target),
+                                            SharedGeometry::Width(current), SharedGeometry::Height(current));
+    } else if (resizes) {
+      const auto frameLimits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits);
+      if (frameLimits && !FrameWithinLimits(target, *frameLimits)) {
+        workspace.ClearPendingFloatingPlacement(hwnd);
+        CancelConformanceLease(hwnd);
+        return false;
+      }
+    }
+    PlacementResult result = PlacementResult::SuppressedByPhysicalState;
+    const bool placed = PlaceFloatingWindow(workspace, hwnd, targetDpi, target, hint.followAppSize, &result,
+                                            resizes ? &limits : nullptr, repairing, hint.followAppSize, false);
+    GiveUpRefusalWithoutLease(workspace, hwnd, result);
+    return placed;
+  }
+
+  ConstraintProbeRefresh limits;
+  const ConstraintProbeRefresh* asked = nullptr;
+  const std::optional<FloatingTarget> target = PlanFloatingTarget(workspace, hwnd, hint, monitor, metrics, [&] {
+    asked = &limits;
+    return AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits);
+  });
+  if (!target) return false;
   // The window can enter a non-participating physical state while the placement
   // target is being calculated. Never overwrite it.
   if (Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) {
     return false;
   }
   PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target, moveOnly, &result, asked, repairing,
-                          placement->moveOnly, !hint.alreadyAttempted)) return true;
+  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target->frame, target->moveOnly, &result, asked, repairing,
+                          target->followAppSize, !hint.alreadyAttempted)) return true;
   if (GiveUpRefusalWithoutLease(workspace, hwnd, result)) return false;
   // As for a tile, an app that didn't answer or refused is tried again by the
   // lease (PlaceUnderLease); the window waits for this placement meanwhile.
@@ -326,6 +353,27 @@ static bool PlaceFloatingWindowByHint(
     workspace.AwaitFloatingPlacement(hwnd, retry);
   }
   return false;
+}
+
+// Where PlaceFloatingWindowByHint will put `hwnd`, a window of `trial` on
+// `monitor` waiting for `hint`, planned with its cached size limits instead of
+// asking the window, so nothing is sent to it. Published to the companion.
+// Changes `trial` as the placement would (the app's frame it learns). No value
+// for a retry (it goes where it went before), a window MultiWM can't move, or
+// a placement whose limits apply but aren't cached.
+static std::optional<FloatingTarget> PredictFloatingTarget(
+    Workspace& trial, HWND hwnd, const FloatingPlacementHint& hint, HMONITOR monitor,
+    const Platform::Monitors::WorkspaceMetrics& metrics) {
+  const WindowRecord* record = trial.Find(hwnd);
+  if (!record || !record->canMove || hint.intent == FloatingPlacementIntent::RetryFrame) return std::nullopt;
+  bool limitsUnknown = false;
+  const std::optional<FloatingTarget> target = PlanFloatingTarget(trial, hwnd, hint, monitor, metrics, [&] {
+    const auto limits = FloatingFrameLimits(trial.Find(hwnd)->constraints, metrics.dpi);
+    limitsUnknown = !limits;
+    return limits;
+  });
+  if (limitsUnknown) return std::nullopt;
+  return target;
 }
 
 // A floating window's span after one grow (`direction` > 0) or shrink step of

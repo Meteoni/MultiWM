@@ -14,17 +14,21 @@ below are separate steps.
   frames, known window ownership/treatment, rules and per-window restore frames. Readers map the
   section read-only and never send placement requests back to MultiWM.
 - **Event-driven publication.** Between messages, repository revisions, mode,
-  desktop, display and effective routing changes trigger a rebuild. Identical
+  desktop, display, suspended windows' frame and effective routing changes
+  trigger a rebuild. Identical
   contents skip the write. There is no background minimized-window seeding.
-- **ABI 10.0.** The section is `Local\MultiWM.Companion.Snapshot.v10`; the
-  liveness event is `Local\MultiWM.Companion.Alive.v10`. Tracked entries include
+- **ABI 11.0.** The section is `Local\MultiWM.Companion.Snapshot.v11`; the
+  liveness event is `Local\MultiWM.Companion.Alive.v11`. Tracked entries include
   the lease target, deadline and whether the lease follows the app's size. A
   queued Make master suppresses the old-slot restore hint. Rules carry match
   groups with their comparisons; the companion doesn't evaluate regular
   expressions, so a window one could decide gets no hint. Rules also carry
   their events: a window a title-change or focus action matches gets no hint,
-  as MultiWM may run it during admission, and a restore an Always Float rule
-  now matches gets none either. BSP workspaces also
+  as MultiWM may run it during admission. Restore entries say whether their
+  frame is a tile or a floating frame (one at the app's size only places it),
+  and carry the frame an Always Float rule that matches by the restore gives.
+  While a Make master rule exists, workspaces publish the master tile a new
+  window it promotes gets. BSP workspaces also
   publish the tiles an arrival tries, in arrangement's order, each with the
   splits above it, so the companion fits the window's minimum with the planner's
   own arithmetic (shared/split_geometry.h). Up to 16 per workspace; past that the
@@ -55,7 +59,20 @@ below are separate steps.
   destination position, including After focused. The publisher reuses one
   destination tile rather than planning every off-desktop HWND against it.
   Arrival hints do not rerun opening rules or override explicit floating state.
-  Floating destinations and missing tiled hints (including overflow) pass through.
+  Missing tiled hints (including overflow) pass through.
+- **Floating frames.** MultiWM dry-runs its floating placement
+  (`Placement::PredictFloatingTarget`) with cached size limits, and publishes
+  the frame as a restore entry: a Floating-layout member's restore and a
+  floating window's waiting placement. No frame when the limits aren't cached,
+  the placement is a retry or the window can't resize. The entry also carries
+  the rule outcomes the plan read from the title (its Floating Size rule, and
+  whether a rule floats it); a title change doesn't republish, so the companion
+  matches them again at the show and gives no hint if they differ.
+- **Floating arrivals.** As for a tiled arrival, nothing is planned per window:
+  a tiled window's tracked entry carries its remembered floating frame and DPI,
+  whether it can resize, and whether migration places it. The companion works
+  out the passive restore itself (`PredictFloatingArrival`), with the Floating
+  Size rule it matches at the show.
 - **Live limits.** The companion asks `WM_GETMINMAXINFO`, then converts the reply
   from the window's DPI units to physical visible-frame sizes. Both mods centre
   capped windows within their cells. System-default maxima mean no explicit cap.

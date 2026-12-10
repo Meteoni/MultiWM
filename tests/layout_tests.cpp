@@ -1950,6 +1950,196 @@ static void RunRestorePublicationTests() {
   std::printf("Passed %d restore publication checks.\n", checks);
 }
 
+// Floating frames MultiWM publishes for a show: a Floating-layout restore, a
+// floating window's waiting placement, and an Always Float rule that matches by
+// the restore, each MultiWM's own plan with cached limits. What a tiled window
+// arriving on a Floating-layout workspace needs is its own data instead. Plus
+// the master tile for a Make master rule.
+static void RunFloatingPublicationTests() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  POINT origin{};
+  const HMONITOR monitor = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+  Platform::Monitors::WorkspaceMetrics metrics;
+  check(Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics), "read the test monitor's metrics");
+  const RECT& workArea = metrics.workArea;
+  g_settings = SettingsState{};
+  g_settings.automaticWindowLimit = 0;
+  auto keyOf = [&](const GUID& desktop) {
+    DesktopMonitorKey key{};
+    if (!DesktopMonitorKey::FromHMonitor(desktop, monitor, &key)) std::exit(1);
+    return key;
+  };
+  auto publish = [&](const GUID& desktop) {
+    auto body = std::make_unique<CompanionAbi::SnapshotBody>();
+    CompanionSnapshot::AppendWorkspaceHints(desktop, body.get());
+    return body;
+  };
+  auto entryOf = [](const CompanionAbi::SnapshotBody& body, HWND hwnd) -> const CompanionAbi::RestoreWindowHint* {
+    for (uint32_t i = 0; i < body.restoreWindowCount; ++i) {
+      if (body.restoreWindows[i].hwnd == reinterpret_cast<uintptr_t>(hwnd)) return &body.restoreWindows[i];
+    }
+    return nullptr;
+  };
+  auto admit = [](Workspace& workspace, HWND hwnd) {
+    WindowRecord record;
+    record.hwnd = hwnd;
+    record.pid = 9;
+    workspace.AdmitTiled(record);
+  };
+  auto rule = [](WindowRuleTreatment treatment) {
+    WindowRule value;
+    value.treatment = treatment;
+    RuleMatchGroup group;
+    group.process.values = {L"no-such-process.exe"};
+    value.matchGroups = {group};
+    return value;
+  };
+  using CompanionAbi::RestoreFrameKind;
+  using Placement::FloatingPlacementHint;
+  using Placement::FloatingPlacementIntent;
+  const WindowConstraints small{100, 100, metrics.dpi, true};
+  const SIZE defaultSize = Placement::FloatingDefaultSizeAtDpi(metrics.dpi);
+  const RECT centred = SharedGeometry::ClampToArea(
+      SharedGeometry::CenteredRect(SharedGeometry::RectCenter(workArea), defaultSize.cx, defaultSize.cy), workArea);
+  const RECT remembered{workArea.left + 100, workArea.top + 80, workArea.left + 700, workArea.top + 580};
+
+  // A Floating-layout workspace: minimized members with a remembered frame,
+  // and floating windows waiting for a placement.
+  const GUID floatingDesktop{0xAABBC0F1};
+  const HWND restored = reinterpret_cast<HWND>(0x5000), unknownLimits = reinterpret_cast<HWND>(0x5004),
+             ruleFloated = reinterpret_cast<HWND>(0x5008), retry = reinterpret_cast<HWND>(0x500C),
+             fixedSize = reinterpret_cast<HWND>(0x501C);
+  Workspace floating;
+  floating.SetLayout(TileLayout::Floating);
+  for (HWND hwnd : {restored, unknownLimits, fixedSize}) {
+    WindowRecord record;
+    record.hwnd = hwnd;
+    record.pid = 9;
+    record.canResize = hwnd != fixedSize;
+    floating.AdmitTiled(record);
+    floating.ClearPendingFloatingPlacement(hwnd);
+    floating.RememberFloatingGeometry(hwnd, remembered, metrics.dpi);
+    floating.Suspend(hwnd, SuspensionReason::Minimized);
+  }
+  floating.UpdateConstraints(restored, small);
+  floating.UpdateConstraints(fixedSize, small);
+  for (HWND hwnd : {ruleFloated, retry}) {
+    WindowRecord record;
+    record.hwnd = hwnd;
+    record.pid = 9;
+    record.constraints = small;
+    check(floating.AdmitFloating(record), "admit a floating window");
+  }
+  check(floating.AwaitFloatingPlacement(ruleFloated, FloatingPlacementHint{FloatingPlacementIntent::RuleFloatedCenter}) &&
+            floating.AwaitFloatingPlacement(retry, {.intent = FloatingPlacementIntent::RetryFrame, .retryFrame = remembered}),
+        "queue the floating placements");
+  g_workspaces.Save(keyOf(floatingDesktop), floating);
+
+  auto body = publish(floatingDesktop);
+  const auto* restoreEntry = entryOf(*body, restored);
+  check(body->workspaces[0].floatingLayout && restoreEntry && restoreEntry->hasFrame &&
+            restoreEntry->frameKind == RestoreFrameKind::Floating && EqualRect(&restoreEntry->frame, &remembered),
+        "a Floating-layout restore publishes its remembered frame");
+  const auto* unknownEntry = entryOf(*body, unknownLimits);
+  check(unknownEntry && !unknownEntry->hasFrame, "a restore whose limits aren't cached publishes no frame");
+  const auto* ruleEntry = entryOf(*body, ruleFloated);
+  check(ruleEntry && ruleEntry->hasFrame && ruleEntry->frameKind == RestoreFrameKind::Floating &&
+            EqualRect(&ruleEntry->frame, &centred),
+        "a waiting rule float publishes its centred frame");
+  const auto* retryEntry = entryOf(*body, retry);
+  check(retryEntry && !retryEntry->hasFrame, "a retry publishes no frame");
+  const auto* fixedEntry = entryOf(*body, fixedSize);
+  check(fixedEntry && !fixedEntry->hasFrame, "a window that can't resize gets no floating frame");
+  check(!restoreEntry->hasAlwaysFloatFrame, "no Always Float frame without such a rule");
+  check(restoreEntry->sizeRule == 0 && !restoreEntry->startsFloating,
+        "no rule outcomes without rules that match");
+
+  // An Always Float rule: a tiled workspace's minimized member gets the frame
+  // it would be floated to, beside its tile. A Floating-layout member at its
+  // own size keeps its frame, so it gets none.
+  g_settings.windowRules = {rule(WindowRuleTreatment::AlwaysFloating)};
+  body = publish(floatingDesktop);
+  restoreEntry = entryOf(*body, restored);
+  check(restoreEntry && !restoreEntry->hasAlwaysFloatFrame,
+        "a Floating-layout member at the app's size keeps its frame under Always Float");
+  const GUID tiledDesktop{0xAABBC0F2};
+  const HWND tiled = reinterpret_cast<HWND>(0x5010), minimized = reinterpret_cast<HWND>(0x5014);
+  Workspace columns;
+  columns.SetLayout(TileLayout::Columns);
+  admit(columns, tiled);
+  admit(columns, minimized);
+  columns.UpdateConstraints(minimized, small);
+  columns.Suspend(minimized, SuspensionReason::Minimized);
+  g_workspaces.Save(keyOf(tiledDesktop), columns);
+  auto tiledBody = publish(tiledDesktop);
+  const auto* tileEntry = entryOf(*tiledBody, minimized);
+  check(tileEntry && tileEntry->hasFrame && tileEntry->frameKind == RestoreFrameKind::Tile &&
+            tileEntry->hasAlwaysFloatFrame && tileEntry->alwaysFloatKind == RestoreFrameKind::Floating &&
+            EqualRect(&tileEntry->alwaysFloatFrame, &centred),
+        "an Always Float rule publishes the centred frame beside the tile");
+  g_settings.windowRules.clear();
+  tiledBody = publish(tiledDesktop);
+  tileEntry = entryOf(*tiledBody, minimized);
+  check(tileEntry && tileEntry->hasFrame && !tileEntry->hasAlwaysFloatFrame,
+        "no Always Float frame once no rule floats windows");
+
+  // A tiled window arriving on a Floating-layout workspace: like a tiled
+  // arrival, nothing is planned for it; its tracked entry carries its own data.
+  body = publish(floatingDesktop);
+  check(!entryOf(*body, minimized), "no arrival is planned on a Floating-layout workspace");
+  auto arrivalOf = [&](const Workspace& workspace, HWND hwnd) {
+    auto hint = CompanionSnapshot::MakeTrackedWindowHint(*workspace.Find(hwnd), GUID{0xAABBC0F2}, workArea);
+    CompanionSnapshot::SetFloatingArrival(*workspace.Find(hwnd), workspace.Layout(), &hint);
+    return hint;
+  };
+  auto arrival = arrivalOf(columns, minimized);
+  check(arrival.floatingArrival && arrival.canResize && !arrival.hasAppFrame && arrival.floatingDpi == 0,
+        "a tiled member without a remembered frame is placed as it arrives");
+  columns.RememberFloatingGeometry(minimized, remembered, metrics.dpi);
+  arrival = arrivalOf(columns, minimized);
+  check(arrival.floatingDpi == metrics.dpi && EqualRect(&arrival.floatingFrame, &remembered),
+        "the arrival carries the remembered floating frame and its DPI");
+  // A Floating-layout member at the app's size keeps its frame as it arrives.
+  arrival = arrivalOf(floating, restored);
+  check(arrival.treatment == CompanionAbi::WindowTreatment::Tiled && !arrival.floatingArrival,
+        "a window that keeps its frame is not placed as it arrives");
+  arrival = arrivalOf(floating, ruleFloated);
+  check(!arrival.floatingArrival && arrival.floatingDpi == 0, "floating windows carry no arrival data");
+
+  // RuleOrdinal counts only rules of the same treatment, so both mods agree.
+  {
+    const std::vector<WindowRule> ordered{rule(WindowRuleTreatment::FloatingPlacementOverride),
+                                          rule(WindowRuleTreatment::AlwaysFloating),
+                                          rule(WindowRuleTreatment::FloatingPlacementOverride)};
+    check(CompanionAbi::RuleOrdinal(ordered, &ordered[2]) == 2 && CompanionAbi::RuleOrdinal(ordered, &ordered[1]) == 1 &&
+              CompanionAbi::RuleOrdinal<WindowRule>(ordered, nullptr) == 0,
+          "a rule's ordinal is its position among rules of its treatment");
+  }
+
+  // Make master: the new window's master tile, only while such a rule exists.
+  const GUID masterDesktop{0xAABBC0F4};
+  Workspace masterStack;
+  masterStack.SetLayout(TileLayout::MasterStack);
+  admit(masterStack, reinterpret_cast<HWND>(0x5020));
+  admit(masterStack, reinterpret_cast<HWND>(0x5024));
+  g_workspaces.Save(keyOf(masterDesktop), masterStack);
+  auto masterBody = publish(masterDesktop);
+  check(!masterBody->workspaces[0].hasMasterFrame, "no master frame without a Make master rule");
+  g_settings.windowRules = {rule(WindowRuleTreatment::MakeMaster)};
+  masterBody = publish(masterDesktop);
+  const auto& masterHint = masterBody->workspaces[0];
+  check(masterHint.hasMasterFrame && masterHint.hasTiledFrame && masterHint.masterFrame.left == workArea.left &&
+            masterHint.masterFrame.top == workArea.top && masterHint.masterFrame.bottom == workArea.bottom &&
+            masterHint.tiledFrame.left >= masterHint.masterFrame.right,
+        "a Make master rule publishes the master tile beside the stack tile");
+  g_settings = SettingsState{};
+  std::printf("Passed %d floating publication checks.\n", checks);
+}
+
 static void RunTrackedWindowPublicationTests() {
   int checks = 0;
   auto check = [&](bool passed, const char* message) {
@@ -3099,6 +3289,42 @@ static void RunAutoHideTaskbarSpaceTests() {
         "a bar further than its thickness past the edge takes nothing");
   check(is(clip({{0, 1440, 2560, 1540}}, second, second, false), second),
         "a bar past another monitor's edge, not along this one, takes nothing");
+
+  // Stacked monitors: the upper one's bar, hidden on their shared edge, lies
+  // mostly over the lower one.
+  const RECT lower{0, 1920, 3072, 3840};
+  const std::vector<RECT> stacked{monitor, lower};
+  const RECT sharedBar{0, 1918, 3072, 2018};
+  const RECT lowerBar{0, 3838, 3072, 3938};  // Hidden at the lower monitor's bottom.
+  auto clipStacked = [&](const std::vector<RECT>& bars, const RECT& monitorRect) {
+    RECT work = monitorRect;
+    Platform::Monitors::ClipAutoHideBars(bars, stacked, monitorRect, &work);
+    return work;
+  };
+  check(is(clipStacked({sharedBar, lowerBar}, monitor), {0, 0, 3072, 1820}),
+        "a bar hidden on a shared edge clips the monitor it shows a sliver on");
+  check(is(clipStacked({sharedBar, lowerBar}, lower), {0, 1920, 3072, 3740}),
+        "the monitor it lies over keeps its top when it has a bar of its own");
+  check(is(clipStacked({sharedBar}, lower), {0, 2020, 3072, 3840}),
+        "without a bar of its own, that monitor can't tell, and is clipped too");
+
+  const HMONITOR primary = MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY);
+  const bool savedTaskbarSpace = std::exchange(g_settings.autoHideTaskbarSpace, true);
+  auto savedClips = std::exchange(Platform::Monitors::g_taskbarClips, {});
+  Platform::Monitors::RememberTaskbarClip(primary, {0, 0, 1, 1});
+  Platform::Monitors::WorkspaceMetrics metrics;
+  check(Platform::Monitors::GetWorkspaceMetrics(primary, &metrics) && Platform::Monitors::TaskbarClipsChanged(),
+        "reading new metrics leaves the taskbar change pending until arrangement");
+  {
+    const auto savedInsets = std::exchange(g_settings.insetsDip, WorkspaceInsets{100000, 0, 0, 0});
+    Platform::Monitors::WorkspaceMetrics crowded;
+    check(!Platform::Monitors::GetWorkspaceMetrics(primary, &crowded) &&
+              EqualRect(&crowded.workAreaBeforeInsets, &metrics.workAreaBeforeInsets),
+          "insets that leave no room still give the area a taskbar change is compared with");
+    g_settings.insetsDip = savedInsets;
+  }
+  Platform::Monitors::g_taskbarClips = std::move(savedClips);
+  g_settings.autoHideTaskbarSpace = savedTaskbarSpace;
   std::printf("Passed %d auto-hidden taskbar space checks.\n", checks);
 }
 
@@ -3127,6 +3353,7 @@ int main() {
   RunWindowRuleSettingsTests();
   RunOldWindowRuleFormatTests();  // Old rule format: remove in 1.19.
   RunRestorePublicationTests();
+  RunFloatingPublicationTests();
   RunTrackedWindowPublicationTests();
   RunCompanionSnapshotRecoveryTests();
 }

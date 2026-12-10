@@ -702,6 +702,12 @@ static void RetryFloatingPlacement(HWND hwnd, const ConformanceLease& lease, Con
   if (PlaceFloatingWindowByHint(owner.key, workspace, hwnd, hint, &lease)) {
     workspace.ClearPendingFloatingPlacement(hwnd);
   }
+  // One that stopped before placing anything still counts.
+  ConformanceLease after;
+  if (ReadConformanceLease(hwnd, &after) == ConformanceLeaseReadResult::Active &&
+      after.generation == lease.generation && after.attempts == lease.attempts) {
+    RecordConformanceLeaseAttempt(hwnd, lease.generation);
+  }
   g_workspaces.Save(owner.key, workspace);
 }
 
@@ -899,8 +905,12 @@ static bool HandleTiledWindowLocationChange(HWND hwnd) {
     return true;  // Our own placement/event echo; nothing to repair.
   }
 
+  // A new size is the app's, unless Windows snapped the window, or rescaled it
+  // for another monitor's DPI: only on its own monitor is that ruled out.
   const auto* record = observed->workspace.Find(hwnd);
-  if (!SharedGeometry::SameSize(observed->current, observed->authoritative) &&
+  if (Platform::Windows::GetWindowPhysicalMonitor(hwnd) == observed->key.ResolveMonitor() &&
+      !Platform::Windows::IsWindowSnapped(hwnd) &&
+      !SharedGeometry::SameSize(observed->current, observed->authoritative) &&
       !SharedGeometry::SameSize(observed->current, record->lastObservedRect) &&
       (!record->appFrame || !SharedGeometry::SameSize(record->appFrame->frame, observed->current))) {
     observed->workspace.ObserveAppFrame(hwnd, {observed->current, GetDpiForWindow(hwnd)});

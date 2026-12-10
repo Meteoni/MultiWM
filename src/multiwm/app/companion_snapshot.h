@@ -52,6 +52,9 @@ struct Publisher {
   ManagementMode mode = ManagementMode::Manual;
   GUID desktop{};
   bool displayChanged = false;
+  // A suspended window moved or resized: its floating restore frame can depend on
+  // its frame and the app's frame the companion published, which aren't the model.
+  bool suspendedFrameChanged = false;
   bool overflowRoutes = false;  // AutomaticOverflowRoutes: settings, hook health and monitor count.
 
   // Borders of tracked windows, kept while MultiWM knows them, so a window that
@@ -77,9 +80,14 @@ static Publisher g_publisher;
 // (and with it the borders) changes only when the app handles WM_DPICHANGED.
 // A measurement taken while DPI or any style/state bit changed is discarded.
 // Three cheap reads per cached window per rebuild; two native queries per new
-// measurement.
+// measurement. Floating windows are measured too: MultiWM publishes where it
+// places one that waits for a floating placement.
 static void RememberFrameMargins(const Workspace& workspace, UINT dpi) {
-  for (HWND hwnd : workspace.TiledWindows()) {
+  std::vector<HWND> windows = workspace.TiledWindows();
+  for (const auto& member : workspace.Records()) {
+    if (!member.second.pinned && member.second.state == ManageState::Floating) windows.push_back(member.first);
+  }
+  for (HWND hwnd : windows) {
     const WindowRecord* record = workspace.Find(hwnd);
     if (!record) continue;
     const auto cached = g_publisher.frameMargins.find(hwnd);
@@ -157,6 +165,86 @@ static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
   return hint;
 }
 
+static uint32_t HintHwnd(HWND hwnd) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd)); }
+
+// Writes a floating placement MultiWM planned (Placement::PredictFloatingTarget)
+// as a RestoreWindowHint frame. Returns 1 when there is one, for the entry's
+// has-frame field.
+static uint32_t SetFloatingFrame(const std::optional<Placement::FloatingTarget>& target, RECT* frame,
+                                 CompanionAbi::RestoreFrameKind* kind) {
+  if (!target) return 0;
+  *frame = target->frame;
+  *kind = target->moveOnly ? CompanionAbi::RestoreFrameKind::FloatingAppSize
+                           : CompanionAbi::RestoreFrameKind::Floating;
+  return 1;
+}
+
+// Where `hwnd`, a suspended member of `workspace` in the Floating layout, is
+// placed when it is restored: Restore on a copy queues its remembered frame,
+// unless it already waits for another placement.
+static std::optional<Placement::FloatingTarget> PredictFloatingRestore(
+    const Workspace& workspace, HWND hwnd, HMONITOR monitor, const Platform::Monitors::WorkspaceMetrics& metrics) {
+  Workspace trial = workspace;
+  if (!trial.Restore(hwnd)) return std::nullopt;
+  const WindowRecord* record = trial.Find(hwnd);
+  if (!record || !record->pendingFloatingPlacement) return std::nullopt;
+  const Placement::FloatingPlacementHint hint = *record->pendingFloatingPlacement;
+  return Placement::PredictFloatingTarget(trial, hwnd, hint, monitor, metrics);
+}
+
+// Where `hwnd`, a suspended member of `workspace`, goes if an Always Float rule
+// matches it by the time it is restored: MultiWM floats it then, before it
+// would restore it (Reconcile::ReconcileKnownWindow), and centres it unless it
+// keeps its frame (Reconcile::AlwaysFloatNeedsFloatingFrame).
+static std::optional<Placement::FloatingTarget> PredictAlwaysFloatTarget(
+    const Workspace& workspace, HWND hwnd, HMONITOR monitor, const Platform::Monitors::WorkspaceMetrics& metrics) {
+  Workspace trial = workspace;
+  const WindowRecord* record = trial.Find(hwnd);
+  const Placement::FloatingPlacementHint hint{Placement::FloatingPlacementIntent::RuleFloatedCenter};
+  if (!record || !Reconcile::AlwaysFloatNeedsFloatingFrame(trial, *record) || !trial.EnforceAlwaysFloating(hwnd) ||
+      !trial.AwaitFloatingPlacement(hwnd, hint)) {
+    return std::nullopt;
+  }
+  return Placement::PredictFloatingTarget(trial, hwnd, hint, monitor, metrics);
+}
+
+// The tile of a new window that a Make master rule promotes. Its Discovered
+// actions run before its first arrangement, so it is placed once: admission,
+// then the rule's promotion (Reconcile::PromoteRuleWindow), planned. The
+// admission tile when the promotion changes nothing. No value when admission
+// gives no tile or the promoted plan fails.
+static std::optional<RECT> PredictMasterFrame(
+    const Workspace& workspace, const Platform::Monitors::WorkspaceMetrics& metrics, HMONITOR monitor,
+    bool insertAfterFocused, const Placement::AdmissionPrediction& admission) {
+  if (!admission.tiledFrame) return std::nullopt;
+  Workspace trial = workspace;
+  if (!Placement::AdmitPredictedWindow(trial, insertAfterFocused)) return std::nullopt;
+  if (!Reconcile::PromoteRuleWindow(trial, Placement::kPredictedWindow, monitor)) return admission.tiledFrame;
+  std::vector<RECT> rects;
+  if (Layout::PlanOrTurnNewBspSplit(trial, metrics.workArea, metrics.gap, &rects) != Layout::LayoutPlanStatus::Success) {
+    return std::nullopt;
+  }
+  const size_t index = trial.TiledIndex(Placement::kPredictedWindow);
+  if (index >= rects.size()) return std::nullopt;
+  return rects[index];
+}
+
+static bool AnyRuleTreats(WindowRuleTreatment treatment) {
+  return std::ranges::any_of(g_settings.windowRules,
+                             [&](const WindowRule& rule) { return rule.treatment == treatment; });
+}
+
+// The rule outcomes a floating plan for `hwnd` reads from its title
+// (Placement::PlanFloatingTarget: its Floating Size rule, and RulesPreserveAppSize),
+// for the companion to match again at the show.
+static void SetRuleOutcomes(HWND hwnd, CompanionAbi::RestoreWindowHint* entry) {
+  SharedRules::LazyWindowFacts facts(hwnd, Platform::Windows::GetWindowProcessName);
+  entry->sizeRule = CompanionAbi::RuleOrdinal(
+      g_settings.windowRules,
+      Platform::Windows::FindMatchingWindowRule(facts, WindowRuleTreatment::FloatingPlacementOverride));
+  entry->startsFloating = Platform::Windows::ShouldWindowStartFloating(facts, nullptr) ? 1 : 0;
+}
+
 // Adds one entry per current monitor that has a workspace on `desktop`.
 // Paused workspaces use the same placement hints as the Floating layout.
 static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody* body) {
@@ -164,6 +252,9 @@ static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody
   Reconcile::EnumerateCurrentMonitors(monitors);
   // Where Automatic discovery puts a new window (Reconcile::InsertsAfterFocusedWindow).
   const bool insertAfterFocused = Reconcile::InsertsAfterFocusedWindow(true);
+  // Plans only a rule can call for are skipped when no rule does.
+  const bool makeMasterRules = AnyRuleTreats(WindowRuleTreatment::MakeMaster);
+  const bool alwaysFloatRules = AnyRuleTreats(WindowRuleTreatment::AlwaysFloating);
 
   for (HMONITOR monitor : monitors) {
     if (body->workspaceCount == CompanionAbi::kMaxWorkspaces) break;
@@ -205,28 +296,79 @@ static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody
       hint.hasFloatingFrame = 1;
     }
     hint.newWindowFloats = prediction.newWindowFloats ? 1 : 0;
-    if (workspace.Layout() == TileLayout::Floating) continue;
-
-    // One exact restore frame per suspended member: a dry run of the restore
-    // MultiWM will perform. About a microsecond per window per rebuild.
-    // Records are visited in HWND order so equal models publish equal bytes.
-    std::vector<const WindowRecord*> suspended;
-    for (const auto& member : workspace.Records()) {
-      if (!member.second.pinned && member.second.state == ManageState::Suspended && member.second.hasSavedSlot) {
-        suspended.push_back(&member.second);
+    if (makeMasterRules) {
+      if (const auto master = PredictMasterFrame(workspace, metrics, monitor, insertAfterFocused, prediction)) {
+        hint.masterFrame = *master;
+        hint.hasMasterFrame = 1;
       }
     }
-    std::sort(suspended.begin(), suspended.end(), [](const auto* left, const auto* right) {
+    const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
+
+    // One exact frame per window MultiWM will place when it shows or is
+    // restored here: a dry run of that placement. Each suspended member's
+    // restore, and each floating window's waiting placement. About a
+    // microsecond per window per rebuild. Records are visited in HWND order so
+    // equal models publish equal bytes.
+    std::vector<const WindowRecord*> placed;
+    for (const auto& member : workspace.Records()) {
+      const WindowRecord& record = member.second;
+      if (!record.pinned && ((record.state == ManageState::Suspended && record.hasSavedSlot) ||
+                             (record.state == ManageState::Floating && record.pendingFloatingPlacement))) {
+        placed.push_back(&record);
+      }
+    }
+    std::sort(placed.begin(), placed.end(), [](const auto* left, const auto* right) {
       return reinterpret_cast<uintptr_t>(left->hwnd) < reinterpret_cast<uintptr_t>(right->hwnd);
     });
-    for (const WindowRecord* record : suspended) {
+    for (const WindowRecord* record : placed) {
       if (body->restoreWindowCount == CompanionAbi::kMaxRestoreWindows) break;
-      const auto frame = RestoreHintWaitsForRules(record->hwnd)
-                             ? std::nullopt : Placement::PredictRestoredFrame(workspace, record->hwnd, metrics);
-      body->restoreWindows[body->restoreWindowCount++] = {
-          static_cast<uint32_t>(reinterpret_cast<uintptr_t>(record->hwnd)), record->pid, workspaceIndex,
-          frame ? 1u : 0u, frame.value_or(RECT{})};
+      CompanionAbi::RestoreWindowHint entry{HintHwnd(record->hwnd), record->pid, workspaceIndex};
+      if (!RestoreHintWaitsForRules(record->hwnd)) {
+        // A window that can't resize keeps the size it has when shown, which
+        // isn't known here: MultiWM places it.
+        const bool floats = record->canResize;
+        if (record->state == ManageState::Floating) {
+          if (floats) {
+            Workspace trial = workspace;
+            entry.hasFrame = SetFloatingFrame(
+                Placement::PredictFloatingTarget(trial, record->hwnd, *record->pendingFloatingPlacement, monitor,
+                                                 metrics),
+                &entry.frame, &entry.frameKind);
+          }
+        } else if (floatingLayout) {
+          if (floats) {
+            entry.hasFrame = SetFloatingFrame(PredictFloatingRestore(workspace, record->hwnd, monitor, metrics),
+                                              &entry.frame, &entry.frameKind);
+          }
+        } else if (const auto frame = Placement::PredictRestoredFrame(workspace, record->hwnd, metrics)) {
+          entry.frame = *frame;
+          entry.hasFrame = 1;
+        }
+        if (floats && alwaysFloatRules && record->state == ManageState::Suspended) {
+          entry.hasAlwaysFloatFrame =
+              SetFloatingFrame(PredictAlwaysFloatTarget(workspace, record->hwnd, monitor, metrics),
+                               &entry.alwaysFloatFrame, &entry.alwaysFloatKind);
+        }
+        if ((entry.hasFrame && entry.frameKind != CompanionAbi::RestoreFrameKind::Tile) || entry.hasAlwaysFloatFrame) {
+          SetRuleOutcomes(record->hwnd, &entry);
+        }
+      }
+      body->restoreWindows[body->restoreWindowCount++] = entry;
     }
+  }
+}
+
+// Adds what a tiled window of a `layout` workspace needs to be placed as it
+// arrives on a Floating-layout workspace (TrackedWindowHint::floatingFrame):
+// its own data, as for a tiled arrival, never a plan.
+static void SetFloatingArrival(const WindowRecord& record, TileLayout layout, CompanionAbi::TrackedWindowHint* hint) {
+  if (hint->treatment != CompanionAbi::WindowTreatment::Tiled) return;
+  hint->floatingArrival = Reconcile::ArrivalNeedsFloatingFrame(layout, record) ? 1 : 0;
+  hint->canResize = record.canResize ? 1 : 0;
+  hint->hasAppFrame = record.appFrame ? 1 : 0;
+  if (record.hasFloatingRect) {
+    hint->floatingFrame = record.floatingRect;
+    hint->floatingDpi = record.floatingDpi ? record.floatingDpi : 96;  // As PlanFloatingTarget reads it.
   }
 }
 
@@ -241,6 +383,7 @@ static void AppendTrackedWindows(CompanionAbi::SnapshotBody* body) {
     const RECT monitorRect = monitor && GetMonitorInfoW(monitor, &info) ? info.rcMonitor : RECT{};
     for (const auto& [hwnd, record] : workspace.Records()) {
       values.push_back(MakeTrackedWindowHint(record, key.desktopId, monitorRect));
+      SetFloatingArrival(record, workspace.Layout(), &values.back());
     }
   }
   std::sort(values.begin(), values.end(), [](const auto& left, const auto& right) { return left.hwnd < right.hwnd; });
@@ -438,6 +581,16 @@ static void NotifyDisplayChanged() {
   g_publisher.displayChanged = true;
 }
 
+// A window MultiWM holds suspended changed its frame: rebuild at the next
+// PublishIfChanged. Called from WindowEvents::OnWindowLocationChanged, a
+// WinEvent callback, so a message wakes the loop for it.
+static void NotifySuspendedFrameChanged() {
+  if (std::exchange(g_publisher.suspendedFrameChanged, true)) return;
+  if (const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire)) {
+    PostThreadMessageW(threadId, WM_APP_SUSPENDED_FRAME_CHANGED, 0, 0);
+  }
+}
+
 // Rebuilds the snapshot when one of its inputs changed and writes it when the
 // content differs from what is published. Event-driven; never polls.
 // WM thread only, between messages: never from a callback that can run while
@@ -455,6 +608,7 @@ static void PublishIfChanged() {
   const GUID desktop = g_wm.desktop.reconciled;
   const bool overflowRoutes = Placement::AutomaticOverflowRoutes();
   const bool inputsChanged = !g_publisher.published || g_publisher.displayChanged ||
+                             g_publisher.suspendedFrameChanged ||
                              revision != g_publisher.repositoryRevision ||
                              leaseRevision != g_publisher.leaseRevision || mode != g_publisher.mode ||
                              g_publisher.masterOnRestore != g_wm.ruleRuns.masterOnRestore ||
@@ -470,6 +624,7 @@ static void PublishIfChanged() {
   g_publisher.mode = mode;
   g_publisher.desktop = desktop;
   g_publisher.displayChanged = false;
+  g_publisher.suspendedFrameChanged = false;
   g_publisher.overflowRoutes = overflowRoutes;
 
   // Measured for the diagnostic report: two QueryPerformanceCounter reads and a

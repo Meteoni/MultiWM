@@ -19,9 +19,25 @@ struct HintInputs {
   std::unique_ptr<CompanionAbi::BspArrivalTiles> bspArrivals;
   PlacementIntent intent = PlacementIntent::Admission;
   std::optional<CompanionAbi::WorkspaceHint> workspace;  // The workspace on the window's monitor.
-  // Where MultiWM will tile the window once restored (visible frame). Absent
-  // when MultiWM can't tell, or the window isn't a suspended member.
+  // Where MultiWM will place the window when it shows or is restored here
+  // (visible frame, RestoreWindowHint), and how. Absent when MultiWM can't
+  // tell, or publishes nothing for the window on this workspace.
   std::optional<RECT> restoreFrame;
+  CompanionAbi::RestoreFrameKind restoreKind = CompanionAbi::RestoreFrameKind::Tile;
+  // Where it goes instead if an Always Float rule matches it now.
+  std::optional<RECT> alwaysFloatFrame;
+  CompanionAbi::RestoreFrameKind alwaysFloatKind = CompanionAbi::RestoreFrameKind::Floating;
+  // The rule outcomes MultiWM planned those floating frames with
+  // (RestoreWindowHint::sizeRule).
+  uint16_t restoreSizeRule = 0;
+  bool restoreStartsFloating = false;
+  // A tiled window's own data for arriving on a Floating-layout workspace
+  // (TrackedWindowHint::floatingFrame).
+  bool floatingArrival = false;
+  bool canResize = false;
+  bool hasAppFrame = false;
+  std::optional<RECT> rememberedFloatingFrame;
+  uint32_t rememberedFloatingDpi = 0;
   // The window's resize borders as MultiWM measured them while it was restored,
   // with the DPI they belong to. Absent when MultiWM never measured them.
   std::optional<RECT> restoreFrameMargins;
@@ -161,6 +177,14 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
     out->bspLayout = false;
     out->bspArrivals.reset();
     out->restoreFrame.reset();
+    out->restoreKind = CompanionAbi::RestoreFrameKind::Tile;
+    out->alwaysFloatFrame.reset();
+    out->alwaysFloatKind = CompanionAbi::RestoreFrameKind::Floating;
+    out->restoreSizeRule = 0;
+    out->restoreStartsFloating = false;
+    out->floatingArrival = out->canResize = out->hasAppFrame = false;
+    out->rememberedFloatingFrame.reset();
+    out->rememberedFloatingDpi = 0;
     out->restoreFrameMargins.reset();
     out->restoreMarginsDpi = 0;
     const uint32_t count = std::min(body.workspaceCount, CompanionAbi::kMaxWorkspaces);
@@ -193,21 +217,48 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
           const bool sameWorkspace = IsEqualGUID(window->desktopId, body.desktopId) &&
                                      EqualRect(&window->monitorRect, &out->workspace->monitorRect);
           out->intent = sameWorkspace ? PlacementIntent::Restore : PlacementIntent::Arrival;
+          out->floatingArrival = window->floatingArrival != 0;
+          out->canResize = window->canResize != 0;
+          out->hasAppFrame = window->hasAppFrame != 0;
+          if (window->floatingDpi) {
+            out->rememberedFloatingFrame = window->floatingFrame;
+            out->rememberedFloatingDpi = window->floatingDpi;
+          }
         }
       }
     }
-    if (out->intent == PlacementIntent::Restore) {
+    // A restore, or a floating window's waiting placement.
+    if (out->intent == PlacementIntent::Restore || out->intent == PlacementIntent::KeepFloating) {
       const uint32_t restoreCount = std::min(body.restoreWindowCount, CompanionAbi::kMaxRestoreWindows);
       for (uint32_t i = 0; i < restoreCount; ++i) {
         const auto& restore = body.restoreWindows[i];
         if (restore.hwnd == windowValue && restore.processId == GetCurrentProcessId() &&
             restore.workspaceIndex == workspaceIndex) {
-          if (restore.hasFrame) out->restoreFrame = restore.frame;
+          if (restore.hasFrame) {
+            out->restoreFrame = restore.frame;
+            out->restoreKind = restore.frameKind;
+          }
+          if (restore.hasAlwaysFloatFrame) {
+            out->alwaysFloatFrame = restore.alwaysFloatFrame;
+            out->alwaysFloatKind = restore.alwaysFloatKind;
+          }
+          out->restoreSizeRule = restore.sizeRule;
+          out->restoreStartsFloating = restore.startsFloating != 0;
           break;
         }
       }
     }
   });
+}
+
+// The borders MultiWM measured on `hwnd` while it was visible, if it tracks it.
+static std::optional<RECT> ReadPublishedFrameMargins(HWND hwnd) {
+  std::optional<RECT> margins;
+  ReadCurrentBody([&](const CompanionAbi::SnapshotBody& body) {
+    const auto* window = FindTrackedWindow(body, hwnd);
+    if (window && window->processId == GetCurrentProcessId() && window->marginsDpi) margins = window->frameMargins;
+  });
+  return margins;
 }
 
 // MultiWM's rules, or nullptr when there is no usable snapshot.
@@ -225,6 +276,8 @@ static std::shared_ptr<const std::vector<CompanionAbi::SnapshotRule>> ReadRules(
 // window's show, this changes: an unknown window becomes tracked, a hidden
 // member loses its restore entry, an arriving one gets its new desktop or
 // monitor, an overflowed one becomes floating. Unrelated republishes don't.
+// The floating-arrival data at the entry's end isn't compared: MultiWM updates
+// it as it learns the app's frame, without having processed the show.
 struct WindowFacts {
   CompanionAbi::TrackedWindowHint entry{};
   bool restoreEntry = false;
@@ -233,7 +286,8 @@ struct WindowFacts {
   bool automatic = false;  // kFlagAutomaticMode: MultiWM takes in new windows.
 
   bool operator==(const WindowFacts& other) const {
-    return restoreEntry == other.restoreEntry && std::memcmp(&entry, &other.entry, sizeof(entry)) == 0;
+    return restoreEntry == other.restoreEntry &&
+           std::memcmp(&entry, &other.entry, offsetof(CompanionAbi::TrackedWindowHint, floatingFrame)) == 0;
   }
 };
 

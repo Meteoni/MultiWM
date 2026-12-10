@@ -144,6 +144,17 @@ int main() {
                                     100, 100, 800, 600, nullptr, nullptr, windowClass.hInstance, &limits);
   check(hwnd != nullptr, "create test-owned hidden window");
   {
+    Companion::WindowFacts published;
+    published.entry.treatment = CompanionAbi::WindowTreatment::Tiled;
+    Companion::WindowFacts relearned = published;
+    relearned.entry.floatingFrame = {1, 2, 3, 4};
+    relearned.entry.floatingDpi = 96;
+    relearned.entry.hasAppFrame = 1;
+    check(relearned == published, "a held window's facts ignore the floating-arrival data MultiWM relearns");
+    relearned.entry.leaseFrame = {1, 2, 3, 4};
+    check(!(relearned == published), "a held window's facts still compare its lease");
+  }
+  {
     Companion::LoadMinimumSizeSettings();
     check(Companion::g_minimumSizeOptIn, "a missing list mode defaults to opt-in");
     auto minimumTrackSizeOverridden = [&] {
@@ -462,6 +473,35 @@ int main() {
               call.width == (enforceMinimum ? 700 : 400) && call.height == (enforceMinimum ? 600 : 300) &&
               call.after == HWND_TOPMOST && call.flags == showFlags,
           "hint applies size limits as MultiWM will, in one native call");
+  }
+
+  // A Make master rule promotes the new window before it is first placed: it
+  // goes to the master tile MultiWM published, and gets no hint without one.
+  {
+    std::vector<CompanionAbi::SnapshotRule> rules{ClassRule(WindowRuleTreatment::MakeMaster, hwnd)};
+    bool complete = false;
+    body.rulesBytes = CompanionAbi::SerializeRules(rules, body.rules, CompanionAbi::kRulesCapacity, &complete);
+    check(complete, "encode the Make master rule");
+    limits.minimum = {100, 100};
+    limits.maximum = {2000, 2000};
+    workspace.masterFrame = workspace.tiledFrame;
+    OffsetRect(&workspace.masterFrame, 40, 30);
+    for (const bool published : {true, false}) {
+      workspace.hasMasterFrame = published ? 1 : 0;
+      ++body.generation;
+      positionCalls.clear();
+      Companion::SetWindowPosHook(hwnd, nullptr, 210, 220, 710, 510, showFlags);
+      const RECT& master = workspace.masterFrame;
+      check(positionCalls.size() == 1 &&
+                (published ? positionCalls[0].x == master.left - testMargins.left &&
+                                 positionCalls[0].y == master.top - testMargins.top &&
+                                 positionCalls[0].width == Companion::Width(master) + testMargins.left + testMargins.right
+                           : positionCalls[0].x == 210 && positionCalls[0].width == 710),
+            "a Make master rule places a new window in the published master tile, only when there is one");
+    }
+    workspace.hasMasterFrame = 0;
+    body.rulesBytes = 0;
+    ++body.generation;
   }
 
   // Overflow floats: a window MultiWM won't tile goes where overflow centres it
@@ -1477,7 +1517,12 @@ int main() {
     limits.minimum = {100, 100};
     limits.maximum = {2000, 2000};
     body.trackedCount = 1;
-    for (int scenario = 0; scenario < 13; ++scenario) {
+    // A floating frame MultiWM published for the show (RestoreWindowHint).
+    const RECT floatFrame{workspace.workArea.left + 50, workspace.workArea.top + 40, workspace.workArea.left + 690,
+                          workspace.workArea.top + 520};
+    using CompanionAbi::RestoreFrameKind;
+    for (int scenario = 0; scenario < 23; ++scenario) {
+      Companion::EndHold();  // Each scenario starts unheld.
       auto& owner = body.trackedWindows[0];
       owner = {static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd)), GetCurrentProcessId(),
                body.desktopId, workspace.monitorRect, CompanionAbi::WindowTreatment::Tiled, borders, workspace.dpi};
@@ -1488,9 +1533,9 @@ int main() {
       workspace.hasTiledFrame = 1;
       workspace.newWindowFloats = 0;
       Companion::PlacementIntent intent = Companion::PlacementIntent::Restore;
-      bool hintExpected = scenario < 4;
-      const RECT* target = &saved;
-      if (scenario != 0 && scenario != 4 && scenario != 12) {
+      bool hintExpected = scenario < 4 || (scenario >= 13 && scenario <= 17) || scenario == 21;
+      const RECT* target = scenario >= 13 ? &floatFrame : &saved;
+      if (scenario >= 1 && scenario <= 11 && scenario != 4) {
         owner.desktopId = GUID{0xC002};
         intent = Companion::PlacementIntent::Arrival;
         target = &workspace.tiledFrame;
@@ -1520,6 +1565,59 @@ int main() {
         body.rulesBytes = CompanionAbi::SerializeRules(rules, body.rules, CompanionAbi::kRulesCapacity, &complete);
         check(complete, "encode restore rule fixture");
       }
+      // MultiWM published where it places this show.
+      auto& entry = body.restoreWindows[0];
+      if (scenario >= 13) entry.frame = floatFrame, entry.frameKind = RestoreFrameKind::Floating;
+      if (scenario == 13) { owner.treatment = CompanionAbi::WindowTreatment::Floating; intent = Companion::PlacementIntent::KeepFloating; }
+      if (scenario == 14 || scenario == 17 || scenario >= 20) workspace.floatingLayout = 1;
+      if (scenario == 15 || scenario == 18 || scenario == 19) {
+        // A tiled window arriving on a Floating-layout workspace: placed from
+        // its own data, its remembered frame centred where it was. Nothing is
+        // published for it beyond its tracked entry.
+        owner.desktopId = GUID{0xC002};
+        intent = Companion::PlacementIntent::Arrival;
+        workspace.floatingLayout = 1;
+        body.restoreWindowCount = 0;
+        owner.floatingArrival = scenario != 18;  // Else it keeps its frame.
+        owner.canResize = scenario != 19;        // Else MultiWM places it.
+        owner.floatingFrame = floatFrame;
+        owner.floatingDpi = workspace.dpi;
+      }
+      if (scenario >= 20) {
+        // A title change since MultiWM planned the frame can change its Floating
+        // Size rule: no hint unless the rule matched now is the one it planned with.
+        std::vector<CompanionAbi::SnapshotRule> rules{ClassRule(WindowRuleTreatment::FloatingPlacementOverride, hwnd)};
+        rules.back().preserveFloatingSize = false;
+        rules.back().floatingSizeDip = {500, 400};
+        bool complete = false;
+        body.rulesBytes = CompanionAbi::SerializeRules(rules, body.rules, CompanionAbi::kRulesCapacity, &complete);
+        check(complete, "encode Floating Size fixture");
+        entry.sizeRule = scenario == 21 ? 1 : 0;
+      }
+      if (scenario == 16 || scenario == 22) {
+        // The tile still is the restore; Always Float's frame comes beside it.
+        std::vector<CompanionAbi::SnapshotRule> rules{ClassRule(WindowRuleTreatment::AlwaysFloating, hwnd)};
+        bool complete = false;
+        body.rulesBytes = CompanionAbi::SerializeRules(rules, body.rules, CompanionAbi::kRulesCapacity, &complete);
+        check(complete, "encode Always Float restore fixture");
+        entry.frame = saved;
+        entry.frameKind = RestoreFrameKind::Tile;
+        entry.hasAlwaysFloatFrame = 1;
+        entry.alwaysFloatFrame = floatFrame;
+        entry.alwaysFloatKind = RestoreFrameKind::Floating;
+        // The rule floats it; planned while one did not, the frame isn't used.
+        entry.startsFloating = scenario == 16;
+        workspace.floatingLayout = 0;
+      }
+      // The app keeps its size: only its position is MultiWM's.
+      RECT appSizeTarget{};
+      if (scenario == 17) {
+        entry.frameKind = RestoreFrameKind::FloatingAppSize;
+        const RECT appFrame = SharedGeometry::RemoveFrameMargins({210, 220, 920, 730}, borders);
+        appSizeTarget = SharedGeometry::CenteredRect(SharedGeometry::RectCenter(floatFrame), Companion::Width(appFrame),
+                                                     Companion::Height(appFrame));
+        target = &appSizeTarget;
+      }
       ++body.generation;
       Companion::HintInputs inputs;
       check(Companion::ReadHintInputs(hwnd, workspace.monitorRect, &inputs) && inputs.tracked && inputs.intent == intent,
@@ -1538,6 +1636,7 @@ int main() {
     workspace.hasTiledFrame = 1;
     body.trackedCount = body.restoreWindowCount = body.rulesBytes = 0;
     ++body.generation;
+    Companion::EndHold();  // The last scenario's hold would keep the window at its frame.
     section->abiMajor = CompanionAbi::kAbiMajor - 1;
     positionCalls.clear();
     limits.probes = 0;
@@ -1610,6 +1709,42 @@ int main() {
               std::memcmp(&restoreRequest, &unchanged, sizeof(unchanged)) == 0,
           "wrong identity, no published tile and restore-to-maximized are left alone");
   }
+  // In the Floating layout MultiWM restores its floating frame, fitted to live limits.
+  // A window that keeps the app's size is left to MultiWM.
+  workspace.floatingLayout = 1;
+  const RECT floatingRestore{workspace.workArea.left + 50, workspace.workArea.top + 40,
+                             workspace.workArea.left + 690, workspace.workArea.top + 520};
+  for (const auto kind : {CompanionAbi::RestoreFrameKind::Floating, CompanionAbi::RestoreFrameKind::FloatingAppSize}) {
+    body.restoreWindows[0] = {body.trackedWindows[0].hwnd, GetCurrentProcessId(), 0, 1, floatingRestore, kind};
+    ++body.generation;
+    restoreRequest = original;
+    restoreRequest.showCmd = SW_RESTORE;
+    const auto unchanged = restoreRequest;
+    Companion::PlacementScope placing;
+    if (kind == CompanionAbi::RestoreFrameKind::Floating) {
+      check(Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
+                restoreRequest.rcNormalPosition.left == floatingRestore.left - measuredMargins.left - workspaceOffset &&
+                restoreRequest.rcNormalPosition.top == floatingRestore.top - measuredMargins.top - workspaceTopOffset &&
+                restoreRequest.rcNormalPosition.right == floatingRestore.right + measuredMargins.right - workspaceOffset &&
+                restoreRequest.rcNormalPosition.bottom ==
+                    floatingRestore.bottom + measuredMargins.bottom - workspaceTopOffset,
+            "a Floating-layout restore uses MultiWM's floating frame");
+
+      constexpr LONG raisedMinimumWidth = 750;
+      limits.minimum.x = raisedMinimumWidth;
+      restoreRequest = original;
+      restoreRequest.showCmd = SW_RESTORE;
+      check(Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
+                SharedGeometry::Width(restoreRequest.rcNormalPosition) == raisedMinimumWidth,
+            "a floating restore refits to a minimum raised since publication");
+      limits.minimum.x = 100;
+    } else {
+      check(!Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
+                std::memcmp(&restoreRequest, &unchanged, sizeof(unchanged)) == 0,
+            "a restore at the app's size is left to MultiWM");
+    }
+  }
+  workspace.floatingLayout = 0;
   SetWindowLongPtrW(hwnd, GWL_STYLE, normalStyle);
   body.trackedCount = 0;
   body.restoreWindowCount = 0;

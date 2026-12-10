@@ -80,6 +80,11 @@ static bool AdjustRestorePlacement(HWND hwnd, WINDOWPLACEMENT* placement, const 
     LogDecision(hwnd, path, reason);
     return false;
   }
+  // Restored at its normal size, which MultiWM then only moves.
+  if (kind == TargetKind::KeepSize) {
+    LogDecision(hwnd, path, "the app keeps its size: left to MultiWM");
+    return false;
+  }
   const auto& workspace = *inputs.workspace;
   RECT target = *frame;
   // The tile is a visible frame; the restored window rectangle adds the
@@ -94,12 +99,17 @@ static bool AdjustRestorePlacement(HWND hwnd, WINDOWPLACEMENT* placement, const 
     // MultiWM planned the tile with the window's cached limits. Apply the live
     // ones the same way (FitSlotToLimits), which changes nothing unless they
     // changed since, then add the borders to get the rectangle Windows restores to.
+    // A floating frame is fitted as MultiWM fits one.
     PhysicalCoordinatesScope physical;
     const auto limits = QueryFrameLimits(hwnd, workspace.dpi ? workspace.dpi : 96, margins);
     if (!limits) return false;
-    const auto fitted = FitSlotToLimits(target, workspace.workArea, *limits, !inputs.bspLayout);
-    if (!fitted) return false;
-    target = *fitted;
+    if (kind == TargetKind::Float) {
+      target = SharedGeometry::FitFloatingPlacementToLimits(*floating, *limits);
+    } else {
+      const auto fitted = FitSlotToLimits(target, workspace.workArea, *limits, !inputs.bspLayout);
+      if (!fitted) return false;
+      target = *fitted;
+    }
   }
   target = SharedGeometry::AddFrameMargins(target, margins);
   const auto logicalTarget = ConvertScreenRect(hwnd, target, PhysicalToLogicalPointForPerMonitorDPI);

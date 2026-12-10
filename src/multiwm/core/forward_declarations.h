@@ -64,6 +64,7 @@ static WmMessageDisposition HandleWmThreadMessage(const MSG& msg);
 // Defined in app/companion_snapshot.h.
 namespace CompanionSnapshot {
 static void NotifyDisplayChanged();
+static void NotifySuspendedFrameChanged();
 }  // namespace CompanionSnapshot
 
 // Defined in app/overlay.h.

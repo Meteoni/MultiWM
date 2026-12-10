@@ -183,6 +183,24 @@ static void OnWindowDestroyed(HWND hwnd, bool tracked) {
   if (tracked || routingKnown || routingPending) QueueWindowEvent(EVENT_OBJECT_DESTROY, hwnd);
 }
 
+// True when a per-window float or a pin, free of any hold, now has a size MultiWM
+// hasn't recorded: the app sized it (Reconcile::RecordUnheldAppResize). Its moves
+// aren't forwarded, nor a user's drag, which MOVESIZEEND handles.
+static bool HasUnrecordedAppResize(HWND hwnd) {
+  const auto owners = g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) {
+    return (record.state == ManageState::Floating || record.pinned) && !record.pendingFloatingPlacement;
+  });
+  RECT current{};
+  if (owners.size() != 1 || Gestures::IsMoveSizeGestureInProgress(hwnd) ||
+      !Platform::Windows::GetWindowFrameRect(hwnd, &current) || Platform::Windows::IsSuspendedOrCloaked(hwnd)) {
+    return false;
+  }
+  return !g_workspaces.OwnersWhereRecord(hwnd, [&](const WindowRecord& record) {
+    if (!IsRectEmpty(&record.lastObservedRect)) return !SharedGeometry::SameSize(record.lastObservedRect, current);
+    return !record.appFrame || !SharedGeometry::SameSize(record.appFrame->frame, current);
+  }).empty();
+}
+
 // LOCATIONCHANGE fires constantly, so only forward the ones the WM thread needs.
 // For tiled windows, expected placement echoes are cheap no-ops there, while
 // unexpected drift opens a bounded conformance lease.
@@ -204,10 +222,17 @@ static void OnWindowLocationChanged(HWND hwnd, bool tracked) {
     return;
   }
 
+  if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) {
+        return record.state == ManageState::Suspended;
+      }).empty()) {
+    CompanionSnapshot::NotifySuspendedFrameChanged();
+  }
   const bool stateOrLeaseNeedsObservation =
       g_wm.HasPendingOverflow(hwnd) || g_workspaces.IsSuspendedMaximized(hwnd) ||
       Placement::HasActiveConformanceLease(hwnd) || g_workspaces.IsTiled(hwnd);
-  if (!stateOrLeaseNeedsObservation && !HasTrackedMonitorOwnershipMismatch(hwnd)) return;
+  if (!stateOrLeaseNeedsObservation && !HasTrackedMonitorOwnershipMismatch(hwnd) && !HasUnrecordedAppResize(hwnd)) {
+    return;
+  }
   QueueWindowEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd);
 }
 

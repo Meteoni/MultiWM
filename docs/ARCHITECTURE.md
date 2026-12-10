@@ -102,7 +102,8 @@ first (`SharedGeometry::WithSystemMinimumFloor`). Both were measured on Windows 
 
 Layout and hold decisions flow from MultiWM to the companion. Between messages, the WM thread
 (`CompanionSnapshot::PublishIfChanged`) checks repository revision, mode, desktop,
-display changes and effective overflow routing. Changed inputs rebuild a snapshot;
+display changes, suspended windows' frame changes and effective overflow routing.
+Changed inputs rebuild a snapshot;
 changed contents are written with a seqlock. Unchanged contents skip the write.
 There is no polling or request back to MultiWM. A named liveness event distinguishes
 a running writer from a section kept alive only by readers.
@@ -175,7 +176,9 @@ admission. Suspended arrivals reserve that position with Suspend; hidden members
 therefore honour After focused rather than silently appending. Once restored,
 they share the destination's published admission tile, without an additional
 layout plan for each inactive window or destination. Arrival prediction keeps the
-record's treatment and does not rerun opening rules. Floating destinations and
+record's treatment and does not rerun opening rules. On a Floating-layout
+destination the companion works out the arrival's floating frame from the
+window's tracked entry (its remembered frame), again without a plan per window;
 destinations without a tiled hint pass through. Constraint fitting remains best
 effort, and the published active desktop is assumed to be the destination; an
 app/shell desktop switch during showing can still require later correction.
@@ -193,8 +196,10 @@ MultiWM's constrained solver can subsequently choose another slot or float it.
 Explicit show/placement calls and default `SC_RESTORE` handling are covered.
 Real taskbar tests reached `DefWindowProcW(SC_RESTORE)` on the owning thread while
 still minimized. This establishes an interception point for those tested apps;
-it does not prove every application uses default handling. Restore-to-maximized,
-Floating workspaces, unsupported thread contexts and unavailable hints pass through.
+it does not prove every application uses default handling. A Floating-layout
+restore uses its published floating frame; one at the app's size is left to
+MultiWM. Restore-to-maximized, unsupported thread contexts and unavailable hints
+pass through.
 
 Local overflow-float hints cover definite capacity overflow and a minimum larger
 than the work area when the window will float in place. A BSP arrival that fits
@@ -203,15 +208,17 @@ exist than fit in the snapshot, the companion gives no hint instead.
 General routed-overflow destinations and full geometry-based admission prediction
 remain deferred (see [the plan](VFX_COMPANION_PLAN.md)).
 
-ABI 10.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
+ABI 11.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
 are 16 workspaces, 2048 tracked HWNDs, 128 restore hints and 32 KiB of encoded rules.
 Encoded rules carry their match groups and events.
 The reader caches the body by generation and writer PID and decodes rules only
-when their bytes change. ABI 10 uses 96-byte tracked entries with MultiWM's hold
-target, deadline and size policy, plus whether queued rule actions can change
-the restored slot. It uses 32-byte restore
-entries, and adds each workspace's BSP arrival tiles (up to 16 tiles of up to 16
-splits, 6552 bytes per workspace); its fixed snapshot section is 339528 bytes. Ownership publication walks
+when their bytes change. ABI 11 uses 120-byte tracked entries with MultiWM's hold
+target, deadline and size policy, whether queued rule actions can change
+the restored slot, and what a floating arrival needs. It uses 64-byte restore
+entries (a tile or floating frame, an Always Float frame and the rule outcomes
+they were planned with) and 92-byte workspace entries (with the Make master
+tile), and adds each workspace's BSP arrival tiles (up to 16 tiles of up to 16
+splits, 6552 bytes per workspace); its fixed snapshot section is 393096 bytes. Ownership publication walks
 repository metadata and validates cached borders, without planning inactive
 workspaces. The larger body is copied only on generation/writer changes.
 A major-version mismatch gives no hint; both mods must be updated together.

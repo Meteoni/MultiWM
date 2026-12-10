@@ -27,13 +27,13 @@ namespace CompanionAbi {
 
 // The section exists while MultiWM or any reader holds a handle, so it outlives a
 // MultiWM restart; a restarted MultiWM reopens it and rewrites the header.
-inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v10";
+inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v11";
 // Held open by MultiWM only. Readers probe it to tell a live MultiWM from a
 // section that only their own handles keep alive.
-inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v10";
+inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v11";
 
 inline constexpr uint32_t kMagic = 0x5343574D;  // "MWCS"
-inline constexpr uint16_t kAbiMajor = 10;
+inline constexpr uint16_t kAbiMajor = 11;
 inline constexpr uint16_t kAbiMinor = 0;
 
 inline constexpr uint32_t kMaxWorkspaces = 16;
@@ -80,6 +80,12 @@ struct WorkspaceHint {
   // Tiled layouts: the next new window will float regardless of its size,
   // because the limit is reached or even a minimal window cannot fit.
   uint8_t newWindowFloats;
+  // Valid when hasMasterFrame: the tile of a new window that a Make master
+  // rule promotes. Its Discovered actions run before its first arrangement, so
+  // this is its first tile: tiledFrame when the promotion changes nothing.
+  uint8_t hasMasterFrame;
+  uint8_t reserved0[3];
+  RECT masterFrame;
 };
 
 enum class WindowTreatment : uint32_t {
@@ -108,18 +114,54 @@ struct TrackedWindowHint {
   uint32_t holdAppSize;  // 1 when the lease keeps the app's size centered.
   uint32_t restorePendingRules;  // Queued actions can change the first restored frame.
   RECT leaseFrame;  // Visible frame, or the frame whose center the lease holds.
+  // What placing a tiled window that arrives on a Floating-layout workspace
+  // needs (Reconcile::MigrateManagedWindow). Like the tiled arrival tile, the
+  // companion works the frame out itself: a passive restore of this frame.
+  RECT floatingFrame;    // Its remembered floating frame, captured at floatingDpi.
+  uint32_t floatingDpi;  // 0: no remembered frame.
+  uint8_t floatingArrival;  // 1 when MultiWM places it as it arrives; else it stays where it is.
+  uint8_t canResize;
+  uint8_t hasAppFrame;   // MultiWM knows the app's own size for it.
+  uint8_t reserved0;
 };
 
-// A suspended member of a published workspace, and its planned restore tile.
+// How a RestoreWindowHint frame is applied.
+enum class RestoreFrameKind : uint32_t {
+  Tile,             // A tile: the companion fits it to the window's live limits as MultiWM does.
+  Floating,         // A floating frame, already fitted to the window's cached limits.
+  FloatingAppSize,  // Only moved: the app's size, centred where this frame is centred.
+};
+
+// A window MultiWM will place when it is shown or restored on a published
+// workspace (`workspaceIndex`), and where. MultiWM runs its own operation on a
+// copy of the workspace, planned with the window's cached size limits:
+//  - a suspended member's Restore: its tile, or in the Floating layout its
+//    floating frame;
+//  - a floating window's waiting floating placement.
+// No floating frame for a window that can't resize.
 struct RestoreWindowHint {
   uint32_t hwnd;
   uint32_t processId;
   uint32_t workspaceIndex;
   uint32_t hasFrame;  // 1 when `frame` is valid.
-  // The window's tile once restored: MultiWM's own Restore on a copy of the
-  // workspace, planned with the window's cached size limits. Absent when that
-  // plan is unsatisfiable (MultiWM would then move or float the window).
+  // Absent when the plan is unsatisfiable (MultiWM would then move or float
+  // the window) or depends on something MultiWM can't know before the show.
   RECT frame;
+  RestoreFrameKind frameKind;
+  // A suspended member's floating frame if an Always Float rule matches it by
+  // the time it is restored: MultiWM floats it then instead of restoring its
+  // tile. 1 when `alwaysFloatFrame` is valid; zero also when MultiWM would
+  // leave the window where it is.
+  uint32_t hasAlwaysFloatFrame;
+  RECT alwaysFloatFrame;
+  RestoreFrameKind alwaysFloatKind;  // Floating or FloatingAppSize.
+  // The rule outcomes the floating frames were planned with, read from the
+  // window's title when published. A title change doesn't republish, so the
+  // companion matches them again at the show and gives no hint if they differ:
+  // the matching Floating Size rule (RuleOrdinal) and whether a rule floats it.
+  uint16_t sizeRule;
+  uint8_t startsFloating;
+  uint8_t reserved0;
 };
 
 // One tile a BSP arrival may get, for a window whose size limits MultiWM
@@ -219,13 +261,18 @@ struct SnapshotSection {
 };
 
 static_assert(kMaxWorkspaces <= 16, "Workspace masks use 16 bits");
-static_assert(sizeof(WorkspaceHint) == 72, "WorkspaceHint layout");
-static_assert(sizeof(TrackedWindowHint) == 96, "TrackedWindowHint layout");
+static_assert(sizeof(WorkspaceHint) == 92, "WorkspaceHint layout");
+static_assert(offsetof(WorkspaceHint, masterFrame) == 76, "WorkspaceHint master frame");
 static_assert(offsetof(TrackedWindowHint, frameMargins) == 44, "TrackedWindowHint margins");
 static_assert(offsetof(TrackedWindowHint, leaseUntilTick) == 64, "TrackedWindowHint lease");
 static_assert(offsetof(TrackedWindowHint, holdAppSize) == 72, "TrackedWindowHint app size");
 static_assert(offsetof(TrackedWindowHint, leaseFrame) == 80, "TrackedWindowHint frame");
-static_assert(sizeof(RestoreWindowHint) == 32, "RestoreWindowHint layout");
+static_assert(sizeof(TrackedWindowHint) == 120, "TrackedWindowHint layout");
+static_assert(offsetof(TrackedWindowHint, floatingFrame) == 96, "TrackedWindowHint floating frame");
+static_assert(offsetof(TrackedWindowHint, floatingArrival) == 116, "TrackedWindowHint floating arrival");
+static_assert(sizeof(RestoreWindowHint) == 64, "RestoreWindowHint layout");
+static_assert(offsetof(RestoreWindowHint, alwaysFloatFrame) == 40, "RestoreWindowHint Always Float frame");
+static_assert(offsetof(RestoreWindowHint, sizeRule) == 60, "RestoreWindowHint rule outcomes");
 static_assert(sizeof(BspArrivalTile) == 24 + sizeof(SharedSplits::BspPathSplit) * kMaxBspPathSplits, "BspArrivalTile layout");
 static_assert(offsetof(BspArrivalTiles, tiles) == 24, "BspArrivalTiles layout");
 static_assert(sizeof(BspArrivalTiles) == 24 + sizeof(BspArrivalTile) * kMaxBspArrivalTiles, "BspArrivalTiles layout");
@@ -338,6 +385,21 @@ struct SnapshotRule {
 template <class Rule>
 bool IsRuleUsefulToCompanion(const Rule& rule) {
   return RuleCommandInfo(rule.treatment).affectsFirstFrame;
+}
+
+// `rule`'s position, from 1, among the rules of its treatment in `rules`; 0 for
+// none. The same in both mods: the companion gets every rule of a treatment it
+// needs, in MultiWM's order (SerializeRules).
+template <class Rule>
+uint16_t RuleOrdinal(const std::vector<Rule>& rules, const Rule* rule) {
+  if (!rule) return 0;
+  uint16_t ordinal = 0;
+  for (const Rule& candidate : rules) {
+    if (candidate.treatment != rule->treatment) continue;
+    ++ordinal;
+    if (&candidate == rule) return ordinal;
+  }
+  return 0;
 }
 
 namespace Detail {

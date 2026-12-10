@@ -471,6 +471,23 @@ static void AddUniqueWorkspaceKey(
   }
 }
 
+// Whether a window moving into a Floating-layout workspace from one in
+// `sourceLayout` is placed there (`record` as it was at its source): one
+// tiled, or still at a tile's size. A floating window, or one at its own frame
+// in the Floating layout, stays where it is.
+static bool ArrivalNeedsFloatingFrame(TileLayout sourceLayout, const WindowRecord& record) {
+  return (sourceLayout != TileLayout::Floating || record.sizeOrigin == Model::SizeOrigin::Tile) &&
+         record.state != ManageState::Floating;
+}
+
+// Whether `record`, a window of `workspace` an Always Float rule now floats, is
+// centred (RuleFloatedCenter): one floated out of a tiled layout, or out of a
+// tile's size. In the Floating layout one at its own frame stays there.
+static bool AlwaysFloatNeedsFloatingFrame(const Workspace& workspace, const WindowRecord& record) {
+  return record.state != ManageState::Floating &&
+         (workspace.Layout() != TileLayout::Floating || record.sizeOrigin == Model::SizeOrigin::Tile);
+}
+
 // Transfers one managed record between repositories while allowing Workspace to
 // rebase its layout-specific logical slot/weight at the destination.
 static bool MigrateManagedWindow(
@@ -484,8 +501,7 @@ static bool MigrateManagedWindow(
 
   WindowRecord record;
   if (!source.ExtractForMigration(hwnd, &record)) return false;
-  const ManageState sourceState = record.state;
-  const bool stillHasTileSize = record.sizeOrigin == Model::SizeOrigin::Tile;
+  const bool needsFloatingFrame = ArrivalNeedsFloatingFrame(sourceLayout, record);
   g_workspaces.Save(sourceKey, source);
 
   Workspace target;
@@ -502,9 +518,7 @@ static bool MigrateManagedWindow(
   target.AdmitMigrated(std::move(record), insertionAnchor);
   if (wasFocused) target.RememberFocusedWindow(hwnd);
 
-  if ((sourceLayout != TileLayout::Floating || stillHasTileSize) &&
-      sourceState != ManageState::Floating &&
-      target.Layout() == TileLayout::Floating) {
+  if (needsFloatingFrame && target.Layout() == TileLayout::Floating) {
     const MoveSizeGesture gesture = Gestures::PeekMoveSizeGesture(hwnd);
     Placement::FloatingPlacementHint hint = Placement::MakeFloatingPlacementHintFromGesture(gesture);
     // Automatic migration owns passive geometry. Manual cross-desktop moves
@@ -836,8 +850,7 @@ static void ReconcileKnownWindow(
             }),
         [&](const DesktopMonitorKey&, Workspace& workspace) {
           const WindowRecord* record = workspace.Find(hwnd);
-          const bool needsFloatingFrame = record && record->state != ManageState::Floating &&
-              (workspace.Layout() != TileLayout::Floating || record->sizeOrigin == Model::SizeOrigin::Tile);
+          const bool needsFloatingFrame = record && AlwaysFloatNeedsFloatingFrame(workspace, *record);
           if (!workspace.EnforceAlwaysFloating(hwnd)) return false;
           if (needsFloatingFrame) {
             workspace.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::RuleFloatedCenter});
