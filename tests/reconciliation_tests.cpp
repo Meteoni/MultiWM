@@ -6717,9 +6717,9 @@ static void RunDiagnosticReportShapeTest() {
   }
   // Includes the adaptive split settings measured from saved dividers, and the
   // recent events of the test before it (RunConformanceLocationTests), and
-  // the border colors line ("off" here).
+  // the border colors line ("off" here), and the auto-hidden taskbar line ("off").
   // Intentional report format changes must update this value.
-  if (digest != 0x3e26067b4a86672full) {
+  if (digest != 0x159c44787cf36296ull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }

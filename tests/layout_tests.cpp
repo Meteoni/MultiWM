@@ -3051,8 +3051,60 @@ static void RunNearestInDirectionTests() {
   std::printf("Passed %d nearest-in-direction checks.\n", checks);
 }
 
+static void RunAutoHideTaskbarSpaceTests() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  const RECT monitor{0, 0, 3072, 1920};
+  auto clip = [](std::initializer_list<RECT> bars, const RECT& monitorRect, RECT work, bool onAnyMonitor = true) {
+    for (const RECT& bar : bars) Platform::Monitors::ClipAutoHideBar(bar, monitorRect, onAnyMonitor, &work);
+    return work;
+  };
+  auto is = [](const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; };
+  check(is(clip({{0, 1820, 3072, 1920}}, monitor, monitor), {0, 0, 3072, 1820}),
+        "a bottom bar is clipped off the bottom");
+  check(is(clip({{0, 0, 3072, 100}}, monitor, monitor), {0, 100, 3072, 1920}), "a top bar is clipped off the top");
+  check(is(clip({{0, 0, 96, 1920}}, monitor, monitor), {96, 0, 3072, 1920}), "a left bar is clipped off the left");
+  // Seen live: Explorer listed a bar moved to the right under the bottom edge too.
+  check(is(clip({{2976, 0, 3072, 1920}, {2976, 0, 3072, 1920}}, monitor, monitor), {0, 0, 2976, 1920}),
+        "a right bar is clipped once, off the right, whatever edges it is listed under");
+  check(is(clip({{0, 1820, 3072, 1920}}, monitor, {0, 0, 3072, 1820}), {0, 0, 3072, 1820}),
+        "a work area that already leaves room for the bar is not cut again");
+  check(is(clip({{0, 1820, 3072, 1920}}, monitor, {0, 60, 3072, 1920}), {0, 60, 3072, 1820}),
+        "room Windows keeps for other bars stays");
+  check(is(clip({{1000, 1780, 2000, 1880}}, monitor, monitor), {0, 0, 3072, 1780}),
+        "a floating bar is clipped with the gap below it");
+  check(is(clip({{0, 1916, 3072, 2016}}, monitor, monitor), {0, 0, 3072, 1820}),
+        "a bar slid off screen still takes its full height");
+  const RECT second{3072, 0, 5632, 1440};
+  check(is(clip({{5536, 0, 5632, 1440}}, second, second), {3072, 0, 5536, 1440}),
+        "edges are found on a monitor away from the origin");
+  check(is(clip({{0, 0, 3072, 1500}}, monitor, monitor), {0, 960, 3072, 1920}),
+        "a bar never takes more than half the monitor");
+  check(is(clip({{0, 0, 0, 0}}, monitor, monitor), monitor), "an empty bar takes nothing");
+  // Seen live: Explorer gives the same bar for any monitor rectangle asked about.
+  check(is(clip({{2976, 0, 3072, 1920}}, second, second), second),
+        "a bar on the monitor next door, touching this one's edge, takes nothing here");
+  check(is(clip({{0, 1820, 3072, 1920}}, second, second), second), "a bar on another monitor takes nothing");
+  // Taskbar mods hide a bar by moving its window wholly past the edge.
+  check(is(clip({{0, 1920, 3072, 2020}}, monitor, monitor, false), {0, 0, 3072, 1820}),
+        "a bar slid wholly off screen takes its height at the edge it lies past");
+  check(is(clip({{3072, 0, 3168, 1920}}, monitor, monitor, false), {0, 0, 2976, 1920}),
+        "a right bar slid wholly off screen takes its width at the right");
+  check(is(clip({{0, 1920, 3072, 2020}}, monitor, monitor, true), monitor),
+        "a bar past the edge but on another monitor belongs to that monitor");
+  check(is(clip({{0, 2400, 3072, 2500}}, monitor, monitor, false), monitor),
+        "a bar further than its thickness past the edge takes nothing");
+  check(is(clip({{0, 1440, 2560, 1540}}, second, second, false), second),
+        "a bar past another monitor's edge, not along this one, takes nothing");
+  std::printf("Passed %d auto-hidden taskbar space checks.\n", checks);
+}
+
 int main() {
   RunNearestInDirectionTests();
+  RunAutoHideTaskbarSpaceTests();
   RunOverlayGeometryTests();
   RunRememberedGeometryTests();
   RunBspLayoutTests();

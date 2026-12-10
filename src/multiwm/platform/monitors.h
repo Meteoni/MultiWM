@@ -5,6 +5,7 @@ namespace Platform::Monitors {
 
 static void ClearMonitorIdentityCache() {
   g_monitorIdentityCache.clear();
+  g_taskbarClips.clear();
 }
 
 static bool IsLiveMonitorHandle(HMONITOR monitor) {
@@ -109,12 +110,114 @@ struct WorkspaceMetrics {
   LONG gap = 0;
 };
 
+// Moves in the edge of `workArea` that a taskbar shows at, so tiles stay clear
+// of it when it slides out. The bar's window, seen where it is now, decides
+// everything:
+// - its edge is the monitor edge that needs the smallest cut to clear it, so a
+//   bar floating off the edge, or on an edge a taskbar mod moved it to, counts
+//   once, at the edge it shows at;
+// - the cut reaches the bar's inner side, but is never less than its thickness,
+//   for a bar that hides by sliding off screen (taskbar mods move it, leaving
+//   a sliver or nothing);
+// - the work area only shrinks, so a taskbar that doesn't auto-hide, which
+//   Windows already keeps out of the work area, changes nothing;
+// - no cut is more than half the monitor;
+// - a bar counts on the monitor it overlaps. One slid wholly off screen
+//   (`onAnyMonitor` false) counts on the monitor it lies just past: the
+//   monitor a hidden bar is mostly on is the wrong one to ask.
+static void ClipAutoHideBar(const RECT& barRect, const RECT& monitorRect, bool onAnyMonitor, RECT* workArea) {
+  const LONG width = barRect.right - barRect.left;
+  const LONG height = barRect.bottom - barRect.top;
+  if (width <= 0 || height <= 0) return;
+  const LONG monitorWidth = monitorRect.right - monitorRect.left;
+  const LONG monitorHeight = monitorRect.bottom - monitorRect.top;
+  const LONG cuts[] = {barRect.right - monitorRect.left, barRect.bottom - monitorRect.top,
+                       monitorRect.right - barRect.left, monitorRect.bottom - barRect.top};
+  const auto edge = std::min_element(std::begin(cuts), std::end(cuts)) - std::begin(cuts);
+  const bool vertical = edge == 0 || edge == 2;
+  const LONG thickness = vertical ? width : height;
+  RECT onMonitor{};
+  if (!IntersectRect(&onMonitor, &barRect, &monitorRect)) {
+    // Off this monitor: only a bar on no monitor, lying along this edge
+    // within its thickness, counts.
+    const bool alongEdge = vertical
+        ? std::min(barRect.bottom, monitorRect.bottom) > std::max(barRect.top, monitorRect.top)
+        : std::min(barRect.right, monitorRect.right) > std::max(barRect.left, monitorRect.left);
+    if (onAnyMonitor || !alongEdge || cuts[edge] < -thickness) return;
+  }
+  const LONG cut = std::min(std::max(cuts[edge], thickness), (vertical ? monitorWidth : monitorHeight) / 2);
+  switch (edge) {
+    case 0: workArea->left = std::max(workArea->left, monitorRect.left + cut); break;
+    case 1: workArea->top = std::max(workArea->top, monitorRect.top + cut); break;
+    case 2: workArea->right = std::min(workArea->right, monitorRect.right - cut); break;
+    default: workArea->bottom = std::min(workArea->bottom, monitorRect.bottom - cut); break;
+  }
+}
+
+// The main taskbar's window class, and each other monitor's.
+inline constexpr const wchar_t* kTaskbarClasses[] = {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
+
+static bool IsTaskbarWindow(HWND hwnd) {
+  wchar_t className[32];
+  if (!hwnd || !GetClassNameW(hwnd, className, ARRAYSIZE(className))) return false;
+  return std::ranges::any_of(kTaskbarClasses, [&](const wchar_t* name) { return wcscmp(className, name) == 0; });
+}
+
+// Clips the taskbars on this monitor out of `workArea` (ClipAutoHideBar). They
+// are found by class, as Explorer's answers about auto-hidden bars can be
+// wrong (the same bar for any monitor and edge), stale, or empty, and asking
+// runs a nested message loop on this thread. A bar hidden from view (cloaked,
+// as "Disable taskbar per monitor" does) never shows, so it is skipped.
+static void ClipAutoHideTaskbars(const RECT& monitorRect, RECT* workArea) {
+  for (const wchar_t* taskbarClass : kTaskbarClasses) {
+    for (HWND bar = nullptr; (bar = FindWindowExW(nullptr, bar, taskbarClass, nullptr)) != nullptr;) {
+      DWORD cloaked = 0;
+      RECT barRect{};
+      if (!IsWindowVisible(bar) ||
+          (SUCCEEDED(DwmGetWindowAttribute(bar, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) ||
+          !GetWindowRect(bar, &barRect)) {
+        continue;
+      }
+      const bool onAnyMonitor = MonitorFromRect(&barRect, MONITOR_DEFAULTTONULL) != nullptr;
+      ClipAutoHideBar(barRect, monitorRect, onAnyMonitor, workArea);
+    }
+  }
+}
+
+// The area each monitor was last tiled in, after taskbars were clipped from
+// it, so that a taskbar change can tell whether it moved (TaskbarClipsChanged).
+static void RememberTaskbarClip(HMONITOR monitor, const RECT& workArea) {
+  const auto known = std::ranges::find(g_taskbarClips, monitor, &TaskbarClip::monitor);
+  if (known != g_taskbarClips.end()) {
+    known->workArea = workArea;
+  } else {
+    g_taskbarClips.push_back({monitor, workArea});
+  }
+}
+
+// True when a taskbar change moved the area any monitor is tiled in. A bar
+// sliding out and back keeps the same area, so only a move or resize counts.
+static bool TaskbarClipsChanged() {
+  for (const TaskbarClip& clip : g_taskbarClips) {
+    MONITORINFO monitorInfo{sizeof(monitorInfo)};
+    if (!GetMonitorInfoW(clip.monitor, &monitorInfo)) return true;
+    RECT workArea = monitorInfo.rcWork;
+    ClipAutoHideTaskbars(monitorInfo.rcMonitor, &workArea);
+    if (!EqualRect(&workArea, &clip.workArea)) return true;
+  }
+  return false;
+}
+
 static bool GetWorkspaceMetrics(HMONITOR monitor, WorkspaceMetrics* out) {
   if (!monitor || !out) return false;
 
   MONITORINFO monitorInfo{sizeof(monitorInfo)};
   if (!GetMonitorInfoW(monitor, &monitorInfo)) return false;
-  const RECT& monitorWork = monitorInfo.rcWork;
+  RECT monitorWork = monitorInfo.rcWork;
+  if (g_settings.autoHideTaskbarSpace) {
+    ClipAutoHideTaskbars(monitorInfo.rcMonitor, &monitorWork);
+    RememberTaskbarClip(monitor, monitorWork);
+  }
 
   const UINT dpi = GetMonitorEffectiveDpi(monitor);
   const WorkspaceInsets insets{

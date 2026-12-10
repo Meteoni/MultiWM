@@ -651,6 +651,18 @@ struct MonitorIdentityCacheEntry {
 // generation. DPI and work-area observations deliberately aren't cached here.
 static std::vector<MonitorIdentityCacheEntry> g_monitorIdentityCache;
 
+// The area each monitor was last tiled in, after taskbars were clipped from it,
+// while Leave Room for Auto-hidden Taskbar is on (RememberTaskbarClip). Cleared
+// with the identity cache.
+struct TaskbarClip {
+  HMONITOR monitor = nullptr;
+  RECT workArea{};
+};
+static std::vector<TaskbarClip> g_taskbarClips;
+// A taskbar change is queued to the WM thread and not yet handled
+// (WindowEvents::OnTaskbarEvent).
+static bool g_taskbarChangeQueued = false;
+
 } // namespace Platform::Monitors
 
 // The one repository of workspace state. WM thread only.

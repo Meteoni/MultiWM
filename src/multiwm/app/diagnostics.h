@@ -1201,6 +1201,7 @@ static void DumpConfigurationSnapshot(ReportBuilder& report) {
       g_settings.gapDip, g_settings.insetsDip.left, g_settings.insetsDip.top,
       g_settings.insetsDip.right, g_settings.insetsDip.bottom,
       g_settings.floatingDefaultSizeDip.width, g_settings.floatingDefaultSizeDip.height);
+  report.Line(L"Leave room for auto-hidden taskbar: %ls", g_settings.autoHideTaskbarSpace ? L"on" : L"off");
   report.Line(L"Master percent: %ld", g_settings.masterPercent);
   report.Line(L"Adaptive Split Depth: %zu", g_settings.adaptiveDwindleSlots);
   report.Line(L"Adaptive Split Percentage: %ld points from each saved divider", g_settings.adaptiveDwindlePercentage);

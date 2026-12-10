@@ -103,6 +103,23 @@ static void OnTaskSwitcherCloak(DWORD event, HWND hwnd) {
   }
 }
 
+// A taskbar moving or resizing can move the area tiles keep clear of it, and
+// one showing, hiding or cloaking can add or remove it. Its slides fire these
+// too, so one check at a time is queued, and the WM thread lays out again only
+// when an area moved (Platform::Monitors::TaskbarClipsChanged).
+static void OnTaskbarEvent(DWORD event, HWND hwnd) {
+  if (!g_settings.autoHideTaskbarSpace || Platform::Monitors::g_taskbarChangeQueued) return;
+  if (event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_HIDE &&
+      event != EVENT_OBJECT_CLOAKED && event != EVENT_OBJECT_UNCLOAKED) {
+    return;
+  }
+  if (!Platform::Monitors::IsTaskbarWindow(hwnd)) return;
+  const DWORD threadId = g_wm.threadId.load(std::memory_order_acquire);
+  if (threadId && PostThreadMessageW(threadId, WM_APP_TASKBAR_CHANGED, 0, 0)) {
+    Platform::Monitors::g_taskbarChangeQueued = true;
+  }
+}
+
 // A Drag Moves Its Owner rule lets a custom title bar or helper window stand in for
 // its managed root owner during a move/resize. Returns the HWND the gesture
 // should be attributed to. Other events always keep their exact HWND.
@@ -291,6 +308,7 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
   }
   OnFocusedWindowGone(event, hwnd);  // Any window, managed or not.
   OnTaskSwitcherCloak(event, hwnd);
+  OnTaskbarEvent(event, hwnd);
 
   hwnd = ResolveMoveSizeTarget(event, hwnd);
   const bool tracked = Platform::Windows::IsWindowTrackedInAnyState(hwnd);

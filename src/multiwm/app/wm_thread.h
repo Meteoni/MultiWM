@@ -403,6 +403,14 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
       ObserveForegroundChange();
       return WmMessageDisposition::Handled;
 
+    case WM_APP_TASKBAR_CHANGED:
+      Platform::Monitors::g_taskbarChangeQueued = false;
+      if (Platform::Monitors::TaskbarClipsChanged()) {
+        Diagnostics::RecordEvent(L"a taskbar moved the area tiles keep clear of it");
+        RuntimeLifecycle::NotifyDisplayTopologyChanged();
+      }
+      return WmMessageDisposition::Handled;
+
     case WM_APP_FOREGROUND_CHANGED: {
       const HWND reported = reinterpret_cast<HWND>(msg.wParam);
       ObserveForegroundChange();
@@ -614,6 +622,7 @@ static void CleanupWmThread() {
   Placement::DiscardAllPendingProofs();
   Gestures::ClearAllMoveSizeSamples();
   Platform::Monitors::ClearMonitorIdentityCache();
+  Platform::Monitors::g_taskbarChangeQueued = false;
   InterlockedExchange(&g_vd.changeQueued, 0);
   InterlockedExchange(&g_vd.viewChangeQueued, 0);
 }

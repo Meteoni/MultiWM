@@ -216,6 +216,8 @@ If another program already uses one of these shortcuts, a toast names it.
   - WorkspaceInsets: "6, 6, 6, 6"
     $name: Insets (DPI-scaled pixels)
     $description: Space at the left, top, right and bottom edges (0-500 each).
+  - AutoHideTaskbarSpace: false
+    $name: Also Leave Room for Auto-hidden Taskbar
   - MasterPercent: 50
     $name: Master Size (%)
     #! $min: 1

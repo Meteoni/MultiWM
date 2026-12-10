@@ -967,6 +967,7 @@ void LoadSettings() {
     Wh_Log(L"Invalid WorkspaceInsets setting; using 6, 6, 6, 6");
     NoteSettingProblem(L"Insets need four values from 0 to 500; using 6, 6, 6, 6");
   }
+  g_settings.autoHideTaskbarSpace = Wh_GetIntSetting(L"workspace.AutoHideTaskbarSpace") != 0;
   g_settings.gapDip = ReadBoundedIntSetting(L"workspace.TileGap", L"Window Gap", 0, 100, 6);
   auto floatingSize = StringSetting::make(L"windowBehavior.FloatingDefaultSize");
   if (!ParseFloatingDefaultSizeSetting(floatingSize.get(), &g_settings.floatingDefaultSizeDip)) {
