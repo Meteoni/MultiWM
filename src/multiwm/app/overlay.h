@@ -332,7 +332,11 @@ static LRESULT CALLBACK OverlayWindowProc(HWND hwnd, UINT message, WPARAM wparam
     return 0;
   }
   if (host && message == WM_PAINT) {
-    ValidateRect(hwnd, nullptr);
+    // Not ValidateRect: a host created hidden (WarmMonitorHost) and never shown
+    // would get WM_PAINT again at once, forever, and spin its thread.
+    PAINTSTRUCT paint{};
+    BeginPaint(hwnd, &paint);
+    EndPaint(hwnd, &paint);
     return 0;
   }
   if (message == WM_TIMER && wparam == kFadeTimer) {

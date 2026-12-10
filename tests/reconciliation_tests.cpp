@@ -3397,6 +3397,26 @@ static void RunBspDragTests() {
         "showing a hidden host raises it above later topmost windows");
   if (laterTopmost) DestroyWindow(laterTopmost);
 
+  // A host created hidden, as WarmMonitorHost makes one, is painted once, not
+  // over and over until it is first shown.
+  {
+    Overlay::MonitorHost warm;
+    const HWND warmWindow = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED |
+                                                WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+                                            Overlay::kOverlayClassName, L"", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr,
+                                            GetModuleHandleW(nullptr), &warm);
+    int paints = 0;
+    MSG paint{};
+    if (warmWindow && SetLayeredWindowAttributes(warmWindow, 0, 255, LWA_ALPHA)) {
+      while (paints < 100 && PeekMessageW(&paint, warmWindow, WM_PAINT, WM_PAINT, PM_REMOVE)) {
+        ++paints;
+        Overlay::HandleOverlayMessage(paint);
+      }
+    }
+    check(warmWindow && paints <= 1, "a host created hidden doesn't keep asking to be painted");
+    if (warmWindow) DestroyWindow(warmWindow);
+  }
+
   // A monitor that disappeared gives up its host window and surface.
   {
     const auto goneMonitor = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x7ffe));
