@@ -661,8 +661,10 @@ void Workspace::SyncBspTree() {
     const WindowRecord* record = Find(leaf);
     if (!record || !KeepsBspLeaf(*record)) bspTree_.Remove(leaf);  // Its sibling takes its space.
   }
-  // Windows that got here without an arrival (a layout switch, a repair) fill
-  // the largest leaves in turn, which lays a fresh tree out evenly.
+  // Windows that got here without an arrival (a repair, Tile Workspace's
+  // rebuild, a layout switch back to a remembered tree) fill the largest leaves
+  // in turn, which lays a fresh tree out evenly. A switch to a fresh tree has
+  // given them leaves already (LayOutFreshBspTreeInOrder).
   for (HWND hwnd : windows_) InsertBspLeaf(hwnd, false);
   std::vector<std::pair<size_t, HWND>> maximized;
   for (const auto& [hwnd, record] : records_) {
@@ -673,6 +675,12 @@ void Workspace::SyncBspTree() {
   std::sort(maximized.begin(), maximized.end());
   for (const auto& entry : maximized) InsertBspLeaf(entry.second, false);
   OrderTiledByBspLeaves();
+}
+
+void Workspace::LayOutFreshBspTreeInOrder() {
+  if (!bspTree_.Empty()) return;
+  for (HWND hwnd : windows_) InsertBspLeaf(hwnd, false);
+  bspTree_.AssignLeaves(windows_);
 }
 
 void Workspace::OrderTiledByBspLeaves() {
@@ -1249,6 +1257,7 @@ void Workspace::RestoreRememberedLayoutGeometry() {
     // SyncLayoutState then drops leaves of windows that left meanwhile and adds
     // ones for windows that arrived.
     bspTree_ = KeepsSharedOrder(rememberedBsp_.order, windows_) ? rememberedBsp_.tree : BspTree{};
+    LayOutFreshBspTreeInOrder();
     return;
   }
   const RememberedGeometry* remembered = RememberedGeometryForCurrentLayout();
@@ -1626,7 +1635,8 @@ std::vector<HWND> Workspace::WindowsAwaitingFloatingPlacement() const {
 bool Workspace::EnforceAlwaysFloating(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::EnforceAlwaysFloating");
   WindowRecord* record = FindMutable(hwnd);
-  if (!record) return false;
+  // A pin keeps its rule until it is unpinned.
+  if (!record || record->pinned) return false;
 
   bool changed = !record->alwaysFloating;
   record->alwaysFloating = true;

@@ -109,8 +109,11 @@ Run the maintained regression suites with the Windhawk compiler:
 ./tests/run.ps1 -CompilerRoot 'C:/path/to/Windhawk/Compiler'
 ```
 
-Use `-Suite layout`, `-Suite reconciliation`, `-Suite companion`, or `-Suite restore` to run one suite.
+Use `-Suite layout`, `-Suite model`, `-Suite reconciliation`, `-Suite companion`, or `-Suite restore` to run one suite.
 The layout suite uses the real model/planner without native placement. The
+model suite tries every short sequence of workspace operations, breadth first,
+then long random ones (shrunk when one fails), on one workspace and on two
+desktops across two monitors; `-Deep` goes further and takes a few minutes. The
 reconciliation suite uses fake desktop COM responses and test-owned hidden
 windows. The companion suite checks show-call preservation and size limits with
 test-owned hidden windows and recorded native calls. The restore suite exercises

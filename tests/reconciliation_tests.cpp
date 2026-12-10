@@ -1,6 +1,7 @@
 #include "../src/multiwm/multiwm.cpp"
 #include <cstdio>
 #include <future>
+#include <random>
 #include <thread>
 
 // A window rule match group for the Static windows these tests create.
@@ -4184,6 +4185,164 @@ static void RunLeasedPlacementTests() {
   std::printf("Passed %u leased placement checks.\n", check.passed);
 }
 
+// Random sequences of what apps do to tiles MultiWM holds: answer, refuse,
+// ignore or adjust placements, drift, answer late, while the lease clock runs.
+// Through the production handlers. After every step: a lease never moves its
+// deadline, never holds longer than Keep Windows in Place, counts its attempts
+// up, and is gone once the timer runs after its deadline; a window leaves its
+// tile only when its lease ends with it elsewhere, and then floats. When every
+// app answers again and time passes, every tiled window is on its tile and
+// nothing holds it. MULTIWM_DEEP_CHECKS=1 runs more sequences.
+static void RunRandomLeaseTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  ScriptedWindows windows;
+  using Answer = ScriptedWindows::Answer;
+  const HWND hwnds[] = {f.hwnd, f.CreateTestWindow(nullptr)};
+  const char* deepSetting = std::getenv("MULTIWM_DEEP_CHECKS");
+  const bool deep = deepSetting && std::strcmp(deepSetting, "1") == 0;
+  const int runs = deep ? 400 : 40;
+  constexpr int kSteps = 40;
+  std::mt19937 rng(20261212);
+  auto pick = [&](int n) { return std::uniform_int_distribution<int>(0, n - 1)(rng); };
+  constexpr Answer kAnswers[] = {Answer::Normally, Answer::NotAtAll, Answer::IgnoresPlacements, Answer::Refuses,
+                                 Answer::AdjustsTo};
+  constexpr const char* kAnswerNames[] = {"answers", "doesn't answer", "ignores placements", "refuses",
+                                          "adjusts placements"};
+  std::string trace;
+  auto verify = [&](bool ok, const char* what) {
+    if (!ok) std::fprintf(stderr, "Random lease sequence:\n%s", trace.c_str());
+    check(ok, what);
+  };
+  auto tileOf = [&](HWND hwnd, RECT* tile) {
+    const Workspace workspace = f.Load();
+    return Placement::GetCurrentAuthoritativeTiledRect(f.key, workspace, hwnd, tile);
+  };
+  struct Seen {
+    uint64_t generation = 0;
+    ULONGLONG expires = 0;
+    unsigned attempts = 0;
+  };
+  size_t steps = 0;
+  for (int run = 0; run < runs; ++run) {
+    trace.clear();
+    FloatingWindowFixture::ClearLeases();
+    for (HWND hwnd : hwnds) {
+      windows[hwnd].answer = Answer::Normally;
+      windows[hwnd].adjustedFrame = {f.workArea.left + 30, f.workArea.top + 30, f.workArea.left + 330,
+                                     f.workArea.top + 230};
+      g_wm.lifecycle.answers.Forget(hwnd);
+    }
+    Workspace seeded;
+    seeded.SetLayout(TileLayout::Columns);
+    for (HWND hwnd : hwnds) {
+      seeded.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+      seeded.MarkSettled(hwnd);
+    }
+    g_workspaces.Save(f.key, seeded);
+    Placement::ArrangeWorkspace(f.key);
+    std::unordered_map<HWND, Seen> seen;
+    for (int step = 0; step < kSteps; ++step, ++steps) {
+      const int which = pick(2);
+      const HWND hwnd = hwnds[which];
+      const std::string name = "window " + std::to_string(which + 1);
+      CheckTestThreadMessages();
+      const int action = pick(6);
+      const Workspace before = f.Load();
+      switch (action) {
+        case 0: {
+          const int answer = pick(static_cast<int>(std::size(kAnswers)));
+          windows[hwnd].answer = kAnswers[answer];
+          trace += "  " + name + " now " + kAnswerNames[answer] + "\n";
+          break;
+        }
+        case 1: {
+          RECT tile{};
+          if (!tileOf(hwnd, &tile)) break;
+          const LONG dx = pick(41) - 20;
+          const LONG dw = pick(41) - 20;
+          FloatingWindowFixture::AppMove(hwnd, tile.left + dx, tile.top, Layout::RectWidth(tile) + dw,
+                                         Layout::RectHeight(tile));
+          Placement::HandleTiledWindowLocationChange(hwnd);
+          trace += "  the app moves " + name + " by " + std::to_string(dx) + " and resizes it by " +
+                   std::to_string(dw) + "\n";
+          break;
+        }
+        case 2:
+          RunLeaseRepair(hwnd);
+          trace += "  " + name + "'s lease repairs it when due\n";
+          break;
+        case 3: {
+          const ULONGLONG wait = static_cast<ULONGLONG>(pick(1500));
+          AdvanceLeaseClockTo(Placement::g_leaseClock() + wait);
+          CheckTestThreadMessages();
+          Placement::ProcessConformanceTimer();
+          trace += "  " + std::to_string(wait) + " ms pass and the lease timer runs\n";
+          verify(std::ranges::none_of(TestLeases(),
+                                      [](const auto& entry) {
+                                        return entry.second.expiresAtTickMs <= Placement::g_leaseClock();
+                                      }),
+                 "the lease timer ends every lease past its deadline");
+          break;
+        }
+        case 4:
+          Placement::ArrangeWorkspace(f.key);
+          trace += "  the workspace is arranged\n";
+          break;
+        case 5:
+          windows[hwnd].answer = Answer::Normally;
+          Placement::RetryAfterAnswer(hwnd);
+          trace += "  " + name + " answers again\n";
+          break;
+      }
+      const ULONGLONG now = Placement::g_leaseClock();
+      for (const auto& [leased, lease] : TestLeases()) {
+        Seen& last = seen[leased];
+        if (last.generation == lease.generation) {
+          verify(lease.expiresAtTickMs == last.expires, "a lease never moves its deadline");
+          verify(lease.attempts >= last.attempts, "a lease's attempts only count up");
+        }
+        verify(lease.expiresAtTickMs <= now + g_settings.conformanceLeaseMs,
+               "a lease holds no longer than Keep Windows in Place");
+        last = {lease.generation, lease.expiresAtTickMs, lease.attempts};
+      }
+      std::vector<std::wstring> errors;
+      verify(f.Load().Validate(f.key, L"random leases", &errors, false), "the workspace stays valid");
+      // A lease that ends with its window off the tile floats it
+      // (FinalizeExpiredConformanceLease); nothing else takes a tile away.
+      for (HWND each : hwnds) {
+        if (!before.IsTiled(each) || f.Load().IsTiled(each)) continue;
+        verify(action == 3 && f.Load().Find(each) && f.Load().Find(each)->state == ManageState::Floating,
+               "a window leaves its tile only by floating, when its lease ends");
+        trace += "  (window " + std::to_string(each == hwnds[0] ? 1 : 2) + " floated)\n";
+      }
+    }
+
+    // Every app answers, and time passes.
+    for (HWND hwnd : hwnds) windows[hwnd].answer = Answer::Normally;
+    for (int round = 0; round < 4; ++round) {
+      for (HWND hwnd : hwnds) Placement::RetryAfterAnswer(hwnd);
+      Placement::ArrangeWorkspace(f.key);
+      ULONGLONG last = Placement::g_leaseClock();
+      for (const auto& [leased, lease] : TestLeases()) last = std::max(last, lease.expiresAtTickMs);
+      AdvanceLeaseClockTo(last);
+      CheckTestThreadMessages();
+      Placement::ProcessConformanceTimer();
+    }
+    trace += "  every app answers, and time passes\n";
+    verify(TestLeases().empty(), "nothing holds a window once every app answers and time passes");
+    for (HWND hwnd : hwnds) {
+      RECT tile{};
+      if (!f.Load().IsTiled(hwnd)) continue;
+      verify(tileOf(hwnd, &tile) && Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), tile),
+             "every tiled window ends on its tile once every app answers");
+    }
+  }
+  for (HWND hwnd : hwnds) g_wm.lifecycle.answers.Forget(hwnd);
+  FloatingWindowFixture::ClearLeases();
+  std::printf("Passed %u random lease checks (%d sequences, %zu steps).\n", check.passed, runs, steps);
+}
+
 static void RunUnresponsivePlacementTest() {
   CheckCounter check;
   FloatingWindowFixture f(check);
@@ -7949,6 +8108,7 @@ int main() {
   RunUnresponsiveFloatingPlacementTests();
   RunAnswerRecoveryTests();
   RunExhaustivePlacementRetryTests();
+  RunRandomLeaseTests();
   RunBspDragTests();
   RunTileWorkspaceGeometryTests();
   RunTileWorkspaceToggleTests();

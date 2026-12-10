@@ -393,9 +393,9 @@ class Workspace {
   bool SwapBspSplitSides(size_t split);
   // Gives the source's space to its sibling and splits another BSP tile with it.
   bool MoveBspLeaf(HWND source, HWND target, bool allowAlternateDirection = false);
-  // Lays the BSP tree out afresh, as a switch to BSP does: every saved split is
-  // gone and the windows fill the largest leaves in their current order. False
-  // in other layouts.
+  // Lays the BSP tree out afresh: every saved split is gone and the windows fill
+  // the largest leaves in turn, each taking the second half of the one it
+  // splits, so the order can change. False in other layouts.
   bool RebuildBspTree();
   // Moves a settling window to another tiled index, shifting suspended slots so
   // every window keeps a unique position.
@@ -413,7 +413,8 @@ class Workspace {
   // Per-window floats, tiled members of the Floating layout and suspended pins
   // that wait for a floating placement.
   std::vector<HWND> WindowsAwaitingFloatingPlacement() const;
-  // Applies Always Float: marks the record and floats it if needed.
+  // Applies Always Float: marks the record and floats it if needed. A pin keeps
+  // its rule until it is unpinned: false, changing nothing.
   bool EnforceAlwaysFloating(HWND hwnd);
   // Allows tiling later while leaving the window floating where it is.
   bool ClearAlwaysFloating(HWND hwnd);
@@ -489,6 +490,8 @@ class Workspace {
   // Tiled arrivals use the same insertion as admission: after a tiled `anchor`
   // or at the end. Suspended arrivals reserve that slot; floating stays floating.
   // A tiled or suspended arrival drops any floating placement it was waiting for.
+  // Never a pin: pins stay with their workspace (Reconcile::MigrateManagedWindow
+  // refuses them), and one would arrive tiled, breaking the invariants.
   void AdmitMigrated(WindowRecord record, HWND anchor = nullptr);
   // Copies remembered floating frames from `source` for windows known here.
   void MergeRememberedFloatingGeometryFrom(const Workspace& source);
@@ -573,6 +576,8 @@ class Workspace {
       const std::vector<WorkspaceGeometryItem>& items,
       HWND preferredFirstWin = nullptr);
  private:
+  // tests/model_tests.cpp reads the whole state, to tell visited states apart.
+  friend struct WorkspaceInspector;
   // Merge observations without replacing participation/admission bookkeeping.
   WindowRecord& UpsertRecord(WindowRecord record);
   WindowRecord* FindMutable(HWND hwnd);
@@ -651,6 +656,11 @@ class Workspace {
   void SyncBspTree();
   // BSP: puts the tiled windows in their leaves' order, changing nothing else.
   void OrderTiledByBspLeaves();
+  // A switch to BSP with no tree to return to: lays one out as arrivals would
+  // fill it, evenly, then gives the leaves to the tiled windows in their order,
+  // so switching back keeps the other layout's remembered sizes. Nothing when
+  // BSP's remembered tree came back: that keeps each window's own leaf.
+  void LayOutFreshBspTreeInOrder();
   // BSP's arrival rule: when following focus, splits the most recently focused
   // tiled leaf. Otherwise splits the largest tiled leaf or becomes the root.
   // Nothing when the window already has a leaf.

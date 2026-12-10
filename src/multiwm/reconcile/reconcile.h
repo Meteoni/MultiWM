@@ -489,13 +489,15 @@ static bool AlwaysFloatNeedsFloatingFrame(const Workspace& workspace, const Wind
 }
 
 // Transfers one managed record between repositories while allowing Workspace to
-// rebase its layout-specific logical slot/weight at the destination.
+// rebase its layout-specific logical slot/weight at the destination. A pin stays
+// with its workspace (Workspace::AdmitMigrated): false, moving nothing.
 static bool MigrateManagedWindow(
     HWND hwnd, const DesktopMonitorKey& sourceKey, const DesktopMonitorKey& targetKey) {
   if (!hwnd || sourceKey == targetKey) return false;
 
   Workspace source;
   if (!g_workspaces.Load(sourceKey, &source)) return false;
+  if (const WindowRecord* record = source.Find(hwnd); record && record->pinned) return false;
   const TileLayout sourceLayout = source.Layout();
   const bool wasFocused = source.LastFocusedWindow() == hwnd;
 

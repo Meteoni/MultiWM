@@ -106,6 +106,17 @@ class BspTree {
     return true;
   }
 
+  // Puts `windows` in the leaves, in leaf order, keeping the tree's shape. False,
+  // changing nothing, unless there is one window per leaf.
+  bool AssignLeaves(const std::vector<HWND>& windows) {
+    if (Leaves().size() != windows.size()) return false;
+    size_t next = 0;
+    for (BspNode& node : nodes_) {
+      if (!IsSplit(node)) node.window = windows[next++];
+    }
+    return true;
+  }
+
   void ClearPendingDirection(HWND window = nullptr) {
     for (BspNode& node : nodes_) {
       if (!window || node.pendingDirectionWindow == window) node.pendingDirectionWindow = nullptr;

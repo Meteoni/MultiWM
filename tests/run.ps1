@@ -1,8 +1,11 @@
 param(
   [string]$CompilerRoot,
-  [ValidateSet('all', 'layout', 'reconciliation', 'companion', 'restore', 'notification')][string]$Suite = 'all'
+  [ValidateSet('all', 'layout', 'model', 'reconciliation', 'companion', 'restore', 'notification')][string]$Suite = 'all',
+  # Model checks go deeper and run longer (MULTIWM_DEEP_CHECKS).
+  [switch]$Deep
 )
 $ErrorActionPreference = 'Stop'
+$env:MULTIWM_DEEP_CHECKS = if ($Deep) { '1' } else { '0' }
 
 if (-not $CompilerRoot) {
   $compiler = Get-Command clang++.exe -ErrorAction SilentlyContinue
@@ -22,7 +25,7 @@ $isolatedRunner = Join-Path $buildDirectory 'isolated_runner.exe'
 & $compilerPath '-std=c++23' '-target' 'x86_64-w64-mingw32' '-D_WIN32_WINNT=0x0A00' `
   '-municode' '-static' (Join-Path $PSScriptRoot 'isolated_runner.cpp') '-o' $isolatedRunner
 if ($LASTEXITCODE -ne 0) { throw 'Compilation failed: isolated test runner' }
-$suites = if ($Suite -eq 'all') { @('layout', 'reconciliation', 'companion', 'restore', 'notification') } else { @($Suite) }
+$suites = if ($Suite -eq 'all') { @('layout', 'model', 'reconciliation', 'companion', 'restore', 'notification') } else { @($Suite) }
 # Every suite runs even when an earlier one fails, so one failure doesn't hide
 # the others' results; all failures are reported together at the end.
 $failures = @()
@@ -37,6 +40,8 @@ foreach ($name in $suites) {
     '-include', $apiHeader, $source, '-lole32', '-loleaut32', '-luuid', '-ldwmapi',
     '-lversion', '-lgdi32', '-ladvapi32', '-lcomctl32', '-static', '-o', $executable
   )
+  # The model checks visit hundreds of thousands of states.
+  if ($name -eq 'model') { $compilerArguments += '-O2' }
   & $compilerPath @compilerArguments
   if ($LASTEXITCODE -ne 0) {
     $failures += "compilation failed: $name"

@@ -306,8 +306,8 @@ Several memories survive changes, each with its own rule for when it goes:
 
 ## Tests
 
-`tests/run.ps1 -CompilerRoot <Windhawk Compiler>` builds layout, reconciliation,
-companion, and restore suites. The first two include `src/multiwm/multiwm.cpp` directly;
+`tests/run.ps1 -CompilerRoot <Windhawk Compiler>` builds layout, model, reconciliation,
+companion, and restore suites. The first three include `src/multiwm/multiwm.cpp` directly;
 the others include `src/companion/multiwm-companion.cpp`. They use real code with
 fake desktop COM objects, test-owned hidden windows, and recorded placement
 calls. They never move other applications' windows. Run them before every commit.

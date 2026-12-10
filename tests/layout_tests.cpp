@@ -2579,6 +2579,17 @@ static void RunBspLayoutTests() {
   reorderedAway.SetLayout(TileLayout::Bsp);
   check(!same(frames(reorderedAway, {b}), frames(dragged, {b})) && valid(reorderedAway),
         "windows reordered meanwhile get a fresh tree");
+  // A fresh tree takes the windows in their order, so the layout switched back
+  // to keeps its sizes.
+  Workspace columns;
+  columns.SetLayout(TileLayout::Columns);
+  for (HWND hwnd : {a, b, c}) admit(columns, hwnd);
+  check(columns.StepTiledSize(area, 0, 1, true, 10), "grow the middle column");
+  Workspace toBsp = columns;
+  toBsp.SetLayout(TileLayout::Bsp);
+  check(toBsp.TiledWindows() == columns.TiledWindows() && valid(toBsp), "a fresh BSP tree keeps the window order");
+  toBsp.SetLayout(TileLayout::Columns);
+  check(same(frames(toBsp, {a, b, c}), frames(columns, {a, b, c})), "switching to BSP and back keeps the column sizes");
 
   // Adaptive splits (Adaptive Split Depth) move only as far as minimums need,
   // within the adaptive range; the saved ratio stays.
