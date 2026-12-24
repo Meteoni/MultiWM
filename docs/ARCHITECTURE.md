@@ -166,6 +166,15 @@ order, weights, Dwindle ratios, master status and cached minimum/maximum sizes.
 An unsatisfiable plan has no restore frame. The guard changes the restore itself as
 it happens; nothing is prepared while a minimized window waits for restoration.
 
+Other desktops' suspended members get restore frames too, each with a short entry
+for the workspace it returns to. Windows restores a minimized window on its own
+desktop while the shell still cloaks it, and switches there only afterwards, so a
+frame published after the switch would be late. The companion reads that cloak
+(`DWM_CLOAKED_SHELL`) to tell such a restore from a window arriving on the current
+desktop. A window hidden on another desktop and shown again does arrive here, but can
+still be cloaked when the app restores it, so the guard remembers that it was shown
+while cloaked (`GuardedWindow::shownCloaked`).
+
 A known window hidden without minimizing uses the same published restore frame
 and measured borders when it is shown again. Known
 windows returning to their workspace without a usable restore hint stay untouched.
@@ -209,19 +218,21 @@ exist than fit in the snapshot, the companion gives no hint instead.
 General routed-overflow destinations and full geometry-based admission prediction
 remain deferred (see [the plan](VFX_COMPANION_PLAN.md)).
 
-ABI 11.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
-are 16 workspaces, 2048 tracked HWNDs, 128 restore hints and 32 KiB of encoded rules.
+ABI 12.0 uses fixed-width structures with layout assertions for x86 and x64. Bounds
+are 16 workspaces, 32 workspaces of other desktops, 2048 tracked HWNDs, 128 restore
+hints (the current desktop's first) and 32 KiB of encoded rules.
 Encoded rules carry their match groups and events.
 The reader caches the body by generation and writer PID and decodes rules only
-when their bytes change. ABI 11 uses 120-byte tracked entries with MultiWM's hold
+when their bytes change. ABI 12 uses 120-byte tracked entries with MultiWM's hold
 target, deadline and size policy, whether queued rule actions can change
 the restored slot, and what a floating arrival needs. It uses 64-byte restore
 entries (a tile or floating frame, an Always Float frame and the rule outcomes
-they were planned with) and 92-byte workspace entries (with the Make master
-tile), and adds each workspace's BSP arrival tiles (up to 16 tiles of up to 16
-splits, 6552 bytes per workspace); its fixed snapshot section is 393096 bytes. Ownership publication walks
-repository metadata and validates cached borders, without planning inactive
-workspaces. The larger body is copied only on generation/writer changes.
+they were planned with), 92-byte workspace entries (with the Make master
+tile), 56-byte entries for other desktops' workspaces, and each workspace's BSP
+arrival tiles (up to 16 tiles of up to 16
+splits, 6552 bytes per workspace); its fixed snapshot section is 394896 bytes. Ownership publication walks
+repository metadata and validates cached borders. Inactive workspaces are planned
+only for their restores, never for arrivals. The larger body is copied only on generation/writer changes.
 A major-version mismatch gives no hint; both mods must be updated together.
 
 Diagnostics expose ABI, section/liveness state, published contents, rebuild/write

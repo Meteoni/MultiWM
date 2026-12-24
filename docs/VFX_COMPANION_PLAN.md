@@ -17,8 +17,8 @@ below are separate steps.
   desktop, display, suspended windows' frame and effective routing changes
   trigger a rebuild. Identical
   contents skip the write. There is no background minimized-window seeding.
-- **ABI 11.0.** The section is `Local\MultiWM.Companion.Snapshot.v11`; the
-  liveness event is `Local\MultiWM.Companion.Alive.v11`. Tracked entries include
+- **ABI 12.0.** The section is `Local\MultiWM.Companion.Snapshot.v12`; the
+  liveness event is `Local\MultiWM.Companion.Alive.v12`. Tracked entries include
   the lease target, deadline and whether the lease follows the app's size. A
   queued Make master suppresses the old-slot restore hint. Rules carry match
   groups with their comparisons; the companion doesn't evaluate regular
@@ -34,7 +34,7 @@ below are separate steps.
   own arithmetic (shared/split_geometry.h). Up to 16 per workspace; past that the
   list is marked truncated and a window none of them fits gets no hint. Event presence identifies
   a running MultiWM; it is not a change-notification event. A seqlock protects
-  writes. Limits are 16 workspaces, 2048 tracked HWNDs, 128 restore hints and
+  writes. Limits are 16 workspaces, 32 on other desktops, 2048 tracked HWNDs, 128 restore hints and
   32 KiB of serialized rules. Layout assertions cover x86 and x64.
 - **Reader cache.** The companion refreshes its body when generation or writer
   PID changes, and decodes rules only when their bytes change. Major-version
@@ -86,6 +86,11 @@ below are separate steps.
   The published frame accounts for saved position, weight, Dwindle ratio and
   master status. An unsatisfiable plan has no frame. Constraints, DPI, membership
   or overflow decisions can still change before the actual restore.
+- **Restores on other desktops.** Suspended members of inactive workspaces get
+  restore frames as well, because Windows restores a minimized window on its own
+  desktop before switching there. The companion recognises that restore by the
+  shell's cloak. Traced on Discord and measured with a test window; not yet checked
+  live with this version.
 - **Hidden normal members.** Hide-to-tray does not have to minimize a window.
   Known hidden normal members use their published restore frame and measured
   borders however they are shown; unavailable hints leave the window untouched.

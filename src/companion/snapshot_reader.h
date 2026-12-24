@@ -165,9 +165,11 @@ static const CompanionAbi::TrackedWindowHint* FindTrackedWindow(const CompanionA
 }
 
 // Fills `*out` for a decision about `hwnd` on the monitor whose rectangle is
-// `monitorRect`. Returns false when there is no usable snapshot: MultiWM not
-// running, an unknown ABI, or a writer that stayed busy.
-static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) {
+// `monitorRect`. `onOwnDesktop`: a window MultiWM has on another desktop is
+// being restored there, rather than arriving on the current one. Returns false
+// when there is no usable snapshot: MultiWM not running, an unknown ABI, or a
+// writer that stayed busy.
+static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out, bool onOwnDesktop = false) {
   return ReadCurrentBody([&](const CompanionAbi::SnapshotBody& body) {
     out->flags = body.flags;
     out->tracked = false;
@@ -187,8 +189,27 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
     out->rememberedFloatingDpi = 0;
     out->restoreFrameMargins.reset();
     out->restoreMarginsDpi = 0;
-    const uint32_t count = std::min(body.workspaceCount, CompanionAbi::kMaxWorkspaces);
-    uint32_t workspaceIndex = count;
+    const auto* window = FindTrackedWindow(body, hwnd);
+    const bool elsewhere = onOwnDesktop && window && !IsEqualGUID(window->desktopId, GUID{}) &&
+                           !IsEqualGUID(window->desktopId, body.desktopId);
+    const GUID& desktopId = elsewhere ? window->desktopId : body.desktopId;
+    uint32_t workspaceIndex = UINT32_MAX;
+    const uint32_t inactiveCount = std::min(body.inactiveWorkspaceCount, CompanionAbi::kMaxInactiveWorkspaces);
+    for (uint32_t i = 0; elsewhere && i < inactiveCount; ++i) {
+      const auto& inactive = body.inactiveWorkspaces[i];
+      if (IsEqualGUID(inactive.desktopId, desktopId) && EqualRect(&inactive.monitorRect, &monitorRect)) {
+        // Only what a restore needs: it has no arrival tile or default frame.
+        out->workspace = CompanionAbi::WorkspaceHint{};
+        out->workspace->monitorRect = inactive.monitorRect;
+        out->workspace->workArea = inactive.workArea;
+        out->workspace->dpi = inactive.dpi;
+        out->workspace->floatingLayout = inactive.floatingLayout;
+        out->bspLayout = inactive.bspLayout != 0;
+        workspaceIndex = CompanionAbi::kMaxWorkspaces + i;
+        break;
+      }
+    }
+    const uint32_t count = elsewhere ? 0 : std::min(body.workspaceCount, CompanionAbi::kMaxWorkspaces);
     for (uint32_t i = 0; i < count; ++i) {
       if (EqualRect(&body.workspaces[i].monitorRect, &monitorRect)) {
         out->workspace = body.workspaces[i];
@@ -199,7 +220,7 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
       }
     }
     const uint32_t windowValue = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd));
-    if (const auto* window = FindTrackedWindow(body, hwnd)) {
+    if (window) {
       out->tracked = true;
       out->intent = PlacementIntent::Unavailable;
       // A stale or ambiguous record must never fall back to new admission.
@@ -214,7 +235,7 @@ static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out) 
                    !IsEqualGUID(window->desktopId, GUID{}) && !IsEqualGUID(body.desktopId, GUID{}) &&
                    window->monitorRect.right > window->monitorRect.left &&
                    window->monitorRect.bottom > window->monitorRect.top) {
-          const bool sameWorkspace = IsEqualGUID(window->desktopId, body.desktopId) &&
+          const bool sameWorkspace = IsEqualGUID(window->desktopId, desktopId) &&
                                      EqualRect(&window->monitorRect, &out->workspace->monitorRect);
           out->intent = sameWorkspace ? PlacementIntent::Restore : PlacementIntent::Arrival;
           out->floatingArrival = window->floatingArrival != 0;

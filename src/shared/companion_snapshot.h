@@ -27,19 +27,20 @@ namespace CompanionAbi {
 
 // The section exists while MultiWM or any reader holds a handle, so it outlives a
 // MultiWM restart; a restarted MultiWM reopens it and rewrites the header.
-inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v11";
+inline constexpr wchar_t kSectionName[] = L"Local\\MultiWM.Companion.Snapshot.v12";
 // Held open by MultiWM only. Readers probe it to tell a live MultiWM from a
 // section that only their own handles keep alive.
-inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v11";
+inline constexpr wchar_t kAliveEventName[] = L"Local\\MultiWM.Companion.Alive.v12";
 
 inline constexpr uint32_t kMagic = 0x5343574D;  // "MWCS"
-inline constexpr uint16_t kAbiMajor = 11;
+inline constexpr uint16_t kAbiMajor = 12;
 inline constexpr uint16_t kAbiMinor = 0;
 
 inline constexpr uint32_t kMaxWorkspaces = 16;
 inline constexpr uint32_t kMaxTrackedWindows = 2048;
 inline constexpr uint32_t kRulesCapacity = 32768;
 inline constexpr uint32_t kMaxRestoreWindows = 128;
+inline constexpr uint32_t kMaxInactiveWorkspaces = 32;
 // Two per tile (both split directions): about 8 tiles a workspace.
 inline constexpr uint32_t kMaxBspArrivalTiles = 16;
 inline constexpr uint32_t kMaxBspPathSplits = 16;
@@ -88,6 +89,19 @@ struct WorkspaceHint {
   RECT masterFrame;
 };
 
+// Another desktop's workspace on one monitor, published only when it has a
+// RestoreWindowHint. A window minimized there is restored there, still cloaked,
+// before Windows switches to that desktop.
+struct InactiveWorkspaceHint {
+  GUID desktopId;
+  RECT monitorRect;
+  RECT workArea;
+  uint32_t dpi;
+  uint8_t floatingLayout;
+  uint8_t bspLayout;
+  uint8_t reserved0[2];
+};
+
 enum class WindowTreatment : uint32_t {
   Unknown,  // Missing/ambiguous ownership: never infer new admission from it.
   Tiled,    // Includes suspended tiled members keeping a saved slot.
@@ -96,7 +110,7 @@ enum class WindowTreatment : uint32_t {
 };
 
 // Sorted by HWND. Ownership is model state, not a claim that a native desktop
-// move has completed. Destination hints describe this snapshot's desktop only.
+// move has completed. Arrival hints describe this snapshot's desktop only.
 struct TrackedWindowHint {
   uint32_t hwnd;
   uint32_t processId;
@@ -133,7 +147,8 @@ enum class RestoreFrameKind : uint32_t {
 };
 
 // A window MultiWM will place when it is shown or restored on a published
-// workspace (`workspaceIndex`), and where. MultiWM runs its own operation on a
+// workspace (`workspaceIndex`: in `workspaces`, or past kMaxWorkspaces in
+// `inactiveWorkspaces`), and where. MultiWM runs its own operation on a
 // copy of the workspace, planned with the window's cached size limits:
 //  - a suspended member's Restore: its tile, or in the Floating layout its
 //    floating frame;
@@ -237,12 +252,15 @@ struct SnapshotBody {
   // hold on it ends (TrackedWindowHint::leaseUntilTick), and this long at most
   // for a window MultiWM hasn't taken yet.
   uint16_t holdMs;
+  uint32_t inactiveWorkspaceCount;
+  uint32_t reserved0;
   WorkspaceHint workspaces[kMaxWorkspaces];
   // Every known window, including owners on other desktops. HWND values are
   // 32-bit significant on Windows. Duplicate owners publish Unknown treatment.
   TrackedWindowHint trackedWindows[kMaxTrackedWindows];
   uint8_t rules[kRulesCapacity];  // See SerializeRules.
-  RestoreWindowHint restoreWindows[kMaxRestoreWindows];
+  RestoreWindowHint restoreWindows[kMaxRestoreWindows];  // The current desktop's first.
+  InactiveWorkspaceHint inactiveWorkspaces[kMaxInactiveWorkspaces];
   // Per workspace; count 0 unless its bspWorkspaces bit is set.
   BspArrivalTiles bspArrivals[kMaxWorkspaces];
 };
@@ -273,15 +291,17 @@ static_assert(offsetof(TrackedWindowHint, floatingArrival) == 116, "TrackedWindo
 static_assert(sizeof(RestoreWindowHint) == 64, "RestoreWindowHint layout");
 static_assert(offsetof(RestoreWindowHint, alwaysFloatFrame) == 40, "RestoreWindowHint Always Float frame");
 static_assert(offsetof(RestoreWindowHint, sizeRule) == 60, "RestoreWindowHint rule outcomes");
+static_assert(sizeof(InactiveWorkspaceHint) == 56, "InactiveWorkspaceHint layout");
 static_assert(sizeof(BspArrivalTile) == 24 + sizeof(SharedSplits::BspPathSplit) * kMaxBspPathSplits, "BspArrivalTile layout");
 static_assert(offsetof(BspArrivalTiles, tiles) == 24, "BspArrivalTiles layout");
 static_assert(sizeof(BspArrivalTiles) == 24 + sizeof(BspArrivalTile) * kMaxBspArrivalTiles, "BspArrivalTiles layout");
 static_assert(offsetof(SnapshotBody, bspArrivals) % 8 == 0, "SnapshotBody layout");
 static_assert(offsetof(SnapshotBody, desktopId) == 8, "SnapshotBody layout");
-static_assert(offsetof(SnapshotBody, workspaces) == 48, "SnapshotBody layout");
-static_assert(offsetof(SnapshotBody, trackedWindows) == 48 + sizeof(WorkspaceHint) * kMaxWorkspaces, "SnapshotBody layout");
-static_assert(sizeof(SnapshotBody) == 48 + sizeof(WorkspaceHint) * kMaxWorkspaces + sizeof(TrackedWindowHint) * kMaxTrackedWindows +
+static_assert(offsetof(SnapshotBody, workspaces) == 56, "SnapshotBody layout");
+static_assert(offsetof(SnapshotBody, trackedWindows) == 56 + sizeof(WorkspaceHint) * kMaxWorkspaces, "SnapshotBody layout");
+static_assert(sizeof(SnapshotBody) == 56 + sizeof(WorkspaceHint) * kMaxWorkspaces + sizeof(TrackedWindowHint) * kMaxTrackedWindows +
                                          kRulesCapacity + sizeof(RestoreWindowHint) * kMaxRestoreWindows +
+                                         sizeof(InactiveWorkspaceHint) * kMaxInactiveWorkspaces +
                                          sizeof(BspArrivalTiles) * kMaxWorkspaces,
               "SnapshotBody layout");
 static_assert(offsetof(SnapshotSection, sequence) == 16, "SnapshotSection layout");

@@ -573,6 +573,24 @@ static std::optional<RECT> FitTargetToLimits(
   return noHint("minimum larger than the work area; no floating hint");
 }
 
+static bool IsShellCloaked(HWND hwnd) {
+  DWORD cloaked = 0;
+  return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+         (cloaked & DWM_CLOAKED_SHELL);
+}
+
+static bool WasShownCloaked(HWND hwnd);
+
+// Whether `hwnd`, being restored, is on another virtual desktop. Windows
+// restores a minimized window there while the shell still cloaks it, and only
+// then switches desktops (traced on Discord). A window hidden there and shown
+// again comes to the current desktop instead, but the shell uncloaks it only
+// later, maybe after the app has restored it too (measured): the cloak alone
+// can't tell.
+static bool IsRestoredOnOtherDesktop(HWND hwnd) {
+  return !WasShownCloaked(hwnd) && IsShellCloaked(hwnd);
+}
+
 // Calculates without placing. `proposed` is the app's intended window rectangle
 // in physical screen pixels, including resize borders. DWM margins translate
 // new windows; known members use the published measured borders and restore tile.
@@ -608,7 +626,7 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
   }
 
   HintInputs inputs;
-  if (!ReadHintInputs(hwnd, monitorInfo.rcMonitor, &inputs)) {
+  if (!ReadHintInputs(hwnd, monitorInfo.rcMonitor, &inputs, restoring && IsRestoredOnOtherDesktop(hwnd))) {
     if (IsMultiWmRunning()) why = NoHint::Undecided;
     LogDecision(hwnd, path, "no usable snapshot");
     return std::nullopt;
@@ -715,17 +733,24 @@ struct HeldWindow {
   std::optional<AppSizePlacement> appSize;
 };
 
+struct GuardedWindow {
+  HeldWindow held;
+  // Shown from hidden while the shell cloaked it, and not minimized or
+  // maximized since: it is coming to the current desktop.
+  bool shownCloaked = false;
+};
+
 // The windows of this process the guard is on (window_guard.h), and where each
 // is held. The lock guards the map. An entry is used only on its window's own
 // thread and lives until the window is destroyed; app code can end the hold or
 // destroy the window, so look it up again after any call that may run some.
 static std::mutex g_guardedWindowsMutex;
-static std::unordered_map<HWND, HeldWindow> g_guardedWindows;
+static std::unordered_map<HWND, GuardedWindow> g_guardedWindows;
 
 // Puts the guard on `hwnd`. True when it is on, also from before.
 static bool AttachWindowGuard(HWND hwnd, bool existing = false);  // window_guard.h.
 
-static HeldWindow* FindGuardedWindow(HWND hwnd) {
+static GuardedWindow* FindGuardedWindow(HWND hwnd) {
   const std::lock_guard lock(g_guardedWindowsMutex);
   const auto it = g_guardedWindows.find(hwnd);
   return it != g_guardedWindows.end() ? &it->second : nullptr;
@@ -733,8 +758,13 @@ static HeldWindow* FindGuardedWindow(HWND hwnd) {
 
 // The hold on `hwnd`, or nullptr when it isn't held.
 static HeldWindow* FindHold(HWND hwnd) {
-  HeldWindow* window = FindGuardedWindow(hwnd);
-  return window && window->hwnd ? window : nullptr;
+  GuardedWindow* window = FindGuardedWindow(hwnd);
+  return window && window->held.hwnd ? &window->held : nullptr;
+}
+
+static bool WasShownCloaked(HWND hwnd) {
+  const GuardedWindow* window = FindGuardedWindow(hwnd);
+  return window && window->shownCloaked;
 }
 
 static bool IsUwpFrame(HWND hwnd) {
@@ -788,10 +818,11 @@ static void BeginHold(HWND hwnd, const PredictedPlacement& placed, const RECT& a
     EndHold(hwnd);
     return;
   }
-  HeldWindow* window = FindGuardedWindow(hwnd);
+  GuardedWindow* window = FindGuardedWindow(hwnd);
   if (!window) return;
-  const ULONGLONG placedTick = window->hwnd && !window->taken ? window->placedTick : GetTickCount64();
-  *window = {hwnd, placed.windowRect, facts, placedTick, false, 0, appRect, placed.appSize};
+  HeldWindow& held = window->held;
+  const ULONGLONG placedTick = held.hwnd && !held.taken ? held.placedTick : GetTickCount64();
+  held = {hwnd, placed.windowRect, facts, placedTick, false, 0, appRect, placed.appSize};
 }
 
 // The app asked for `requested` (physical) while held: a window whose size is

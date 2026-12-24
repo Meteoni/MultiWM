@@ -250,10 +250,19 @@ static std::optional<PredictedPlacement> AdjustPositionForHint(WINDOWPOS& positi
   return std::nullopt;
 }
 
+// Keeps GuardedWindow::shownCloaked, for IsRestoredOnOtherDesktop.
+static void NoteShowState(HWND hwnd, const WINDOWPOS& position) {
+  const bool shown = (position.flags & SWP_SHOWWINDOW) && !IsWindowVisible(hwnd);
+  if (!shown && (!(position.flags & kSwpStateChanged) || (!IsIconic(hwnd) && !IsZoomed(hwnd)))) return;
+  if (GuardedWindow* window = FindGuardedWindow(hwnd)) window->shownCloaked = shown && IsShellCloaked(hwnd);
+}
+
 // WM_WINDOWPOSCHANGING, after the app's own procedure: places a window that is
 // being shown or restored, and keeps a held one where it is.
 static void GuardPositionChanging(HWND hwnd, WINDOWPOS& position) {
-  if (g_placing || position.hwnd != hwnd) return;
+  if (position.hwnd != hwnd) return;
+  NoteShowState(hwnd, position);
+  if (g_placing) return;
   const bool restoring = (position.flags & kSwpStateChanged) != 0;
   const bool showing = (position.flags & SWP_SHOWWINDOW) && !IsWindowVisible(hwnd) && hwnd != g_preparedShow;
   if (!restoring && !showing && !FindHold(hwnd)) return;
@@ -392,7 +401,7 @@ static void DetachWindowGuards() {
   std::vector<HWND> windows;
   {
     const std::lock_guard lock(g_guardedWindowsMutex);
-    for (const auto& [hwnd, held] : g_guardedWindows) windows.push_back(hwnd);
+    for (const auto& [hwnd, window] : g_guardedWindows) windows.push_back(hwnd);
   }
   for (HWND hwnd : windows) {
     DWORD processId = 0;

@@ -6,9 +6,19 @@
 static HANDLE WINAPI OpenTestAliveEvent(DWORD, BOOL, LPCWSTR) {
   return CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
+#include <dwmapi.h>
+// Only the shell can cloak a window as it does one on another virtual desktop.
+static bool shellCloaked = false;
+static HRESULT WINAPI ReadTestWindowAttribute(HWND hwnd, DWORD attribute, PVOID value, DWORD size) {
+  const HRESULT result = DwmGetWindowAttribute(hwnd, attribute, value, size);
+  if (SUCCEEDED(result) && attribute == DWMWA_CLOAKED && shellCloaked) *static_cast<DWORD*>(value) |= DWM_CLOAKED_SHELL;
+  return result;
+}
 #define OpenEventW OpenTestAliveEvent
+#define DwmGetWindowAttribute ReadTestWindowAttribute
 #include "../src/companion/multiwm-companion.cpp"
 #undef OpenEventW
+#undef DwmGetWindowAttribute
 #include <cstdio>
 
 // Activating a window on this private, input-less desktop sometimes stalls
@@ -102,9 +112,11 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
   RECT restoreTile{};
   int checks = 0;
 
-  for (int state = 0; state < 4; ++state) {
+  for (int state = 0; state < 6; ++state) {
     const bool maximized = (state & 1) != 0;
-    const bool arrival = state >= 2;
+    const bool arrival = state == 2 || state == 3;
+    // Restored on another desktop, where it stays cloaked by the shell.
+    const bool elsewhere = state >= 4;
     for (int path = 0; path < 5; ++path) {
       HWND hwnd = CreateWindowExW(0, L"STATIC", L"MultiWM restore test", WS_OVERLAPPEDWINDOW,
                                    100, 100, 600, 400, nullptr, nullptr, nullptr, nullptr);
@@ -127,15 +139,22 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
       const RECT margins{restoredFrame.left - restoredWindow.left, restoredFrame.top - restoredWindow.top,
                          restoredWindow.right - restoredFrame.right, restoredWindow.bottom - restoredFrame.bottom};
       body.trackedWindows[0] = {static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd)), GetCurrentProcessId(),
-                                arrival ? GUID{0xC002} : body.desktopId, workspace.monitorRect, CompanionAbi::WindowTreatment::Tiled,
-                                margins, workspace.dpi};
-      body.restoreWindows[0] = {body.trackedWindows[0].hwnd, GetCurrentProcessId(), 0, 1, restoreTile};
+                                arrival || elsewhere ? GUID{0xC002} : body.desktopId, workspace.monitorRect,
+                                CompanionAbi::WindowTreatment::Tiled, margins, workspace.dpi};
+      body.restoreWindows[0] = {body.trackedWindows[0].hwnd, GetCurrentProcessId(),
+                                elsewhere ? CompanionAbi::kMaxWorkspaces : 0, 1, restoreTile};
       body.restoreWindowCount = arrival ? 0 : 1;
+      body.inactiveWorkspaces[0] = {GUID{0xC002}, workspace.monitorRect, workspace.workArea, workspace.dpi};
+      body.inactiveWorkspaceCount = elsewhere ? 1 : 0;
       workspace.hasTiledFrame = 1;
       workspace.tiledFrame = restoreTile;
+      // The current desktop's next tile, which a restore elsewhere must not take.
+      if (elsewhere) OffsetRect(&workspace.tiledFrame, 40, 40);
       ++body.generation;  // A new publish; the reader reuses its copy otherwise.
 
+      shellCloaked = false;
       ShowWindow(hwnd, maximized ? SW_SHOWMAXIMIZED : SW_SHOWMINNOACTIVE);
+      shellCloaked = elsewhere;  // The user switched to another desktop.
       if (maximized ? !IsZoomed(hwnd) : !IsIconic(hwnd)) return 5;
       WINDOWPLACEMENT requested{sizeof(requested)};
       GetWindowPlacement(hwnd, &requested);
@@ -171,9 +190,40 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
         return 6;
       }
       ++checks;
+      if (elsewhere) {
+        // Hidden there and shown again, a window comes to the current desktop,
+        // but the shell uncloaks it only later. An app may restore it before
+        // then, in one call or after showing it minimized (Thunderbird).
+        const RECT arrivalTile = workspace.tiledFrame;
+        for (bool shownFirst : {false, true}) {
+          ShowWindow(hwnd, maximized ? SW_SHOWMAXIMIZED : SW_SHOWMINNOACTIVE);
+          ShowWindow(hwnd, SW_HIDE);
+          if (shownFirst) Companion::ShowWindowHook(hwnd, SW_SHOWNA);
+          if (maximized ? !IsZoomed(hwnd) : !IsIconic(hwnd)) return 26;
+          Companion::ShowWindowHook(hwnd, SW_RESTORE);
+          DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &actualFrame, sizeof(actualFrame));
+          if (IsIconic(hwnd) || IsZoomed(hwnd) || !EqualRect(&actualFrame, &arrivalTile)) {
+            std::fprintf(stderr, "FAILED: hidden on another desktop, maximized=%d shownFirst=%d\n", maximized, shownFirst);
+            return 27;
+          }
+          ++checks;
+        }
+        // Minimized or maximized again since that show, it is back to its own tile.
+        ShowWindow(hwnd, maximized ? SW_SHOWMAXIMIZED : SW_SHOWMINNOACTIVE);
+        Companion::ShowWindowHook(hwnd, SW_RESTORE);
+        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &actualFrame, sizeof(actualFrame));
+        if (!EqualRect(&actualFrame, &restoreTile)) {
+          std::fprintf(stderr, "FAILED: restored on another desktop after an earlier show, maximized=%d\n", maximized);
+          return 28;
+        }
+        ++checks;
+      }
       DestroyWindow(hwnd);
     }
   }
+  shellCloaked = false;
+  body.inactiveWorkspaceCount = 0;
+  workspace.tiledFrame = restoreTile;
   // A hidden minimized or maximized member (hidden to the tray, say) being shown
   // again: nothing moves it while hidden, so it never flashes at full size, and
   // the caller's show restores it straight into the slot.

@@ -8,11 +8,21 @@ static HANDLE WINAPI OpenTestAliveEvent(DWORD, BOOL, LPCWSTR) {
 }
 static STARTUPINFOW testStartup{sizeof(testStartup)};
 static void WINAPI ReadTestStartupInfo(LPSTARTUPINFOW startup) { *startup = testStartup; }
+#include <dwmapi.h>
+// A cloak only the shell can set, as on a window of another virtual desktop.
+static DWORD testCloak = 0;
+static HRESULT WINAPI ReadTestWindowAttribute(HWND hwnd, DWORD attribute, PVOID value, DWORD size) {
+  if (attribute != DWMWA_CLOAKED || !testCloak) return DwmGetWindowAttribute(hwnd, attribute, value, size);
+  *static_cast<DWORD*>(value) = testCloak;
+  return S_OK;
+}
 #define OpenEventW OpenTestAliveEvent
 #define GetStartupInfoW ReadTestStartupInfo
+#define DwmGetWindowAttribute ReadTestWindowAttribute
 #include "../src/companion/multiwm-companion.cpp"
 #undef OpenEventW
 #undef GetStartupInfoW
+#undef DwmGetWindowAttribute
 #include <cstdio>
 
 struct PositionCall {
@@ -1648,6 +1658,82 @@ int main() {
             measuredMargins)),
         "a restore at the app's size is centred at that size");
   workspace.floatingLayout = 0;
+
+  // A window minimized on another desktop. The shell keeps it cloaked while it
+  // is restored there, and then switches to that desktop.
+  {
+    const GUID elsewhere{0xC002};
+    BOOL cloak = TRUE;  // Keeps the test window off the screen.
+    check(SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak))), "cloak the test window");
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    check(IsWindowVisible(hwnd), "a minimized window keeps WS_VISIBLE");
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    body.trackedWindows[0].desktopId = elsewhere;
+    body.inactiveWorkspaceCount = 2;
+    // The first is another desktop's workspace on the same monitor.
+    body.inactiveWorkspaces[0] = {GUID{0xC003}, workspace.monitorRect, workspace.workArea, workspace.dpi};
+    body.inactiveWorkspaces[1] = {elsewhere, workspace.monitorRect, workspace.workArea, workspace.dpi};
+    body.restoreWindows[0] = {body.trackedWindows[0].hwnd, GetCurrentProcessId(), CompanionAbi::kMaxWorkspaces + 1, 1,
+                              restoreTile};
+    const RECT ownTile = SharedGeometry::AddFrameMargins(restoreTile, measuredMargins);
+    const RECT arrivalTile = SharedGeometry::AddFrameMargins(workspace.tiledFrame, measuredMargins);
+    testCloak = DWM_CLOAKED_SHELL;
+    check(restoresTo(ownTile) && Companion::FindHold(hwnd),
+          "a window restored on another desktop goes to its tile there, and is held");
+    // The desktop switch republishes before MultiWM processes the restore.
+    {
+      const GUID previous = body.desktopId;
+      body.desktopId = elsewhere;
+      body.inactiveWorkspaceCount = 0;
+      body.restoreWindows[0].workspaceIndex = 0;
+      ++body.generation;
+      testCloak = 0;
+      WINDOWPOS move{hwnd, nullptr, 300, 310, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE};
+      SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&move));
+      check(Companion::FindHold(hwnd) && move.x == ownTile.left && move.y == ownTile.top &&
+                move.cx == Companion::Width(ownTile) && move.cy == Companion::Height(ownTile),
+            "the hold outlasts the switch to its desktop");
+      check(restoresTo(ownTile), "and with its desktop current the tile is the same");
+      body.desktopId = previous;
+      body.inactiveWorkspaceCount = 2;
+      body.restoreWindows[0].workspaceIndex = CompanionAbi::kMaxWorkspaces + 1;
+    }
+    // Not cloaked by the shell: it comes to the current desktop instead (an app
+    // that hid the window, showed it again, and only then restores it). The
+    // test's own cloak is an app's, which says nothing about desktops.
+    testCloak = 0;
+    check(restoresTo(arrivalTile), "a window restored on the current desktop arrives in its next tile");
+    testCloak = DWM_CLOAKED_SHELL;
+    body.inactiveWorkspaces[1].bspLayout = 1;
+    check(restoresTo(ownTile), "a BSP restore on another desktop uses its tile too");
+    limits.minimum.x = Companion::Width(restoreTile) + 200;
+    check(restoresTo(appNormal), "but isn't grown past it: that needs MultiWM's plan");
+    limits.minimum.x = 100;
+    body.inactiveWorkspaces[1].bspLayout = 0;
+    // The current desktop's workspace never stands in for its own.
+    body.restoreWindows[0].hasFrame = 0;
+    check(restoresTo(appNormal), "no published tile there leaves the restore alone");
+    body.restoreWindows[0].hasFrame = 1;
+    OffsetRect(&body.inactiveWorkspaces[1].monitorRect, 4000, 0);
+    check(restoresTo(appNormal), "nor does a workspace on another monitor count");
+    OffsetRect(&body.inactiveWorkspaces[1].monitorRect, -4000, 0);
+    body.inactiveWorkspaceCount = 1;
+    check(restoresTo(appNormal), "nor another desktop's");
+    body.inactiveWorkspaceCount = 2;
+    // In the Floating layout there, its floating frame.
+    body.inactiveWorkspaces[1].floatingLayout = 1;
+    body.restoreWindows[0].frame = floatingRestore;
+    body.restoreWindows[0].frameKind = CompanionAbi::RestoreFrameKind::Floating;
+    check(restoresTo(SharedGeometry::AddFrameMargins(floatingRestore, measuredMargins)),
+          "a Floating-layout restore on another desktop uses its floating frame");
+    testCloak = 0;
+    ShowWindow(hwnd, SW_HIDE);
+    cloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    body.inactiveWorkspaceCount = 0;
+    body.trackedWindows[0].desktopId = body.desktopId;
+  }
   Companion::EndHold(hwnd);
   body.trackedCount = 0;
   body.restoreWindowCount = 0;

@@ -245,6 +245,63 @@ static void SetRuleOutcomes(HWND hwnd, CompanionAbi::RestoreWindowHint* entry) {
   entry->startsFloating = Platform::Windows::ShouldWindowStartFloating(facts, nullptr) ? 1 : 0;
 }
 
+// Adds one exact frame per window MultiWM will place when it shows or is
+// restored on `workspace`, published as `workspaceIndex`: a dry run of that
+// placement. Each suspended member's restore, and each floating window's
+// waiting placement. About a microsecond per window per rebuild. Records are
+// visited in HWND order so equal models publish equal bytes.
+static void AppendRestoreHints(const Workspace& workspace, uint32_t workspaceIndex, HMONITOR monitor,
+                               const Platform::Monitors::WorkspaceMetrics& metrics, bool alwaysFloatRules,
+                               CompanionAbi::SnapshotBody* body) {
+  const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
+  std::vector<const WindowRecord*> placed;
+  for (const auto& member : workspace.Records()) {
+    const WindowRecord& record = member.second;
+    if (!record.pinned && ((record.state == ManageState::Suspended && record.hasSavedSlot) ||
+                           (record.state == ManageState::Floating && record.pendingFloatingPlacement))) {
+      placed.push_back(&record);
+    }
+  }
+  std::sort(placed.begin(), placed.end(), [](const auto* left, const auto* right) {
+    return reinterpret_cast<uintptr_t>(left->hwnd) < reinterpret_cast<uintptr_t>(right->hwnd);
+  });
+  for (const WindowRecord* record : placed) {
+    if (body->restoreWindowCount == CompanionAbi::kMaxRestoreWindows) break;
+    CompanionAbi::RestoreWindowHint entry{HintHwnd(record->hwnd), record->pid, workspaceIndex};
+    if (!RestoreHintWaitsForRules(record->hwnd)) {
+      // A window that can't resize keeps the size it has when shown, which
+      // isn't known here: MultiWM places it.
+      const bool floats = record->canResize;
+      if (record->state == ManageState::Floating) {
+        if (floats) {
+          Workspace trial = workspace;
+          entry.hasFrame = SetFloatingFrame(
+              Placement::PredictFloatingTarget(trial, record->hwnd, *record->pendingFloatingPlacement, monitor,
+                                               metrics),
+              &entry.frame, &entry.frameKind);
+        }
+      } else if (floatingLayout) {
+        if (floats) {
+          entry.hasFrame = SetFloatingFrame(PredictFloatingRestore(workspace, record->hwnd, monitor, metrics),
+                                            &entry.frame, &entry.frameKind);
+        }
+      } else if (const auto frame = Placement::PredictRestoredFrame(workspace, record->hwnd, metrics)) {
+        entry.frame = *frame;
+        entry.hasFrame = 1;
+      }
+      if (floats && alwaysFloatRules && record->state == ManageState::Suspended) {
+        entry.hasAlwaysFloatFrame =
+            SetFloatingFrame(PredictAlwaysFloatTarget(workspace, record->hwnd, monitor, metrics),
+                             &entry.alwaysFloatFrame, &entry.alwaysFloatKind);
+      }
+      if ((entry.hasFrame && entry.frameKind != CompanionAbi::RestoreFrameKind::Tile) || entry.hasAlwaysFloatFrame) {
+        SetRuleOutcomes(record->hwnd, &entry);
+      }
+    }
+    body->restoreWindows[body->restoreWindowCount++] = entry;
+  }
+}
+
 // Adds one entry per current monitor that has a workspace on `desktop`.
 // Paused workspaces use the same placement hints as the Floating layout.
 static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody* body) {
@@ -302,59 +359,48 @@ static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody
         hint.hasMasterFrame = 1;
       }
     }
-    const bool floatingLayout = workspace.Layout() == TileLayout::Floating;
+    AppendRestoreHints(workspace, workspaceIndex, monitor, metrics, alwaysFloatRules, body);
+  }
+}
 
-    // One exact frame per window MultiWM will place when it shows or is
-    // restored here: a dry run of that placement. Each suspended member's
-    // restore, and each floating window's waiting placement. About a
-    // microsecond per window per rebuild. Records are visited in HWND order so
-    // equal models publish equal bytes.
-    std::vector<const WindowRecord*> placed;
-    for (const auto& member : workspace.Records()) {
-      const WindowRecord& record = member.second;
-      if (!record.pinned && ((record.state == ManageState::Suspended && record.hasSavedSlot) ||
-                             (record.state == ManageState::Floating && record.pendingFloatingPlacement))) {
-        placed.push_back(&record);
-      }
+// Adds the restores of windows on desktops other than `desktop`, with the
+// workspaces they return to, in the entries the current desktop left. Windows
+// restores a minimized window on its own desktop before it switches there, so
+// nothing published after the switch would be in time. Restores only: a new or
+// arriving window comes to the current desktop.
+static void AppendInactiveRestoreHints(const GUID& desktop, CompanionAbi::SnapshotBody* body) {
+  const auto workspaces = g_workspaces.Snapshot();
+  std::vector<const std::pair<DesktopMonitorKey, Workspace>*> inactive;
+  for (const auto& entry : workspaces) {
+    if (!IsEqualGUID(entry.first.desktopId, desktop)) inactive.push_back(&entry);
+  }
+  // A stable order, so equal models publish equal bytes.
+  std::sort(inactive.begin(), inactive.end(), [](const auto* left, const auto* right) {
+    const int order = std::memcmp(&left->first.desktopId, &right->first.desktopId, sizeof(GUID));
+    return order ? order < 0 : left->first.monitor.deviceId < right->first.monitor.deviceId;
+  });
+  const bool alwaysFloatRules = AnyRuleTreats(WindowRuleTreatment::AlwaysFloating);
+  for (const auto* entry : inactive) {
+    if (body->inactiveWorkspaceCount == CompanionAbi::kMaxInactiveWorkspaces) break;
+    const Workspace& workspace = entry->second;
+    const HMONITOR monitor = entry->first.ResolveMonitor();
+    MONITORINFO monitorInfo{sizeof(monitorInfo)};
+    Platform::Monitors::WorkspaceMetrics metrics;
+    if (!monitor || !GetMonitorInfoW(monitor, &monitorInfo) ||
+        !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) {
+      continue;
     }
-    std::sort(placed.begin(), placed.end(), [](const auto* left, const auto* right) {
-      return reinterpret_cast<uintptr_t>(left->hwnd) < reinterpret_cast<uintptr_t>(right->hwnd);
-    });
-    for (const WindowRecord* record : placed) {
-      if (body->restoreWindowCount == CompanionAbi::kMaxRestoreWindows) break;
-      CompanionAbi::RestoreWindowHint entry{HintHwnd(record->hwnd), record->pid, workspaceIndex};
-      if (!RestoreHintWaitsForRules(record->hwnd)) {
-        // A window that can't resize keeps the size it has when shown, which
-        // isn't known here: MultiWM places it.
-        const bool floats = record->canResize;
-        if (record->state == ManageState::Floating) {
-          if (floats) {
-            Workspace trial = workspace;
-            entry.hasFrame = SetFloatingFrame(
-                Placement::PredictFloatingTarget(trial, record->hwnd, *record->pendingFloatingPlacement, monitor,
-                                                 metrics),
-                &entry.frame, &entry.frameKind);
-          }
-        } else if (floatingLayout) {
-          if (floats) {
-            entry.hasFrame = SetFloatingFrame(PredictFloatingRestore(workspace, record->hwnd, monitor, metrics),
-                                              &entry.frame, &entry.frameKind);
-          }
-        } else if (const auto frame = Placement::PredictRestoredFrame(workspace, record->hwnd, metrics)) {
-          entry.frame = *frame;
-          entry.hasFrame = 1;
-        }
-        if (floats && alwaysFloatRules && record->state == ManageState::Suspended) {
-          entry.hasAlwaysFloatFrame =
-              SetFloatingFrame(PredictAlwaysFloatTarget(workspace, record->hwnd, monitor, metrics),
-                               &entry.alwaysFloatFrame, &entry.alwaysFloatKind);
-        }
-        if ((entry.hasFrame && entry.frameKind != CompanionAbi::RestoreFrameKind::Tile) || entry.hasAlwaysFloatFrame) {
-          SetRuleOutcomes(record->hwnd, &entry);
-        }
-      }
-      body->restoreWindows[body->restoreWindowCount++] = entry;
-    }
+    const uint32_t published = body->restoreWindowCount;
+    AppendRestoreHints(workspace, CompanionAbi::kMaxWorkspaces + body->inactiveWorkspaceCount, monitor, metrics,
+                       alwaysFloatRules, body);
+    if (body->restoreWindowCount == published) continue;
+    CompanionAbi::InactiveWorkspaceHint& hint = body->inactiveWorkspaces[body->inactiveWorkspaceCount++];
+    hint.desktopId = entry->first.desktopId;
+    hint.monitorRect = monitorInfo.rcMonitor;
+    hint.workArea = metrics.workArea;
+    hint.dpi = metrics.dpi;
+    hint.floatingLayout = workspace.Layout() == TileLayout::Floating ? 1 : 0;
+    hint.bspLayout = workspace.Layout() == TileLayout::Bsp ? 1 : 0;
   }
 }
 
@@ -373,7 +419,7 @@ static void SetFloatingArrival(const WindowRecord& record, TileLayout layout, Co
 }
 
 // Lists every known window's model ownership and treatment. This is metadata
-// work only: no admission or restore plan is run for inactive desktops.
+// work only: no plan is run for it.
 static void AppendTrackedWindows(CompanionAbi::SnapshotBody* body) {
   std::vector<CompanionAbi::TrackedWindowHint> values;
   for (const auto& [key, workspace] : g_workspaces.Snapshot()) {
@@ -418,6 +464,7 @@ static void BuildBody(const GUID& desktop, CompanionAbi::SnapshotBody* body) {
   }
 
   AppendWorkspaceHints(desktop, body);
+  AppendInactiveRestoreHints(desktop, body);
   AppendTrackedWindows(body);
   // Forget borders of windows MultiWM no longer knows; a reused HWND value is
   // also caught by the process check.

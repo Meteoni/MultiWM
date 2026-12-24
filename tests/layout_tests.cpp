@@ -1950,6 +1950,132 @@ static void RunRestorePublicationTests() {
   std::printf("Passed %d restore publication checks.\n", checks);
 }
 
+// Restores of windows on desktops other than the current one: each gets the
+// frame it would get with its own desktop current.
+static void RunInactiveRestorePublicationTests() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  const HMONITOR monitor = MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY);
+  Platform::Monitors::WorkspaceMetrics metrics;
+  MONITORINFO info{sizeof(info)};
+  check(Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics) && GetMonitorInfoW(monitor, &info),
+        "read the test monitor's metrics");
+  g_settings = SettingsState{};
+  g_settings.automaticWindowLimit = 0;
+  auto keyOf = [&](const GUID& desktop) {
+    DesktopMonitorKey key{};
+    if (!DesktopMonitorKey::FromHMonitor(desktop, monitor, &key)) std::exit(1);
+    return key;
+  };
+  // Workspaces earlier tests left behind.
+  for (const auto& [key, workspace] : g_workspaces.Snapshot()) g_workspaces.Save(key, Workspace{});
+  auto hwndOf = [](uintptr_t value) { return reinterpret_cast<HWND>(value); };
+  // `count` windows from `first`, the last `suspended` of them minimized.
+  auto fill = [&](TileLayout layout, uintptr_t first, int count, int suspended) {
+    Workspace workspace;
+    workspace.SetLayout(layout);
+    for (int i = 0; i < count; ++i) {
+      WindowRecord record;
+      record.hwnd = hwndOf(first + i * 4);
+      record.pid = 7;
+      workspace.AdmitTiled(record);
+    }
+    for (int i = count - suspended; i < count; ++i) {
+      workspace.Suspend(hwndOf(first + i * 4), SuspensionReason::Minimized);
+    }
+    return workspace;
+  };
+  auto publish = [&](const GUID& desktop) {
+    auto body = std::make_unique<CompanionAbi::SnapshotBody>();
+    CompanionSnapshot::BuildBody(desktop, body.get());
+    return body;
+  };
+  auto entryOf = [&](const CompanionAbi::SnapshotBody& body, uintptr_t hwnd) -> const CompanionAbi::RestoreWindowHint* {
+    for (uint32_t i = 0; i < body.restoreWindowCount; ++i) {
+      if (body.restoreWindows[i].hwnd == hwnd) return &body.restoreWindows[i];
+    }
+    return nullptr;
+  };
+
+  const GUID current{0xAABBC101}, columns{0xAABBC102}, bsp{0xAABBC103}, tiledOnly{0xAABBC104};
+  // HWNDs lower than the current desktop's: its entries must still come first.
+  g_workspaces.Save(keyOf(current), fill(TileLayout::Columns, 0x9000, 2, 1));
+  g_workspaces.Save(keyOf(columns), fill(TileLayout::Columns, 0x8000, 3, 1));
+  g_workspaces.Save(keyOf(bsp), fill(TileLayout::Bsp, 0x8100, 3, 1));
+  g_workspaces.Save(keyOf(tiledOnly), fill(TileLayout::Columns, 0x8200, 2, 0));
+  const auto body = publish(current);
+  check(body->workspaceCount == 1 && body->restoreWindowCount == 3 && body->restoreWindows[0].hwnd == 0x9004 &&
+            body->restoreWindows[0].workspaceIndex == 0,
+        "the current desktop's restores are published first");
+  check(body->inactiveWorkspaceCount == 2, "only an inactive workspace with a window to restore is published");
+  struct Expected { GUID desktop; uintptr_t hwnd; bool bsp; };
+  for (const Expected& expected : {Expected{columns, 0x8008, false}, Expected{bsp, 0x8108, true}}) {
+    const auto* entry = entryOf(*body, expected.hwnd);
+    check(entry && entry->hasFrame && entry->workspaceIndex >= CompanionAbi::kMaxWorkspaces &&
+              entry->workspaceIndex - CompanionAbi::kMaxWorkspaces < body->inactiveWorkspaceCount,
+          "a window minimized on another desktop has a restore frame");
+    const auto& owner = body->inactiveWorkspaces[entry->workspaceIndex - CompanionAbi::kMaxWorkspaces];
+    check(IsEqualGUID(owner.desktopId, expected.desktop) && EqualRect(&owner.monitorRect, &info.rcMonitor) &&
+              EqualRect(&owner.workArea, &metrics.workArea) && owner.dpi == metrics.dpi && !owner.floatingLayout &&
+              (owner.bspLayout != 0) == expected.bsp,
+          "and names the workspace it returns to");
+    const auto own = publish(expected.desktop);
+    const auto* ownEntry = entryOf(*own, expected.hwnd);
+    check(ownEntry && ownEntry->workspaceIndex == 0 && EqualRect(&ownEntry->frame, &entry->frame),
+          "its frame is the one published with its own desktop current");
+  }
+  check(std::memcmp(&body->inactiveWorkspaces[0].desktopId, &body->inactiveWorkspaces[1].desktopId, sizeof(GUID)) < 0,
+        "inactive workspaces have a stable order, so equal models publish equal bytes");
+
+  // The Floating layout restores its members' floating frames.
+  Workspace floating = fill(TileLayout::Floating, 0x8000, 1, 0);
+  WindowRecord remembered = *floating.Find(hwndOf(0x8000));
+  floating.Forget(remembered.hwnd);
+  remembered.canResize = true;
+  remembered.floatingRect = {metrics.workArea.left + 100, metrics.workArea.top + 80, metrics.workArea.left + 700,
+                             metrics.workArea.top + 580};
+  remembered.floatingDpi = metrics.dpi;
+  remembered.hasFloatingRect = true;
+  remembered.constraints = WindowConstraints{100, 100, metrics.dpi, true};
+  floating.AdmitTiled(remembered);
+  floating.Suspend(remembered.hwnd, SuspensionReason::Minimized);
+  g_workspaces.Save(keyOf(columns), floating);
+  {
+    const auto floated = publish(current);
+    const auto own = publish(columns);
+    const auto* entry = entryOf(*floated, 0x8000);
+    const auto* ownEntry = entryOf(*own, 0x8000);
+    check(entry && ownEntry && entry->hasFrame && entry->frameKind == ownEntry->frameKind &&
+              entry->frameKind != CompanionAbi::RestoreFrameKind::Tile && EqualRect(&entry->frame, &ownEntry->frame) &&
+              floated->inactiveWorkspaces[entry->workspaceIndex - CompanionAbi::kMaxWorkspaces].floatingLayout,
+          "a floating restore on another desktop publishes its floating frame");
+  }
+
+  // Too many to publish: the current desktop's entries stay.
+  g_workspaces.Save(keyOf(columns), fill(TileLayout::Columns, 0x20000, CompanionAbi::kMaxRestoreWindows + 4,
+                                          CompanionAbi::kMaxRestoreWindows + 4));
+  const auto crowded = publish(current);
+  check(crowded->restoreWindowCount == CompanionAbi::kMaxRestoreWindows && crowded->restoreWindows[0].hwnd == 0x9004,
+        "inactive desktops only use the entries the current one leaves");
+
+  // One workspace per desktop, more than fit.
+  g_workspaces.Save(keyOf(columns), Workspace{});
+  g_workspaces.Save(keyOf(bsp), Workspace{});
+  for (uint32_t i = 0; i <= CompanionAbi::kMaxInactiveWorkspaces; ++i) {
+    g_workspaces.Save(keyOf(GUID{0xAABBC200 + i}), fill(TileLayout::Columns, 0x30000 + i * 16, 1, 1));
+  }
+  const auto many = publish(current);
+  check(many->inactiveWorkspaceCount == CompanionAbi::kMaxInactiveWorkspaces &&
+            many->restoreWindowCount == CompanionAbi::kMaxInactiveWorkspaces + 1,
+        "a workspace that doesn't fit publishes no restores either");
+  for (const auto& [key, workspace] : g_workspaces.Snapshot()) g_workspaces.Save(key, Workspace{});
+  g_settings = SettingsState{};
+  std::printf("Passed %d inactive restore publication checks.\n", checks);
+}
+
 // Floating frames MultiWM publishes for a show: a Floating-layout restore, a
 // floating window's waiting placement, and an Always Float rule that matches by
 // the restore, each MultiWM's own plan with cached limits. What a tiled window
@@ -3378,6 +3504,7 @@ int main() {
   RunWindowRuleSettingsTests();
   RunOldWindowRuleFormatTests();  // Old rule format: remove in 1.19.
   RunRestorePublicationTests();
+  RunInactiveRestorePublicationTests();
   RunFloatingPublicationTests();
   RunTrackedWindowPublicationTests();
   RunCompanionSnapshotRecoveryTests();
