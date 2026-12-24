@@ -21,7 +21,7 @@
 // @exclude         GameBarPresenceWriter.exe
 // @exclude         backgroundTaskHost.exe
 // @exclude         SecurityHealthSystray.exe
-// @compilerOptions -ldwmapi -lcomctl32
+// @compilerOptions -ldwmapi
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -98,11 +98,11 @@ Enable logging for this mod in Windhawk to see each placement decision.
 // restored, then holding it there until MultiWM's lease ends.
 
 #include <windows.h>
-#include <commctrl.h>
 #include <dwmapi.h>
 #include <windhawk_utils.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -110,7 +110,6 @@ Enable logging for this mod in Windhawk to see each placement decision.
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -131,6 +130,8 @@ Enable logging for this mod in Windhawk to see each placement decision.
 
 BOOL Wh_ModInit() {
   Companion::LoadMinimumSizeSettings();
+  Companion::g_guardsStopped = false;  // Windhawk may load this DLL again while it is still in memory.
+  if (!Companion::InstallProcedureHooks()) Wh_Log(L"Some window procedure hooks could not be installed");
   if (!Companion::InstallShowHooks()) Wh_Log(L"Some show hooks could not be installed");
   if (!WindhawkUtils::SetFunctionHook(DwmSetWindowAttribute, Companion::DwmSetWindowAttributeHook,
                                      &Companion::g_unhookedDwmSetWindowAttribute)) {
@@ -140,7 +141,6 @@ BOOL Wh_ModInit() {
 }
 
 void Wh_ModAfterInit() {
-  if (Companion::IsMinimumSizeOverrideOn()) EnumWindows(Companion::AttachExistingMinimumSizeOverride, 0);
   EnumWindows(Companion::AttachExistingWindowGuard, 0);
 }
 
@@ -149,8 +149,11 @@ BOOL Wh_ModSettingsChanged(BOOL* reload) {
   return TRUE;
 }
 
-void Wh_ModUninit() {
+// The hooks are still on.
+void Wh_ModBeforeUninit() {
   Companion::DetachWindowGuards();
-  Companion::DetachMinimumSizeOverrides();
+}
+
+void Wh_ModUninit() {
   Companion::CloseSnapshotReader();
 }

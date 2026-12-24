@@ -33,12 +33,11 @@ static bool IsRestoredShowCommand(int command) {
          command == SW_SHOWNOACTIVATE || command == SW_RESTORE;
 }
 
-// Before a call that may show or restore `hwnd`: puts on what the window lacks.
+// Before a call that may show or restore `hwnd`: puts the guard on if it lacks one.
 // Creation does it for resizable windows, so this is for one that was hidden
 // when the mod loaded, came from the dialog manager, or changed its style since.
 static void AttachBeforeShow(HWND hwnd) {
   if (!hwnd || (IsWindowVisible(hwnd) && !IsIconic(hwnd) && !IsZoomed(hwnd))) return;
-  AttachMinimumSizeOverride(hwnd);
   AttachWindowGuard(hwnd);
 }
 
@@ -96,20 +95,13 @@ static void PlaceIfCreatedVisible(HWND hwnd, DWORD style, LPCWSTR className = nu
   PlaceAtPredictedFrame(hwnd, "CreateWindowEx");
 }
 
-// A resizable window gets the guard as it is created, before any program can
-// show it.
-static void AttachForCreation(HWND hwnd) {
-  if (!hwnd) return;
-  AttachMinimumSizeOverride(hwnd);
-  AttachWindowGuard(hwnd);
-}
-
 static HWND WINAPI CreateWindowExWHook(DWORD exStyle, LPCWSTR className, LPCWSTR windowName, DWORD style, int x,
                                        int y, int width, int height, HWND parent, HMENU menu, HINSTANCE instance,
                                        LPVOID param) {
   const HWND hwnd = g_unhookedCreateWindowExW(exStyle, className, windowName, style, x, y, width, height, parent,
                                               menu, instance, param);
-  if (style & WS_THICKFRAME) AttachForCreation(hwnd);
+  // Before any program can show it.
+  if (hwnd && (style & WS_THICKFRAME)) AttachWindowGuard(hwnd);
   PlaceIfCreatedVisible(hwnd, style, className);
   return hwnd;
 }
@@ -119,7 +111,7 @@ static HWND WINAPI CreateWindowExAHook(DWORD exStyle, LPCSTR className, LPCSTR w
                                        LPVOID param) {
   const HWND hwnd = g_unhookedCreateWindowExA(exStyle, className, windowName, style, x, y, width, height, parent,
                                               menu, instance, param);
-  if (style & WS_THICKFRAME) AttachForCreation(hwnd);
+  if (hwnd && (style & WS_THICKFRAME)) AttachWindowGuard(hwnd);
   PlaceIfCreatedVisible(hwnd, style);
   return hwnd;
 }

@@ -88,8 +88,8 @@ window is restored.
 
 It can also lower a window's minimum size (`src/companion/minimum_size.h`, the
 "Disable Minimum Size for Windows" setting), which only it can do: the minimum is
-the app's own reply to `WM_GETMINMAXINFO`, so it is changed inside the app, by
-subclassing matching resizable windows, never in MultiWM's solver. MultiWM then
+the app's own reply to `WM_GETMINMAXINFO`, so it is changed inside the app, by the
+window guard on matching resizable windows, never in MultiWM's solver. MultiWM then
 reads the lower minimum through its usual size-limit query. This works without
 MultiWM and in either mode.
 
@@ -143,18 +143,29 @@ In Manual mode shows and restores pass through unchanged;
 MultiWM itself continues managing its existing groups under Manual policy.
 
 The decision is made in the window guard (`src/companion/window_guard.h`), a
-subclass in front of the app's own window procedure. Whichever call shows, restores
+window procedure in front of the app's own. Whichever call shows, restores
 or moves a window, and whichever thread or program makes it, Windows first sends the
 window `WM_WINDOWPOSCHANGING`, on the window's own thread. The guard rewrites that
 message after the app has handled it, so one place covers every call, and nothing
 has to be known about the caller. `tests/guard_tests.cpp` checks this for 26 ways
 to show, restore or move a window, each called by the window's thread, another
-thread of the app, and another program. Three things send no usable message and are
+thread of the app, and another program, for each order an app may install its own
+procedure in. Three things send no usable message and are
 left to MultiWM: a move with `SWP_NOSENDCHANGING` (how MultiWM itself places
 windows, so its placements are never steered), a `WS_VISIBLE` bit set directly or by
 `WM_SETREDRAW`, and `UpdateLayeredWindow`.
 
-The hooks (`src/companion/show_hooks.h`) only put the guard on a window before its
+The guard has to stay in front. Firefox installs its own procedure after creating the
+window and answers `WM_WINDOWPOSCHANGING` itself, so a guard below it hears nothing. A
+comctl32 subclass can't get back in front: it shares one place in the chain with every
+other subclass on the window, and an app that read its address before installing its own
+procedure would call it in a loop. So hooks on `SetWindowLongPtr` and
+`GetWindowLongPtr` take the guard off while an app sets or reads its procedure, then
+put it back. Apps only see their own procedures. The guards come off before the hooks
+do at unload. If something got past the hooks and still calls a guard, the mod's DLL
+stays loaded, passing messages on.
+
+The show hooks (`src/companion/show_hooks.h`) only put the guard on a window before its
 first show. `ShowWindow` also places a hidden window ahead of the call, and visible
 creation places it as creation returns. That last one is best effort: the app may
 paint before then. A window from before the mod loaded is guarded at load if it is

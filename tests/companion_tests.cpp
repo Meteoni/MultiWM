@@ -172,12 +172,17 @@ int main() {
             "minimum-size settings preserve the application's maximum");
       return reply.ptMinTrackSize.x == 1 && reply.ptMinTrackSize.y == 1;
     };
-    Companion::AttachMinimumSizeOverride(hwnd);
+    auto attach = [&] {
+      Companion::g_guardsStopped = false;  // As loading the mod does.
+      Companion::AttachWindowGuard(hwnd);
+    };
+    attach();
     check(!minimumTrackSizeOverridden(), "the default empty opt-in list disables the override");
+    Companion::DetachWindowGuards();
     Companion::g_minimumSizeOptIn = false;
-    Companion::AttachMinimumSizeOverride(hwnd);
+    attach();
     check(minimumTrackSizeOverridden(), "an empty opt-out list overrides every eligible window");
-    Companion::DetachMinimumSizeOverrides();
+    Companion::DetachWindowGuards();
 
     Companion::g_minimumSizeOptIn = true;
     auto& match = Companion::g_minimumSizeMatches.emplace_back();
@@ -185,13 +190,11 @@ int main() {
     if (process.ends_with(L".exe")) process.resize(process.size() - 4);
     match.process.values = {process};
     match.windowClass.values = {L"different-class"};
-    Companion::AttachMinimumSizeOverride(hwnd);
+    attach();
     check(!minimumTrackSizeOverridden(), "opt-in keeps the minimum when the class does not match");
+    Companion::DetachWindowGuards();
     match.windowClass.values = {L"multiwmcompaniontest"};
-    Companion::AttachMinimumSizeOverride(hwnd);
-    check(!minimumTrackSizeOverridden(), "each class is decided once, until the match list changes");
-    Companion::ForgetMinimumSizeDecisions();  // As a settings reload does.
-    Companion::AttachMinimumSizeOverride(hwnd);
+    attach();
     check(minimumTrackSizeOverridden(), "opt-in matches the executable stem and ignores class case");
     // Windows clamps the app's own resize of a captioned window to the system
     // minimum whatever it replies, so the companion predicts that. MultiWM's
@@ -201,18 +204,19 @@ int main() {
     const auto systemMinimum = SharedGeometry::DefaultTrackingLimits(testDpi).minimum;
     check(frame && frame->minWidth == systemMinimum.x && frame->minHeight == systemMinimum.y,
           "the companion predicts the system minimum the app's own resize is clamped to");
-    Companion::DetachMinimumSizeOverrides();
+    Companion::DetachWindowGuards();
     check(!minimumTrackSizeOverridden(), "detaching restores the native reply");
 
     Companion::g_minimumSizeOptIn = false;
     match.windowClass.values.clear();
-    Companion::AttachMinimumSizeOverride(hwnd);
+    attach();
     check(!minimumTrackSizeOverridden(), "opt-out keeps the minimum for an app-wide match");
+    Companion::DetachWindowGuards();
     match.windowClass.values = {L"different-class"};
-    Companion::ForgetMinimumSizeDecisions();
-    Companion::AttachMinimumSizeOverride(hwnd);
+    attach();
     check(minimumTrackSizeOverridden(), "opt-out removes the minimum for a nonmatching window");
-    Companion::DetachMinimumSizeOverrides();
+    Companion::DetachWindowGuards();
+    Companion::g_guardsStopped = false;
     Companion::g_minimumSizeMatches.clear();
     Companion::g_minimumSizeOptIn = true;
   }

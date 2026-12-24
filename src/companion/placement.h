@@ -734,6 +734,11 @@ struct HeldWindow {
 };
 
 struct GuardedWindow {
+  // The app's own procedure, which the guard calls, and whether it takes Unicode
+  // messages. Any thread may change them: read and written under the lock.
+  WNDPROC procedure = nullptr;
+  bool unicode = true;
+  bool overridesMinimum = false;  // minimum_size.h.
   HeldWindow held;
   // Shown from hidden while the shell cloaked it, and not minimized or
   // maximized since: it is coming to the current desktop.
@@ -741,8 +746,8 @@ struct GuardedWindow {
 };
 
 // The windows of this process the guard is on (window_guard.h), and where each
-// is held. The lock guards the map. An entry is used only on its window's own
-// thread and lives until the window is destroyed; app code can end the hold or
+// is held. The lock guards the map. The rest of an entry is used only on its window's
+// own thread and lives until the window is destroyed; app code can end the hold or
 // destroy the window, so look it up again after any call that may run some.
 static std::mutex g_guardedWindowsMutex;
 static std::unordered_map<HWND, GuardedWindow> g_guardedWindows;
