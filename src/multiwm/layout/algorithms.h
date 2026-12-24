@@ -6,12 +6,6 @@ static inline bool Differs(LONG a, LONG b, LONG tol = 1) {
     return (a > b) ? (a - b > tol) : (b - a > tol);
 }
 
-inline double ClampDouble(double value, double minVal, double maxVal) {
-  if (value < minVal) return minVal;
-  if (value > maxVal) return maxVal;
-  return value;
-}
-
 // Divider arithmetic lives in shared/split_geometry.h, so the companion sizes
 // splits with the same code.
 using SharedSplits::AdaptiveSplitSpanBounds;

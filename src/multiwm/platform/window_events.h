@@ -35,8 +35,11 @@ static bool HasTrackedMonitorOwnershipMismatch(HWND hwnd) {
 // --- WinEvent callback -------------------------------------------------------
 //
 // Out-of-context WinEvents are delivered on the WM thread, possibly re-entrantly
-// while other WM code is waiting on a native call. So the callback only observes
-// and posts work; it never changes workspace state. The helpers below each handle
+// while other WM code is waiting on a native call. So the callback observes and
+// posts work, and never changes workspace state. What can't wait for the message
+// it does at once: forget a destroyed window, whose HWND can be reused, end the
+// automatic work on a window the user starts to drag (OnMoveSize), and note which
+// window a ghost stands in for (ResolveGhost). The helpers below each handle
 // one family of events and are called only from WinEventProc.
 
 static bool IsSubscribedWinEvent(DWORD event) {

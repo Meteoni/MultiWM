@@ -2209,7 +2209,7 @@ static void RunTileWorkspaceToggleTests() {
   check(!Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), firstBefore, 1), "the windows are tiled");
 
   // The second press puts them back.
-  Commands::ToggleTilingOff(f.key, monitor, f.Load());
+  Commands::EnterPause(f.key, monitor, f.Load(), L"Tile Workspace toggle");
   {
     const Workspace off = f.Load();
     check(off.Layout() == TileLayout::Floating && off.PausedLayout() == TileLayout::Columns,
@@ -2229,7 +2229,7 @@ static void RunTileWorkspaceToggleTests() {
 
   // The next press tiles again in the toggled-off layout. A window the user
   // moved meanwhile goes back to its new place on the press after.
-  Commands::ToggleTilingOff(f.key, monitor, f.Load());
+  Commands::EnterPause(f.key, monitor, f.Load(), L"Tile Workspace toggle");
   FloatingWindowFixture::AppMove(second, f.workArea.left + 100, f.workArea.top + 120, 420, 300);
   const RECT moved = FloatingWindowFixture::Frame(second);
   Commands::PrepareToTileAgain(f.key, monitor, f.Load());

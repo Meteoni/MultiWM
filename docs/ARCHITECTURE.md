@@ -257,7 +257,10 @@ the display server). GlazeWM has `events/`, `commands/` and `models/`.
 ## How an event becomes window movement
 
 Everything below runs on **one thread**, the WM thread. Windows callbacks
-never change the model directly; they post a message and return.
+never change the model directly; they post a message and return. Only what can't
+wait happens in the callback itself: a destroyed window is forgotten, and a
+window the user starts to drag is freed from automatic work (its queued moves and
+its lease).
 
 ```
 Windows                       platform/window_events.h   WinEventProc filters, QueueWindowEvent posts

@@ -501,7 +501,7 @@ struct SettingsState {
   LONG resizeStepPercent = 5;  // Of the work area's span, per grow/shrink step.
   UINT diagnosticDumpKey = 0;
   // In Manual mode, Tile Workspace on a tiled workspace pauses it and puts its
-  // windows back where they were (Commands::ToggleTilingOff).
+  // windows back where they were (Commands::EnterPause).
   bool tileWorkspaceToggles = false;
   // Held with an arrow key for each arrow action (ArrowHotkeyBinding); 0 is off.
   UINT arrowFocusModifiers = 0;

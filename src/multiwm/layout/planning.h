@@ -130,40 +130,6 @@ static bool BuildAdaptiveDwindleLayout(
   }
 
   const LONG maximumSpan = std::max(RectWidth(workArea), RectHeight(workArea));
-  auto requiredSpan = [&](LONG first, LONG tail, size_t splitIndex,
-                          bool adaptive) {
-    const double fixedRatio = ClampSplitRatio(ratios[splitIndex]);
-    auto fits = [&](LONG span) {
-      if (span < 2) return false;
-      const LONG usable = UsableSplitSpan(span, gap);
-      if (usable < 2) return false;
-
-      const LONG currentAllocated = SplitLeadingSpan(usable, fixedRatio);
-      if (currentAllocated >= first && usable - currentAllocated >= tail) {
-        return true;
-      }
-      if (!adaptive) return false;
-
-      const auto [minimumAdaptive, maximumAdaptive] = AdaptiveSplitSpanBounds(usable, fixedRatio, adaptiveDeviation);
-      const LONG lower = std::max(first, minimumAdaptive);
-      const LONG upper = std::min(usable - tail, maximumAdaptive);
-      return lower <= upper;
-    };
-
-    if (!fits(maximumSpan)) return maximumSpan + 1;
-    LONG low = 2;
-    LONG high = maximumSpan;
-    while (low < high) {
-      const LONG middle = low + (high - low) / 2;
-      if (fits(middle)) {
-        high = middle;
-      } else {
-        low = middle + 1;
-      }
-    }
-    return low;
-  };
-
   // Minimum extent of each recursive tail. Fixed descendants preserve their
   // current ratios; adaptive descendants contribute only the space they need
   // within the permitted distance from their saved ratios.
@@ -174,11 +140,11 @@ static bool BuildAdaptiveDwindleLayout(
     SIZE combined{
         std::max(first.cx, tail.cx),
         std::max(first.cy, tail.cy)};
-    const bool adaptive = splitIndex < adaptiveSplitCount;
+    const SharedSplits::SplitFit fit{ratios[splitIndex], splitIndex < adaptiveSplitCount, adaptiveDeviation};
     if (AlternatingAxis(FirstSplitAxis(workArea), splitIndex) == Axis::X) {
-      combined.cx = requiredSpan(first.cx, tail.cx, splitIndex, adaptive);
+      combined.cx = SharedSplits::RequiredSplitSpan(fit, gap, first.cx, tail.cx, maximumSpan);
     } else {
-      combined.cy = requiredSpan(first.cy, tail.cy, splitIndex, adaptive);
+      combined.cy = SharedSplits::RequiredSplitSpan(fit, gap, first.cy, tail.cy, maximumSpan);
     }
     subtreeMinimums[splitIndex] = combined;
   }
@@ -204,17 +170,10 @@ static bool BuildAdaptiveDwindleLayout(
     const LONG tailMinimum = vertical
         ? subtreeMinimums[splitIndex + 1].cx
         : subtreeMinimums[splitIndex + 1].cy;
-    const LONG desired = SplitLeadingSpan(usable, ClampSplitRatio(ratios[splitIndex]));
-    LONG firstSpan = desired;
-    if (desired < firstMinimum || usable - desired < tailMinimum) {
-      const auto [minimumAdaptive, maximumAdaptive] =
-          AdaptiveSplitSpanBounds(usable, ratios[splitIndex], adaptiveDeviation);
-      const LONG lower = std::max(firstMinimum, minimumAdaptive);
-      const LONG upper = std::min(usable - tailMinimum, maximumAdaptive);
-      if (lower > upper) return false;
-      firstSpan = std::clamp<LONG>(desired, lower, upper);
-    }
-    ratios[splitIndex] = static_cast<double>(firstSpan) / usable;
+    const std::optional<LONG> firstSpan =
+        SharedSplits::FitSplitFirstSpan({ratios[splitIndex], true, adaptiveDeviation}, usable, firstMinimum, tailMinimum);
+    if (!firstSpan) return false;
+    ratios[splitIndex] = static_cast<double>(*firstSpan) / usable;
     LayoutDwindle(
         workArea, gap, 0, windows.size(), ratios,
         g_settings.reverseDwindle, FirstSplitAxis(workArea), rects, &splits);
