@@ -699,9 +699,7 @@ static std::optional<ConformanceWorkspace> LoadFloatingLeaseWorkspace(HWND hwnd)
 static void RetryFloatingPlacement(HWND hwnd, const ConformanceLease& lease, ConformanceWorkspace& owner) {
   Workspace& workspace = owner.workspace;
   const FloatingPlacementHint hint = *workspace.Find(hwnd)->pendingFloatingPlacement;
-  if (PlaceFloatingWindowByHint(owner.key, workspace, hwnd, hint, &lease)) {
-    workspace.ClearPendingFloatingPlacement(hwnd);
-  }
+  PlaceFloatingWindowByHint(owner.key, workspace, hwnd, hint, &lease);
   // One that stopped before placing anything still counts.
   ConformanceLease after;
   if (ReadConformanceLease(hwnd, &after) == ConformanceLeaseReadResult::Active &&
@@ -837,22 +835,18 @@ static void FinalizeExpiredFloatingLease(HWND hwnd, ConformanceLease lease) {
     // it keeps the app's frame, as below.
     if (waiting) {
       const FloatingPlacementHint hint = *record->pendingFloatingPlacement;
-      if (PlaceFloatingWindowByHint(owner->key, workspace, hwnd, hint, &lease)) workspace.ClearPendingFloatingPlacement(hwnd);
+      PlaceFloatingWindowByHint(owner->key, workspace, hwnd, hint, &lease);
       g_workspaces.Save(owner->key, workspace);
       return;
     }
     const UINT dpi = Platform::Monitors::GetMonitorEffectiveDpi(owner->key.ResolveMonitor());
     const auto frameLimits = FloatingFrameLimits(record->constraints, dpi);
     if (lease.followAppSize || !frameLimits || FrameWithinLimits(lease.expectedRect, *frameLimits)) {
-      PlacementResult result = PlacementResult::SuppressedByPhysicalState;
-      PlaceFloatingWindow(workspace, hwnd, dpi, lease.expectedRect,
-                          lease.followAppSize, &result, &limits, &lease, lease.followAppSize);
       // Busy again: it waits for this frame until it answers (RetryAfterAnswer).
-      if (result == PlacementResult::Unresponsive) {
-        workspace.AwaitFloatingPlacement(hwnd, {.intent = FloatingPlacementIntent::RetryFrame,
-                                                .retryFrame = lease.expectedRect,
-                                                .followAppSize = lease.followAppSize});
-      }
+      PlaceFloatingWindow(workspace, hwnd, dpi, {lease.expectedRect, lease.followAppSize, lease.followAppSize},
+                          {.intent = FloatingPlacementIntent::RetryFrame, .retryFrame = lease.expectedRect,
+                           .followAppSize = lease.followAppSize},
+                          &limits, &lease);
       g_workspaces.Save(owner->key, workspace);
       return;
     }

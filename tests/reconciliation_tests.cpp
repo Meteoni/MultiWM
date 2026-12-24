@@ -4692,6 +4692,18 @@ static void RunUnresponsiveFloatingPlacementTests() {
   check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), stepped) && lease(),
         "the retry applies the step, and the lease holds it");
 
+  // Another placement that goes through replaces a step still waiting, as Reset
+  // Window Size does: the step's frame doesn't come back later.
+  FloatingWindowFixture::ClearLeases();
+  check(pause(), "pause the window before another step");
+  check(f.Step(hwnd, 1) && record().pendingFloatingPlacement, "the step waits for the app");
+  check(resume(), "the app answers before the step is retried");
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::NewWindowCenter) && !record().pendingFloatingPlacement,
+        "a placement that goes through ends the wait for the step");
+  const RECT reset = FloatingWindowFixture::Frame(hwnd);
+  Placement::ArrangeWorkspace(f.key);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), reset), "and the next arrangement leaves it there");
+
   // A window being dragged isn't placed under the user.
   awaitCenter(TileLayout::Floating, false);
   Gestures::g_moveSize.startRects[hwnd] = FloatingWindowFixture::Frame(hwnd);

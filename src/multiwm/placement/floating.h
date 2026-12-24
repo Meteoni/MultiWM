@@ -20,47 +20,73 @@ static FloatingPlacementHint MakeFloatingPlacementHintFromGesture(
   return hint;
 }
 
-// Places a floating window at `target` under a floating lease, as a tile is
-// placed (PlaceUnderLease); a window being dragged isn't placed. The frame it
-// ends up with is remembered, captured at `dpi`. False when it wasn't placed,
-// and nothing is remembered; `outResult` then says why, if a placement was
-// tried. A window MultiWM may not move stops waiting for one. `limits`: its
-// size limits, asked just before for a placement that resizes it.
-static bool PlaceFloatingWindow(
-    Workspace& workspace, HWND hwnd, UINT dpi, const RECT& target, bool positionOnly,
-    PlacementResult* outResult = nullptr, const ConstraintProbeRefresh* limits = nullptr,
-    const ConformanceLease* repairing = nullptr, bool followAppSize = false, bool mayRetry = true) {
+// Where a floating placement puts a window (PlanFloatingTarget).
+struct FloatingTarget {
+  RECT frame{};
+  bool moveOnly = false;       // Only moved: the window keeps its size.
+  bool followAppSize = false;  // Its lease keeps the app's size centred where `frame` is.
+};
+
+// Tries a floating placement once: places the window at `target` under a
+// floating lease, as a tile is placed (PlaceUnderLease). The one place that
+// settles whether the window still waits for a placement:
+//  - placed, or adjusted by the app: it waits no more, and the frame it ends up
+//    with is remembered, captured at `dpi`;
+//  - not answered or refused: it waits for `owed`, which the lease retries;
+//  - refused with no lease (leases off, or a retry after it ended), or MultiWM
+//    may not move it: it waits no more. Nothing else would give up a refusal,
+//    and each arrangement would send it again.
+// A window being dragged isn't placed, and what it waits for stays. `limits`:
+// its size limits, asked just before for a placement that resizes it. Returns
+// how it went; SuppressedByPhysicalState when nothing was tried.
+static PlacementResult PlaceFloatingWindow(
+    Workspace& workspace, HWND hwnd, UINT dpi, const FloatingTarget& target, FloatingPlacementHint owed,
+    const ConstraintProbeRefresh* limits, const ConformanceLease* repairing) {
   const WindowRecord* record = workspace.Find(hwnd);
   // A pin is placed only once, as it leaves its tile; a floating one never.
-  if (!record || (record->pinned && record->state != ManageState::Suspended)) return false;
+  if (!record || (record->pinned && record->state != ManageState::Suspended)) {
+    return PlacementResult::SuppressedByPhysicalState;
+  }
   // The user is dragging or resizing it: placing it now would snap it back
   // mid-gesture. The gesture's end decides where it goes.
-  if (Gestures::IsMoveSizeGestureInProgress(hwnd)) return false;
+  if (Gestures::IsMoveSizeGestureInProgress(hwnd)) return PlacementResult::SuppressedByPhysicalState;
   const bool member = IsFloatingPlacementMember(workspace, *record);
-  const LeasedPlacementOutcome placed = PlaceUnderLease(
-      workspace, hwnd,
-      {.target = target,
-       .lease = member ? std::optional{ConformanceLeaseKind::Floating} : std::nullopt,
-       .positionOnly = positionOnly,
-       .followAppSize = followAppSize,
-       .limits = limits,
-       .repairing = repairing,
-       .mayRetry = mayRetry});
-  const PlacementObservation& observation = placed.observation;
-  if (outResult) *outResult = observation.result;
-  if (observation.result == PlacementResult::AccessDenied) {
-    workspace.ClearPendingFloatingPlacement(hwnd);
-    return false;
+  const PlacementObservation observation =
+      PlaceUnderLease(workspace, hwnd,
+                      {.target = target.frame,
+                       .lease = member ? std::optional{ConformanceLeaseKind::Floating} : std::nullopt,
+                       .positionOnly = target.moveOnly,
+                       .followAppSize = target.followAppSize,
+                       .limits = limits,
+                       .repairing = repairing,
+                       .mayRetry = !owed.alreadyAttempted})
+          .observation;
+  switch (observation.result) {
+    case PlacementResult::Success:
+    case PlacementResult::AdjustedByWindow:
+      workspace.ClearPendingFloatingPlacement(hwnd);
+      workspace.RememberFloatingGeometry(
+          hwnd, IsRectEmpty(&observation.observed) ? target.frame : observation.observed, dpi);
+      ++Diagnostics::g_runtime.counters.floatingGeometryRepairs;
+      break;
+    case PlacementResult::AccessDenied:
+      workspace.ClearPendingFloatingPlacement(hwnd);
+      break;
+    case PlacementResult::Refused:
+      if (ReadConformanceLease(hwnd, nullptr) == ConformanceLeaseReadResult::Missing) {
+        workspace.ClearPendingFloatingPlacement(hwnd);
+        break;
+      }
+      [[fallthrough]];
+    case PlacementResult::Unresponsive:
+      owed.alreadyAttempted = true;
+      if (member) workspace.AwaitFloatingPlacement(hwnd, owed);
+      break;
+    case PlacementResult::SuppressedByPhysicalState:
+    case PlacementResult::Dead:
+      break;
   }
-  if (observation.result != PlacementResult::Success &&
-      observation.result != PlacementResult::AdjustedByWindow) {
-    return false;
-  }
-
-  const RECT observed = IsRectEmpty(&observation.observed) ? target : observation.observed;
-  workspace.RememberFloatingGeometry(hwnd, observed, dpi);
-  ++Diagnostics::g_runtime.counters.floatingGeometryRepairs;
-  return true;
+  return observation.result;
 }
 
 static std::optional<SharedGeometry::FrameLimits> FloatingFrameLimits(
@@ -145,26 +171,6 @@ static bool CanGrabFloatingFrame(const RECT& frame, UINT dpi) {
   return check.reachable;
 }
 
-// A lease's deadline gives up a floating placement refused at every retry
-// (FinalizeExpiredFloatingLease). Without a lease (leases off, or a retry after
-// it ended) nothing would, and each arrangement would send it again: when
-// `result` is such a refusal, `hwnd` stops waiting for it. True then.
-static bool GiveUpRefusalWithoutLease(Workspace& workspace, HWND hwnd, PlacementResult result) {
-  ConformanceLease lease;
-  if (result != PlacementResult::Refused ||
-      ReadConformanceLease(hwnd, &lease) != ConformanceLeaseReadResult::Missing) {
-    return false;
-  }
-  workspace.ClearPendingFloatingPlacement(hwnd);
-  return true;
-}
-
-// Where a floating placement puts a window (PlanFloatingTarget).
-struct FloatingTarget {
-  RECT frame{};
-  bool moveOnly = false;       // Only moved: the window keeps its size.
-  bool followAppSize = false;  // Its lease keeps the app's size centred where `frame` is.
-};
 
 // Plans the floating placement `hint` (not RetryFrame) asks for `hwnd`, a
 // window of `workspace` on `monitor`, by the rule both mods share
@@ -283,7 +289,9 @@ static std::optional<FloatingTarget> PlanFloatingTarget(
 }
 
 // Places a floating window as `hint` asks (PlanFloatingTarget). A retry goes
-// where its placement went before (RetryFrame).
+// where its placement went before (RetryFrame), unless the window has outgrown
+// that frame. True when it was placed; PlaceFloatingWindow settles whether it
+// still waits for the placement.
 static bool PlaceFloatingWindowByHint(
     const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd,
     const FloatingPlacementHint& hint, const ConformanceLease* repairing = nullptr) {
@@ -301,58 +309,42 @@ static bool PlaceFloatingWindowByHint(
 
   Platform::Monitors::WorkspaceMetrics metrics;
   if (!Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) return false;
-  const UINT targetDpi = metrics.dpi;
 
+  ConstraintProbeRefresh limits;
+  const ConstraintProbeRefresh* asked = nullptr;
+  auto askLimits = [&] {
+    asked = &limits;
+    return AskFloatingSizeLimits(workspace, hwnd, metrics.dpi, &limits);
+  };
+  FloatingPlacementHint owed = hint;
+  std::optional<FloatingTarget> target;
   if (hint.intent == FloatingPlacementIntent::RetryFrame) {
-    RECT target = hint.retryFrame;
-    ConstraintProbeRefresh limits;
-    const bool resizes = !hint.followAppSize && PlacementResizes(hwnd, target);
+    owed.alreadyAttempted = true;
+    target = FloatingTarget{hint.retryFrame, hint.followAppSize, hint.followAppSize};
     if (hint.followAppSize) {
       RECT current{};
       if (!Platform::Windows::GetWindowFrameRect(hwnd, &current)) return false;
-      target = SharedGeometry::CenteredRect(SharedGeometry::RectCenter(target),
-                                            SharedGeometry::Width(current), SharedGeometry::Height(current));
-    } else if (resizes) {
-      const auto frameLimits = AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits);
-      if (frameLimits && !FrameWithinLimits(target, *frameLimits)) {
+      target->frame = SharedGeometry::CenteredRect(SharedGeometry::RectCenter(hint.retryFrame),
+                                                   SharedGeometry::Width(current), SharedGeometry::Height(current));
+    } else if (PlacementResizes(hwnd, hint.retryFrame)) {
+      const auto frameLimits = askLimits();
+      if (frameLimits && !FrameWithinLimits(hint.retryFrame, *frameLimits)) {
         workspace.ClearPendingFloatingPlacement(hwnd);
         CancelConformanceLease(hwnd);
         return false;
       }
     }
-    PlacementResult result = PlacementResult::SuppressedByPhysicalState;
-    const bool placed = PlaceFloatingWindow(workspace, hwnd, targetDpi, target, hint.followAppSize, &result,
-                                            resizes ? &limits : nullptr, repairing, hint.followAppSize, false);
-    GiveUpRefusalWithoutLease(workspace, hwnd, result);
-    return placed;
+  } else {
+    target = PlanFloatingTarget(workspace, hwnd, hint, monitor, metrics, askLimits);
+    if (!target) return false;
   }
-
-  ConstraintProbeRefresh limits;
-  const ConstraintProbeRefresh* asked = nullptr;
-  const std::optional<FloatingTarget> target = PlanFloatingTarget(workspace, hwnd, hint, monitor, metrics, [&] {
-    asked = &limits;
-    return AskFloatingSizeLimits(workspace, hwnd, targetDpi, &limits);
-  });
-  if (!target) return false;
   // The window can enter a non-participating physical state while the placement
   // target is being calculated. Never overwrite it.
   if (Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) {
     return false;
   }
-  PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, targetDpi, target->frame, target->moveOnly, &result, asked, repairing,
-                          target->followAppSize, !hint.alreadyAttempted)) return true;
-  if (GiveUpRefusalWithoutLease(workspace, hwnd, result)) return false;
-  // As for a tile, an app that didn't answer or refused is tried again by the
-  // lease (PlaceUnderLease); the window waits for this placement meanwhile.
-  const WindowRecord* placed = workspace.Find(hwnd);
-  if ((result == PlacementResult::Unresponsive || result == PlacementResult::Refused) && placed &&
-      IsFloatingPlacementMember(workspace, *placed)) {
-    FloatingPlacementHint retry = hint;
-    retry.alreadyAttempted = true;
-    workspace.AwaitFloatingPlacement(hwnd, retry);
-  }
-  return false;
+  const PlacementResult result = PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, owed, asked, repairing);
+  return result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow;
 }
 
 // Where PlaceFloatingWindowByHint will put `hwnd`, a window of `trial` on
@@ -482,20 +474,16 @@ static StepResult StepFloatingWindow(
   const auto target = plan(current, metrics, limits);
   if (!target) return StepResult::Unchanged;
   const bool followAppSize = !resizes && record->sizeOrigin == Model::SizeOrigin::App;
-  workspace.ClearPendingFloatingPlacement(hwnd);
-  PlacementResult result = PlacementResult::SuppressedByPhysicalState;  // Unless a placement is tried.
-  if (PlaceFloatingWindow(workspace, hwnd, metrics.dpi, *target, !resizes, &result, resizes ? &asked : nullptr,
-                          nullptr, followAppSize)) {
-    return StepResult::Done;
-  }
-  const WindowRecord* placed = workspace.Find(hwnd);
-  if ((result != PlacementResult::Unresponsive && result != PlacementResult::Refused) || !placed ||
-      !IsFloatingPlacementMember(workspace, *placed)) {
-    return StepResult::Failed;
-  }
-  workspace.AwaitFloatingPlacement(hwnd, {.intent = FloatingPlacementIntent::RetryFrame,
-                                          .retryFrame = *target, .followAppSize = followAppSize});
-  return StepResult::Done;
+  workspace.ClearPendingFloatingPlacement(hwnd);  // The step replaces it.
+  const PlacementResult result = PlaceFloatingWindow(
+      workspace, hwnd, metrics.dpi, {*target, !resizes, followAppSize},
+      {.intent = FloatingPlacementIntent::RetryFrame, .retryFrame = *target, .followAppSize = followAppSize},
+      resizes ? &asked : nullptr, nullptr);
+  if (result == PlacementResult::Success || result == PlacementResult::AdjustedByWindow) return StepResult::Done;
+  return (result == PlacementResult::Unresponsive || result == PlacementResult::Refused) &&
+                 IsFloatingPlacementMember(workspace, *workspace.Find(hwnd))
+             ? StepResult::Done
+             : StepResult::Failed;
 }
 
 // False when it can't be placed, or nothing changed.
@@ -617,8 +605,8 @@ static void RememberFloatingLayoutFrames(Workspace& workspace, UINT dpi) {
 }
 
 // Places each window of the workspace at `key` that waits for a floating
-// placement (WindowRecord::pendingFloatingPlacement) and can be placed now,
-// clears what it placed and saves the workspace if it tried any. One that
+// placement (WindowRecord::pendingFloatingPlacement) and can be placed now, and
+// saves the workspace if it tried any. One that
 // can't be placed yet (minimized, cloaked or hung) keeps waiting for a later
 // arrangement; one that doesn't answer is also retried by its lease
 // (PlaceUnderLease); one MultiWM can't move stops waiting.
@@ -642,7 +630,7 @@ static void PlaceWindowsAwaitingFloatingPlacement(const DesktopMonitorKey& key) 
                              record->lastPlacementResult == PlacementResult::Refused) &&
                                     ReadConformanceLease(hwnd, &lease) == ConformanceLeaseReadResult::Active &&
                                     lease.kind == ConformanceLeaseKind::Floating ? &lease : nullptr;
-    if (PlaceFloatingWindowByHint(key, workspace, hwnd, hint, repairing)) workspace.ClearPendingFloatingPlacement(hwnd);
+    PlaceFloatingWindowByHint(key, workspace, hwnd, hint, repairing);
     changed = true;  // Placed, or its result recorded.
   }
   if (changed) g_workspaces.Save(key, workspace);
