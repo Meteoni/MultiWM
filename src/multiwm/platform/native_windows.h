@@ -449,23 +449,6 @@ static std::vector<HWND> CollectTileWindows(HMONITOR monitor, const GUID& deskto
   return std::move(CollectTileWindowsForMonitors({monitor}, desktopId).front());
 }
 
-// Captures Win32 geometry/capability observations before the pure Workspace
-// importer interprets them as ordering and layout weights.
-static std::vector<WorkspaceGeometryItem> CaptureWorkspaceGeometry(
-    const std::vector<HWND>& windows, HMONITOR monitor, const RECT& workArea) {
-  std::vector<WorkspaceGeometryItem> items;
-  items.reserve(windows.size());
-  for (HWND hwnd : windows) {
-    RECT rect{};
-    if (!GetWindowFrameRect(hwnd, &rect) ||
-        MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) != monitor) {
-      rect = workArea;
-    }
-    items.push_back({MakeWindowRecord(hwnd, ManageState::Tiled), rect});
-  }
-  return items;
-}
-
 bool IsWindowCloaked(HWND hwnd) {
   DWORD cloaked = 0;
   DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));

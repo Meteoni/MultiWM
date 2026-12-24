@@ -249,11 +249,6 @@ struct PlacementObservation {
   RECT before{};  // The frame immediately before placement, when known.
 };
 
-struct WorkspaceGeometryItem {
-  WindowRecord record{};
-  RECT frame{};
-};
-
 // The logical state of one workspace: one virtual desktop on one monitor.
 //
 // A Workspace is a plain value. Copying it is cheap enough, and it never talks
@@ -493,14 +488,6 @@ class Workspace {
   // Never a pin: pins stay with their workspace (Reconcile::MigrateManagedWindow
   // refuses them), and one would arrive tiled, breaking the invariants.
   void AdmitMigrated(WindowRecord record, HWND anchor = nullptr);
-  // Copies remembered floating frames from `source` for windows known here.
-  void MergeRememberedFloatingGeometryFrom(const Workspace& source);
-  // Copies what `source` remembers for switching back to each layout (weights,
-  // Dwindle ratios, the BSP tree) and, outside Master + Stack, its master ratio:
-  // what adopting the current layout's geometry doesn't produce.
-  void MergeRememberedLayoutGeometryFrom(const Workspace& source);
-  // Copies every non-tiled record from `source`, overwriting same-HWND records.
-  void MergeNonTiledRecordsFrom(const Workspace& source);
   // Forgets `invalidWindows` and recreates records for tiled windows that lost
   // theirs. Used by arrangement to repair a workspace before placing it.
   void RepairForArrangement(
@@ -530,6 +517,13 @@ class Workspace {
   bool LearnBspResize(
       const RECT& workArea, LONG gap, size_t resizedIndex,
       const ::MoveSizeGesture& gesture);
+
+  // Learns the order, weights and master ratio of Master + Stack or a grid
+  // layout from `frames`, one per tiled window in the current order (Tile
+  // Workspace, to keep a layout the user arranged by hand). The master stays
+  // master; everything else known about the windows stays as it is. Does
+  // nothing in other layouts.
+  void LearnTiledFrames(const RECT& workArea, LONG gap, const std::vector<RECT>& frames);
 
   // --- Window-size commands (defined in layout/resize_steps.h) ---------------
   //
@@ -566,15 +560,6 @@ class Workspace {
   bool Validate(
       const DesktopMonitorKey& key, const wchar_t* context = L"workspace",
       std::vector<std::wstring>* errors = nullptr, bool logFailures = true) const;
-
-  // Builds a workspace whose order and weights reproduce the given window
-  // frames (used by Tile Workspace to keep a layout the user arranged by hand).
-  // Pure: uses only the captured frames, never live windows.
-  static Workspace AdoptGeometry(
-      TileLayout layout, const RECT& workArea, LONG gap,
-      double fallbackMasterRatio,
-      const std::vector<WorkspaceGeometryItem>& items,
-      HWND preferredFirstWin = nullptr);
  private:
   // tests/model_tests.cpp reads the whole state, to tell visited states apart.
   friend struct WorkspaceInspector;
@@ -837,6 +822,5 @@ using Model::SuspensionReason;
 using Model::WindowConstraints;
 using Model::WindowRecord;
 using Model::Workspace;
-using Model::WorkspaceGeometryItem;
 using Model::WorkspaceRepository;
 

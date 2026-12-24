@@ -296,16 +296,11 @@ static void ShowWindowConstraintConflict(
   ShowAppToast(ConstraintConflictToast(workspace, FindConflictingWindows(workspace, rects), fallback), monitor);
 }
 
-static bool FloatWindowAfterFailure(
-    const DesktopMonitorKey& key, Workspace& workspace, HWND hwnd) {
+// Floats a window that lost its tile. It waits for its floating place, which the
+// arrangement gives it as it ends, or a later one if it can't be placed yet.
+static bool FloatWindowAfterFailure(Workspace& workspace, HWND hwnd) {
   if (!workspace.Float(hwnd)) return false;
-  FloatingPlacementHint hint;
-  hint.intent = FloatingPlacementIntent::FailureCenter;
-  if (!PlaceFloatingWindowByHint(key, workspace, hwnd, hint)) {
-    Diagnostics::RecordEvent(
-        L"failure float geometry reset failed hwnd=%p desktop=%08X",
-        hwnd, key.desktopId.Data1);
-  }
+  workspace.AwaitFloatingPlacement(hwnd, {FloatingPlacementIntent::FailureCenter});
   return true;
 }
 
@@ -353,7 +348,7 @@ static bool FloatAutomaticOverflowWindow(
   const uint64_t generation = record->tilingGeneration;
   const bool route = AutomaticOverflowRoutes();
   const bool announce = LayoutPolicyOf(workspace.Layout()).announcesSpaceFloats && reason != SpaceFloatReason::CountLimit;
-  if (!(route ? workspace.Float(hwnd) : FloatWindowAfterFailure(key, workspace, hwnd))) return false;
+  if (!(route ? workspace.Float(hwnd) : FloatWindowAfterFailure(workspace, hwnd))) return false;
   if (route) {
     g_wm.overflow.windows.insert(hwnd);
     g_wm.overflow.queue.push_back(
@@ -731,7 +726,7 @@ static ArrangementStep ReleaseConstraintVictim(
   const bool floated = useOverflow
       ? FloatAutomaticOverflowWindow(key, workspace, victim.hwnd, SpaceFloatReason::CannotFit, context.localFloats,
                                      shortSide)
-      : FloatWindowAfterFailure(key, workspace, victim.hwnd);
+      : FloatWindowAfterFailure(workspace, victim.hwnd);
   if (!floated) {
     g_workspaces.Save(key, workspace);
     return ArrangementStep::Finished;
@@ -959,7 +954,7 @@ static ArrangementStep ApplyWorkspacePlacements(
     Diagnostics::RecordEvent(
         L"placement failure forced hwnd=%p to per-window Floating (result=%d)",
         hwnd, static_cast<int>(record->lastPlacementResult));
-    participationChanged |= FloatWindowAfterFailure(key, workspace, hwnd);
+    participationChanged |= FloatWindowAfterFailure(workspace, hwnd);
   }
 
   if (!participationChanged) {

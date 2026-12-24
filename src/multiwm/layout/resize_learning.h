@@ -260,6 +260,49 @@ bool Workspace::LearnGridResize(
   return changed;
 }
 
+void Workspace::LearnTiledFrames(const RECT& workArea, LONG gap, const std::vector<RECT>& frames) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::LearnTiledFrames");
+  const bool masterStack = IsMasterStackLayout(layout_);
+  if ((!masterStack && !IsGridLayout(layout_)) || frames.empty() || frames.size() != windows_.size()) return;
+  SyncLayoutState();
+
+  // Columns and the horizontal stack run left to right, the others top to bottom.
+  const bool alongX = layout_ == TileLayout::Columns || layout_ == TileLayout::MasterStackH;
+  struct Slot {
+    HWND hwnd;
+    LONG start;
+    LONG size;
+  };
+  std::vector<Slot> slots;
+  for (size_t i = masterStack ? 1 : 0; i < windows_.size(); ++i) {
+    const RECT& frame = frames[i];
+    slots.push_back({windows_[i], alongX ? frame.left : frame.top,
+                     std::max<LONG>(1, alongX ? SharedGeometry::Width(frame) : SharedGeometry::Height(frame))});
+  }
+  if (slots.empty()) return;  // A lone master fills the work area, whatever its share.
+  std::stable_sort(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) { return a.start < b.start; });
+
+  // The weights keep their sum, as in a drag, so a new slot's weight still
+  // means the same share.
+  std::vector<double>& weights = *CurrentLayoutWeights();
+  double weightSum = 0.0, sizeSum = 0.0;
+  for (double weight : weights) weightSum += weight;
+  for (const Slot& slot : slots) sizeSum += slot.size;
+  windows_.resize(masterStack ? 1 : 0);
+  weights.clear();
+  for (const Slot& slot : slots) {
+    windows_.push_back(slot.hwnd);
+    weights.push_back(slot.size * weightSum / sizeSum);
+  }
+
+  if (masterStack) {
+    const LONG span = (alongX ? SharedGeometry::Height(workArea) : SharedGeometry::Width(workArea)) - gap;
+    const LONG master = alongX ? SharedGeometry::Height(frames.front()) : SharedGeometry::Width(frames.front());
+    if (span > 1) masterRatio_ = Layout::ClampSplitRatio(static_cast<double>(std::max<LONG>(1, master)) / span);
+  }
+  DebugValidateMutation(L"Workspace::LearnTiledFrames");
+}
+
 // How far a drag of the window at `resizedIndex` (visible cell `resizedRect`)
 // moved the leading side of Dwindle split `splitIndex`, along the split's axis:
 // positive when the leading side grows, 0 when the window's dragged edge isn't

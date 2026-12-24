@@ -2046,25 +2046,88 @@ static void RunTileWorkspaceGeometryTests() {
   const Workspace dwindleBefore = dwindle;
   check(!adopt(dwindle) && dwindle.HasSameLayoutStateAs(dwindleBefore), "Tile Workspace keeps Dwindle's ratios");
 
-  // Adopting Master + Stack geometry builds a new workspace; it keeps what the
-  // other layouts remember, so switching back finds the turned tree. Frames
-  // are given rather than read back, so only the merge is under test.
+  // Learning Master + Stack geometry keeps what the other layouts remember, so
+  // switching back finds the turned tree.
   Workspace master = workspace;
   master.SetLayout(TileLayout::MasterStack);
-  std::vector<RECT> frames;
-  check(Layout::BuildWorkspaceLayoutPlan(master, fixture.workArea, fixture.metrics.gap, &frames) ==
-            Layout::LayoutPlanStatus::Success,
-        "plan the Master + Stack frames");
-  std::vector<WorkspaceGeometryItem> items;
-  for (size_t i = 0; i < master.TiledWindows().size(); ++i) {
-    items.push_back({*master.Find(master.TiledWindows()[i]), frames[i]});
-  }
-  Workspace adopted = Workspace::AdoptGeometry(TileLayout::MasterStack, fixture.workArea, fixture.metrics.gap, 0.5,
-                                               items, master.TiledWindows().front());
-  adopted.MergeRememberedLayoutGeometryFrom(master);
+  g_workspaces.Save(fixture.key, master);
+  Placement::ArrangeWorkspace(fixture.key);
+  master = fixture.Load();
+  Workspace adopted = master;
+  check(adopt(adopted), "Tile Workspace learns Master + Stack geometry");
   check(adopted.TiledWindows() == master.TiledWindows(), "adopting keeps the Master + Stack order");
   adopted.SetLayout(TileLayout::Bsp);
   check(adopted.Bsp() == arranged, "adopting keeps the tree BSP remembers");
+
+  // Only the layout is learned: what MultiWM knows about each window stays.
+  const HWND first = fixture.hwnd;
+  Workspace columns;
+  columns.SetLayout(TileLayout::Columns);
+  WindowRecord monitorFixed = FloatingWindowFixture::Record(first);
+  monitorFixed.automaticOverflowMonitorFixed = true;
+  columns.AdmitTiled(monitorFixed);
+  columns.AdmitTiled(FloatingWindowFixture::Record(second));
+  columns.AdmitTiled(FloatingWindowFixture::Record(third));
+  g_workspaces.Save(fixture.key, columns);
+  Placement::ArrangeWorkspace(fixture.key);
+  const RECT firstFrame = FloatingWindowFixture::Frame(first);
+  const RECT thirdFrame = FloatingWindowFixture::Frame(third);
+  FloatingWindowFixture::AppMove(first, thirdFrame.left, thirdFrame.top, Layout::RectWidth(thirdFrame),
+                                 Layout::RectHeight(thirdFrame));
+  FloatingWindowFixture::AppMove(third, firstFrame.left, firstFrame.top, Layout::RectWidth(firstFrame),
+                                 Layout::RectHeight(firstFrame));
+  columns = fixture.Load();
+  const Workspace before = columns;
+  check(adopt(columns) && columns.TiledWindows() == std::vector<HWND>{third, second, first},
+        "Tile Workspace learns the order the user arranged by hand");
+  for (HWND window : before.TiledWindows()) {
+    const WindowRecord& was = *before.Find(window);
+    const WindowRecord& is = *columns.Find(window);
+    check(is.tilingGeneration == was.tilingGeneration, "learning a new order keeps the order windows arrived in");
+    check(is.automaticOverflowMonitorFixed == was.automaticOverflowMonitorFixed,
+          "a monitor a rule fixed stays fixed");
+    check(was.constraints.valid && is.constraints.valid && is.settling == was.settling &&
+              EqualRect(&is.lastRequestedRect, &was.lastRequestedRect),
+          "size limits, settling and the last placement are kept");
+  }
+
+  // A window that arrives later gets a slot like the ones already there.
+  const HWND fourth = fixture.CreateTestWindow(nullptr);
+  columns.AdmitTiled(FloatingWindowFixture::Record(fourth));
+  std::vector<RECT> plan;
+  check(Layout::BuildWorkspaceLayoutPlan(columns, fixture.workArea, fixture.metrics.gap, &plan) ==
+                Layout::LayoutPlanStatus::Success &&
+            Layout::RectWidth(plan.back()) > Layout::RectWidth(fixture.workArea) / 5,
+        "a window that arrives after Tile Workspace gets an even share, not a sliver");
+
+  // Slot sizes a new desktop inherited still wait for the windows to come.
+  Workspace uneven = before;
+  MoveSizeGesture resize;
+  resize.hasRects = true;
+  resize.start = resize.end = firstFrame;
+  resize.end.right += Layout::RectWidth(firstFrame) / 2;
+  check(uneven.LearnGridResize(fixture.workArea, fixture.metrics.gap, 0, resize), "size the columns unevenly");
+  Workspace inherited = uneven.EmptyWithInheritedLayoutSettings();
+  inherited.AdmitTiled(FloatingWindowFixture::Record(first));
+  g_workspaces.Save(fixture.key, inherited);
+  Placement::ArrangeWorkspace(fixture.key);
+  inherited = fixture.Load();
+  check(adopt(inherited), "Tile Workspace learns a lone window's column");
+  inherited.AdmitTiled(FloatingWindowFixture::Record(second));
+  check(std::abs(inherited.GridWeights()[0] / inherited.GridWeights()[1] -
+                 uneven.GridWeights()[0] / uneven.GridWeights()[1]) < 0.01,
+        "and keeps the sizes inherited for the next ones");
+
+  // A lone window fills the work area, which says nothing about the master's share.
+  Workspace alone;
+  alone.SetLayout(TileLayout::MasterStack);
+  alone.SetMasterRatio(0.6);
+  alone.AdmitTiled(FloatingWindowFixture::Record(first));
+  g_workspaces.Save(fixture.key, alone);
+  Placement::ArrangeWorkspace(fixture.key);
+  alone = fixture.Load();
+  adopt(alone);
+  check(alone.MasterRatio() == 0.6, "Tile Workspace with one window keeps the master ratio");
   std::printf("Passed %u Tile Workspace geometry checks.\n", check.passed);
 }
 
@@ -3735,6 +3798,37 @@ static void RunGhostWindowTests() {
   check(f.Load().IsTiled(hung), "restoring the ghost tiles the hung window again");
 
   CheckGhostLayoutAndCommands(check, f, other);
+
+  // A hung window that loses its tile can't be placed while its ghost shows. It
+  // gets its floating place once the app answers.
+  {
+    g_settings.automaticWindowLimit = 1;
+    f.Seed(TileLayout::Columns);
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    workspace.AdmitTiled(FloatingWindowFixture::Record(other));
+    workspace.AdmitTiled(FloatingWindowFixture::Record(hung));
+    workspace.MarkSettled(other);
+    workspace.MarkSettled(hung);
+    g_workspaces.Save(f.key, workspace);
+    FloatingWindowFixture::AppMove(hung, f.workArea.left, f.workArea.top, 420, 310);
+    const RECT tile = FloatingWindowFixture::Frame(hung);
+    Placement::ArrangeWorkspace(f.key);
+    const RECT whileHung = FloatingWindowFixture::Frame(hung);
+    check(f.Load().Find(hung)->state == ManageState::Floating && EqualRect(&tile, &whileHung),
+          "a hung window past the limit floats, still where it was");
+    g_testGhost = nullptr;
+    Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_STATECHANGE, hung);
+    std::vector<DesktopMonitorKey> dirtyKeys;
+    Reconcile::ReconcileSettledKnownWindows({hung}, false, &dirtyKeys);
+    for (const auto& key : dirtyKeys) Placement::ArrangeWorkspace(key);
+    const POINT center = SharedGeometry::RectCenter(FloatingWindowFixture::Frame(hung));
+    check(std::abs(center.x - f.center.x) <= 2 && std::abs(center.y - f.center.y) <= 2 &&
+              !f.Load().Find(hung)->pendingFloatingPlacement,
+          "once the app answers, it gets its floating place");
+    g_testGhost = ghost;
+    g_settings.automaticWindowLimit = 0;
+  }
 
   // Events: a ghost's events are its hung window's; its destroy is not.
   struct Posted { UINT message; WPARAM wParam; LPARAM lParam; };

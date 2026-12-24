@@ -498,7 +498,7 @@ static void FinalizeExpiredConformanceLease(
     return;
   }
 
-  if (!FloatWindowAfterFailure(key, workspace, hwnd)) {
+  if (!FloatWindowAfterFailure(workspace, hwnd)) {
     stale();
     return;
   }
@@ -644,7 +644,7 @@ static bool ReinforceConformanceTile(
     return true;
   }
   if (action == Workspace::PlacementAction::Float) {
-    FloatWindowAfterFailure(key, workspace, hwnd);
+    FloatWindowAfterFailure(workspace, hwnd);
     g_workspaces.Save(key, workspace);
     ArrangeWorkspace(key, lease.preferredTiledWindow);
     return true;

@@ -372,30 +372,27 @@ static bool AdoptSnapshotGeometryIfEligible(
     return false;
   }
 
-  const HWND preferredMaster = workspace.NoTiledWindows() ? nullptr
-                                                          : workspace.TiledWindows().front();
-  std::vector<WorkspaceGeometryItem> geometry = Platform::Windows::CaptureWorkspaceGeometry(
-      workspace.TiledWindows(), monitor, workArea);
-  for (auto& item : geometry) {
-    const WindowRecord* previous = workspace.Find(item.record.hwnd);
-    if (previous && previous->pid == item.record.pid) {
-      item.record.lastFocusSequence = previous->lastFocusSequence;
-      item.record.sizeOrigin = previous->sizeOrigin;
-      item.record.lastObservedRect = previous->lastObservedRect;
-      if (item.record.companionAppFrameRevision == previous->companionAppFrameRevision) {
-        item.record.appFrame = previous->appFrame;
-      }
+  const std::vector<HWND> tiled = workspace.TiledWindows();
+  std::vector<RECT> frames;
+  for (HWND hwnd : tiled) {
+    // What the window allows may have changed since it was admitted.
+    const WindowRecord live = Platform::Windows::MakeWindowRecord(hwnd);
+    WindowRecord record = *workspace.Find(hwnd);
+    record.pid = live.pid;
+    record.canMove = live.canMove;
+    record.canResize = live.canResize;
+    record.topmost = live.topmost;
+    workspace.AdmitTiled(std::move(record));
+    workspace.ImportAppFrame(hwnd);
+
+    RECT frame{};
+    if (!Platform::Windows::GetWindowFrameRect(hwnd, &frame) ||
+        MonitorFromRect(&frame, MONITOR_DEFAULTTONULL) != monitor) {
+      frame = workArea;
     }
+    frames.push_back(frame);
   }
-  Workspace captured = Workspace::AdoptGeometry(
-      workspace.Layout(), workArea, gap, g_settings.masterPercent / 100.0,
-      geometry, preferredMaster);
-  const HWND retainedFocus = workspace.LastFocusedWindow();
-  captured.MergeRememberedFloatingGeometryFrom(workspace);
-  captured.MergeRememberedLayoutGeometryFrom(workspace);
-  captured.MergeNonTiledRecordsFrom(workspace);
-  captured.RememberFocusedWindow(retainedFocus);
-  workspace = std::move(captured);
+  workspace.LearnTiledFrames(workArea, gap, frames);
   return true;
 }
 

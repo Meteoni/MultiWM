@@ -834,12 +834,9 @@ static void RunDwindlePlannerDigest() {
     const size_t count = 2 + random(6);
     const RECT area{0, 0, 800 + static_cast<LONG>(random(1800)), 600 + static_cast<LONG>(random(900))};
 
-    std::vector<double> ratios(count);
-    for (double& ratio : ratios) ratio = 0.2 + random(61) / 100.0;
-    std::vector<RECT> frames(count);
-    Layout::LayoutDwindle(area, gap, 0, count, ratios, g_settings.reverseDwindle, Layout::FirstSplitAxis(area), frames);
-
-    std::vector<WorkspaceGeometryItem> items;
+    for (size_t i = 0; i < count; ++i) random(61);  // Unused draws, which keep the generated cases as they were.
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Dwindle);
     for (size_t i = 0; i < count; ++i) {
       WindowRecord record;
       record.hwnd = reinterpret_cast<HWND>(0x1000 + i * 4);
@@ -850,9 +847,8 @@ static void RunDwindlePlannerDigest() {
         record.constraints.minWidth = 1 + static_cast<LONG>(random(1200));
         record.constraints.minHeight = 1 + static_cast<LONG>(random(800));
       }
-      items.push_back({record, frames[i]});
+      workspace.AdmitTiled(record);
     }
-    const Workspace workspace = Workspace::AdoptGeometry(TileLayout::Dwindle, area, gap, 0.5, items);
 
     std::vector<RECT> plan;
     const auto status = Layout::BuildWorkspaceLayoutPlan(workspace, area, gap, &plan);

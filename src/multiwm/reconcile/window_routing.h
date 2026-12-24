@@ -994,12 +994,10 @@ static OverflowRequestResult ProcessOverflowRequest(
   if (result.outcome == OverflowOutcome::NoDestination) {
     Diagnostics::RecordEvent(L"overflow fallback hwnd=%p reason=no viable destination", hwnd);
     Workspace fallback;
-    if (g_workspaces.Load(source.key, &fallback)) {
-      Placement::FloatingPlacementHint hint;
-      hint.intent = Placement::FloatingPlacementIntent::FailureCenter;
-      // Saved either way: a placement the app didn't answer waits for its retry.
-      Placement::PlaceFloatingWindowByHint(source.key, fallback, hwnd, hint);
+    if (g_workspaces.Load(source.key, &fallback) &&
+        fallback.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::FailureCenter})) {
       g_workspaces.Save(source.key, fallback);
+      Placement::PlaceWindowsAwaitingFloatingPlacement(source.key);
     }
   }
   if (result.outcome == OverflowOutcome::Retry) result.outcome = OverflowOutcome::Failed;
