@@ -550,19 +550,12 @@ void TileWindows(HMONITOR monitor = nullptr) {
     }
   }
 
-  std::vector<DesktopMonitorKey> changedKeys;
-  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::All, &changedKeys);
-
-  DesktopMonitorKey targetKey{};
-  if (!Platform::Monitors::GetCurrentWorkspaceKey(monitor, &targetKey)) return;
-  if (!Reconcile::EnsureWorkspaceFromSnapshot(monitor, true, &changedKeys)) return;
-
-  // Ensure other affected current workspaces also lose stale slots. Keep the
-  // target workspace until after geometry adoption so manual tiling does not
-  // overwrite the user's geometry before capturing it.
-  for (const auto& key : changedKeys) {
-    if (key != targetKey) Placement::ArrangeWorkspace(key);
-  }
+  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::All);
+  const bool tiled = Reconcile::EnsureWorkspaceFromSnapshot(monitor, true);
+  // The other workspaces this changed also lose their stale slots, but only once
+  // the target has adopted its windows' geometry, which arranging could overwrite.
+  Placement::ArrangeDueWorkspaces();
+  if (!tiled) return;
 
   Reconcile::RunDiscoveredWindowRules();
   TrayUi::RefreshForMonitor(monitor);

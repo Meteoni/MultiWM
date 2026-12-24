@@ -20,6 +20,8 @@ struct PendingProofsTestAccess {
 }  // namespace Placement
 static auto& TestLeases() { return Placement::PendingProofsTestAccess::Leases(); }
 
+using Placement::IsArrangeDue;
+
 // The lease clock (Placement::g_leaseClock) in tests: Windows' clock plus the
 // time tests have moved it forward by, so it never runs backwards.
 static ULONGLONG g_leaseClockAddedMs = 0;
@@ -165,22 +167,26 @@ static void RunDesktopReconciliationTests() {
       windows.fail = false;
       windows.queries = 0;
       const auto migrations = Diagnostics::g_runtime.counters.workspaceMigrations;
-      std::vector<DesktopMonitorKey> changed;
-      check(!Reconcile::ReconcileTrackedSnapshotOwnership(target, snapshot, &changed), "reject stale destination");
+      const std::vector<DesktopMonitorKey>& changed = g_wm.lifecycle.arrangeDue;
+      g_wm.lifecycle.arrangeDue.clear();
+      check(!Reconcile::ReconcileTrackedSnapshotOwnership(target, snapshot), "reject stale destination");
       Workspace after;
       check(g_workspaces.Load(source, &after) && after.HasSameLayoutStateAs(original), "preserve weights, order, focus membership and saved slots");
       check(g_workspaces.Load(target, &after) && after.RecordCount() == 0, "floating destination remains empty");
       check(windows.queries == snapshot.size() && changed.empty(), "verify ownership before each possible migration");
-      check(!Reconcile::ReconcileTrackedSnapshotOwnership(source, reordered, &changed), "correction is a no-op after rejected stale snapshot");
+      check(!Reconcile::ReconcileTrackedSnapshotOwnership(source, reordered), "correction is a no-op after rejected stale snapshot");
       check(g_workspaces.Load(source, &after) && after.HasSameLayoutStateAs(original), "correction preserves custom layout");
       check(Diagnostics::g_runtime.counters.workspaceMigrations == migrations, "no out-and-back migrations");
       windows.fail = true;
-      check(!Reconcile::ReconcileTrackedSnapshotOwnership(target, snapshot, &changed), "query failure preserves ownership");
+      check(!Reconcile::ReconcileTrackedSnapshotOwnership(target, snapshot), "query failure preserves ownership");
       check(g_workspaces.Load(source, &after) && after.HasSameLayoutStateAs(original), "query failure preserves saved layout");
       windows.fail = false;
       windows.desktop = target.desktopId;
-      check(!Reconcile::ReconcileTrackedSnapshotOwnership(source, snapshot, &changed), "reject stale source after actual move");
-      check(Reconcile::ReconcileTrackedSnapshotOwnership(target, snapshot, &changed), "accept verified actual desktop departure");
+      check(!Reconcile::ReconcileTrackedSnapshotOwnership(source, snapshot), "reject stale source after actual move");
+      check(changed.empty(), "a refused move leaves nothing to arrange");
+      check(Reconcile::ReconcileTrackedSnapshotOwnership(target, snapshot), "accept verified actual desktop departure");
+      check(changed == (mode == ManagementMode::Automatic ? std::vector{source, target} : std::vector{source}),
+            "a departure leaves every workspace it changed due to be arranged");
       check(g_workspaces.Load(source, &after) && after.RecordCount() == 0, "actual departure removes old owner");
       check(g_workspaces.Load(target, &after) && after.RecordCount() == (mode == ManagementMode::Automatic ? 3 : 0), "Automatic migrates and Manual forgets");
       for (HWND hwnd : snapshot) Reconcile::ForgetManagedWindow(hwnd);
@@ -230,8 +236,7 @@ static void RunDesktopReconciliationTests() {
     check(Model::ContainsWindow(g_wm.lifecycle.dirtyWindows, hwnd), "retry retains dirty window");
   }
   check(g_wm.timers.lifecycle != 0, "whole pass schedules retry");
-  check(std::any_of(g_wm.lifecycle.pendingArranges.begin(), g_wm.lifecycle.pendingArranges.end(),
-        [&](const PendingWorkspaceArrange& pending) { return IsEqualGUID(pending.desktopId, source.desktopId) && pending.monitor == monitor; }),
+  check(IsArrangeDue(liveKey),
         "retry retains arrangement for participation changes");
   Workspace retried;
   check(g_workspaces.Load(liveKey, &retried) && retried.HasSameLayoutStateAs(expectedHidden),
@@ -259,7 +264,7 @@ static void RunDesktopReconciliationTests() {
   KillTimer(nullptr, g_wm.timers.lifecycle);
   g_wm.timers.lifecycle = 0;
   g_wm.lifecycle.dirtyWindows.clear();
-  g_wm.lifecycle.pendingArranges.clear();
+  g_wm.lifecycle.arrangeDue.clear();
   manager.switchAfter = UINT_MAX;
 
   manager.desktop.id = source.desktopId;
@@ -948,9 +953,8 @@ static void RunPinnedWindowTests() {
   other.desktopId.Data1 = 0xF10A7001;
   const HMONITOR monitor = fixture.key.ResolveMonitor();
   const auto settle = [](const std::vector<HWND>& dirty) {
-    std::vector<DesktopMonitorKey> changed;
-    Reconcile::ReconcileSettledKnownWindows(dirty, false, &changed);
-    for (const auto& key : changed) Placement::ArrangeWorkspace(key);
+    Reconcile::ReconcileSettledKnownWindows(dirty, false);
+    Placement::ArrangeDueWorkspaces();
   };
 
   Workspace home;
@@ -1089,7 +1093,7 @@ static void RunPinnedWindowTests() {
           "the app pin marker also suspends a tiled window");
     fixture.SwitchToDesktop(other.desktopId);
     fixture.SetWindowDesktop(other.desktopId, hwnd);
-    check(!Reconcile::ReconcileTrackedSnapshotOwnership(other, {hwnd}, nullptr) &&
+    check(!Reconcile::ReconcileTrackedSnapshotOwnership(other, {hwnd}) &&
               g_workspaces.OwnerOf(hwnd) == fixture.key,
           "a snapshot waits for desktop reconciliation before moving a pin that was just unpinned");
     settle({hwnd});
@@ -2351,8 +2355,7 @@ static void RunPauseWorkspaceTests() {
   check(!f.Load().HasRecord(arrival), "Manual mode leaves a new window unmanaged while paused");
 
   g_wm.managementMode = ManagementMode::Automatic;
-  std::vector<DesktopMonitorKey> changedKeys;
-  Reconcile::DiscoverAndArrangeMonitors(f.key.desktopId, {monitor}, {{arrival}}, {{}}, &changedKeys);
+  Reconcile::DiscoverAndArrangeMonitors(f.key.desktopId, {monitor}, {{arrival}}, {{}});
   const Workspace pausedWithArrival = f.Load();
   check(pausedWithArrival.PausedLayout() == TileLayout::Columns && pausedWithArrival.HasRecord(arrival) &&
             IsCenteredIn(FloatingWindowFixture::Frame(arrival), f.center),
@@ -3779,15 +3782,14 @@ static void RunGhostWindowTests() {
   // mode; in Manual mode a minimize leaves the group, ghost or not).
   g_wm.managementMode = ManagementMode::Automatic;
   f.Seed(TileLayout::Columns);
-  std::vector<DesktopMonitorKey> changed;
-  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Participation, &changed, hung);
+  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Participation, hung);
   const Workspace afterMinimize = f.Load();
   const WindowRecord* record = afterMinimize.Find(hung);
   check(record && record->state == ManageState::Suspended && record->suspensionReason == SuspensionReason::Minimized &&
             afterMinimize.LogicalIndex(hung) != Workspace::kNotFound,
         "a hung window minimized through its ghost is suspended and keeps its slot");
   ShowWindow(ghost, SW_RESTORE);
-  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Participation, &changed, hung);
+  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Participation, hung);
   check(f.Load().IsTiled(hung), "restoring the ghost tiles the hung window again");
 
   CheckGhostLayoutAndCommands(check, f, other);
@@ -3812,9 +3814,8 @@ static void RunGhostWindowTests() {
           "a hung window past the limit floats, still where it was");
     g_testGhost = nullptr;
     Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_STATECHANGE, hung);
-    std::vector<DesktopMonitorKey> dirtyKeys;
-    Reconcile::ReconcileSettledKnownWindows({hung}, false, &dirtyKeys);
-    for (const auto& key : dirtyKeys) Placement::ArrangeWorkspace(key);
+    Reconcile::ReconcileSettledKnownWindows({hung}, false);
+    Placement::ArrangeDueWorkspaces();
     const POINT center = SharedGeometry::RectCenter(FloatingWindowFixture::Frame(hung));
     check(std::abs(center.x - f.center.x) <= 2 && std::abs(center.y - f.center.y) <= 2 &&
               !f.Load().Find(hung)->pendingFloatingPlacement,
@@ -5485,21 +5486,20 @@ static void RunHiddenArrivalTests() {
   };
   const auto repairs = [] { return Diagnostics::g_runtime.counters.floatingGeometryRepairs; };
   const auto repairsBefore = repairs();
-  std::vector<DesktopMonitorKey> changed;
 
   // Shown before Windows assigned its desktop: nothing to restore it into yet.
   f.SetWindowDesktop(GUID_NULL);
   g_wm.lifecycle.dirtyWindows.clear();
   Reconcile::ReconcileManagedWindowStateNow(hwnd, Reconcile::ReconcileScope::Participation |
                                                       Reconcile::ReconcileScope::Monitor);
-  Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
+  Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
   check(stateIn(f.key) == ManageState::Suspended && g_workspaces.OwnerOf(hwnd) == f.key,
         "without a desktop it is neither restored nor moved to a desktop-less workspace");
   check(Model::ContainsWindow(g_wm.lifecycle.dirtyWindows, hwnd), "the next settled pass looks again");
   check(g_wm.timers.lifecycle != 0, "and that pass is scheduled, not left for an unrelated event");
   for (unsigned i = 0; i < Reconcile::kMaxDesktopOwnershipWaits; ++i) {
     RuntimeLifecycle::CancelActorTimer(g_wm.timers.lifecycle);
-    Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
+    Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
   }
   check(g_wm.timers.lifecycle == 0 && Model::ContainsWindow(g_wm.lifecycle.dirtyWindows, hwnd) &&
             stateIn(f.key) == ManageState::Suspended,
@@ -5520,7 +5520,7 @@ static void RunHiddenArrivalTests() {
         "the immediate pass leaves it hidden in its old workspace");
   const std::vector<HWND> dirty{hwnd};
   g_wm.lifecycle.dirtyWindows.clear();
-  Reconcile::ReconcileSettledKnownWindows(dirty, false, &changed);
+  Reconcile::ReconcileSettledKnownWindows(dirty, false);
   check(!stateIn(f.key) && stateIn(arrival) == ManageState::Tiled,
         "the settled pass moves it to the current desktop's workspace, restored as a tile");
   check(staysPut() && repairs() == repairsBefore, "it is never placed at its old floating frame");
@@ -5529,9 +5529,8 @@ static void RunHiddenArrivalTests() {
   Reconcile::ForgetManagedWindow(hwnd);
   f.SetWindowDesktop(f.key.desktopId);
   g_workspaces.Save(f.key, source);
-  changed.clear();
-  Reconcile::ReconcileSettledKnownWindows(dirty, false, &changed);
-  for (const auto& key : changed) Placement::ArrangeWorkspace(key);  // As the settled pass does.
+  Reconcile::ReconcileSettledKnownWindows(dirty, false);
+  Placement::ArrangeDueWorkspaces();  // As the settled pass does.
   check(stateIn(f.key) == ManageState::Tiled && repairs() == repairsBefore + 1 &&
             Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), floatingFrame, 0),
         "shown on its own desktop it returns to its floating frame");
@@ -5574,9 +5573,6 @@ static void RunFloatingArrivalTests() {
     return found && found->pendingFloatingPlacement.has_value();
   };
   auto at = [&](const RECT& frame) { return Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), frame, 0); };
-  auto arrange = [](const std::vector<DesktopMonitorKey>& keys) {
-    for (const auto& key : keys) Placement::ArrangeWorkspace(key);
-  };
   // It was moved to a BSP desktop, followed there, and tiled at `tileFrame`.
   const RECT tileFrame{f.workArea.left + 40, f.workArea.top + 40, f.workArea.left + 540, f.workArea.top + 390};
   auto tileOnBsp = [&] {
@@ -5595,13 +5591,11 @@ static void RunFloatingArrivalTests() {
   };
   // Moved back while the BSP desktop is current. The settled pass sees the move
   // before the switch that follows it, as when that switch is animated.
-  std::vector<DesktopMonitorKey> changed;
   auto moveBackCloaked = [&] {
-    changed.clear();
     f.Cloak(hwnd, true);
     f.SetWindowDesktop(floatingKey.desktopId);
-    Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Desktop, &changed, hwnd);
-    arrange(changed);
+    Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Desktop, hwnd);
+    Placement::ArrangeDueWorkspaces();
   };
 
   tileOnBsp();
@@ -5623,11 +5617,11 @@ static void RunFloatingArrivalTests() {
   Placement::ArrangeWorkspace(floatingKey);
   check(at(tileFrame) && awaiting(floatingKey), "a window still cloaked keeps waiting");
   f.Cloak(hwnd, false);
-  changed.clear();
-  Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
-  check(std::find(changed.begin(), changed.end(), floatingKey) != changed.end(),
+  check(!IsArrangeDue(floatingKey), "arranging a workspace ends its mark, though a window still waits");
+  Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
+  check(IsArrangeDue(floatingKey),
         "its uncloak has the settled pass arrange its workspace");
-  arrange(changed);
+  Placement::ArrangeDueWorkspaces();
   check(at(floatingFrame) && !awaiting(floatingKey), "and then it returns to its floating frame");
 
   // Moved back and forth before either switch landed: the BSP desktop tiles it
@@ -5635,8 +5629,7 @@ static void RunFloatingArrivalTests() {
   tileOnBsp();
   moveBackCloaked();
   f.SetWindowDesktop(bspKey.desktopId);
-  changed.clear();
-  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Desktop, &changed, hwnd);
+  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Desktop, hwnd);
   check(ownerState(bspKey) == ManageState::Tiled && !awaiting(bspKey),
         "a tiled arrival waits for no floating placement");
 
@@ -5650,9 +5643,8 @@ static void RunFloatingArrivalTests() {
   check(suspended.Suspend(hwnd, SuspensionReason::Hidden), "hide it in the Floating workspace");
   g_workspaces.Save(floatingKey, suspended);
   f.SetWindowDesktop(floatingKey.desktopId);
-  changed.clear();
-  Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
-  arrange(changed);
+  Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
+  Placement::ArrangeDueWorkspaces();
   check(ownerState(floatingKey) == ManageState::Tiled && awaiting(floatingKey) && at(tileFrame),
         "restored on an inactive desktop, it waits for its floating frame");
   f.SwitchToDesktop(floatingKey.desktopId);
@@ -5671,8 +5663,51 @@ static void RunFloatingArrivalTests() {
   std::printf("Passed %u floating arrival checks.\n", check.passed);
 }
 
-// Where a window goes when it becomes floating by admission or by its
-// workspace's layout: a new window in the Floating layout is centered; a window
+// Which arrangements a marked workspace still waits for: one on an inactive
+// desktop keeps its mark, and one arranged while a desktop switch is settling,
+// with its windows still cloaked, is arranged again by the settled pass. One
+// invisible test window on fake desktops. Manual mode, and other windows reported
+// on another desktop: the settled pass enumerates real windows, and Automatic
+// mode would admit and move them.
+static void RunDueArrangementTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  g_wm.managementMode = ManagementMode::Manual;
+  f.SetWindowDesktop(GUID{0xE15E});
+  f.SetWindowDesktop(f.key.desktopId, hwnd);
+  f.Seed(TileLayout::Columns);
+  Placement::ArrangeWorkspace(f.key);
+  const RECT tile = FloatingWindowFixture::Frame(hwnd);
+  const auto onTile = [&] { return Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), tile, 0); };
+  DesktopMonitorKey other = f.key;
+  other.desktopId.Data1 = 0xD0E;
+
+  f.SwitchToDesktop(other.desktopId);
+  f.Cloak(hwnd, true);
+  FloatingWindowFixture::ClearLeases();
+  FloatingWindowFixture::AppMove(hwnd, tile.left + 30, tile.top + 30, 420, 310);
+  g_wm.lifecycle.arrangeDue.clear();
+  Placement::MarkArrangeDue(f.key);
+  Placement::ArrangeDueWorkspaces();
+  check(IsArrangeDue(f.key), "a workspace on an inactive desktop stays due to be arranged");
+
+  f.SwitchToDesktop(f.key.desktopId);
+  Reconcile::HandleVirtualDesktopChanged();
+  check(f.Load().RecordCount() == 1, "no other window is admitted");
+  Placement::MarkArrangeDue(f.key);
+  Placement::ArrangeDueWorkspaces();  // As an event that lands before the switch settles.
+  check(!IsArrangeDue(f.key) && !onTile(), "arranging it while its window is still cloaked can't place the window");
+  f.Cloak(hwnd, false);
+  Reconcile::ReconcileDeferredLifecycle();
+  check(onTile(), "so the settled pass after a switch arranges it again");
+  check(!g_wm.lifecycle.rearrangeDesktop && g_wm.lifecycle.arrangeDue.empty(), "once: nothing is left due");
+  FloatingWindowFixture::ClearLeases();
+  g_wm.lifecycle.dirtyWindows.clear();
+  std::printf("Passed %u due arrangement checks.\n", check.passed);
+}
+
+// Where a window goes when it becomes floating by admission or by its// workspace's layout: a new window in the Floating layout is centered; a window
 // a floating rule admits is centered once it can be placed, even when it was
 // admitted minimized; switching to the Floating layout, or rolling a switch
 // away from it back, returns each member to its remembered floating frame. One
@@ -5688,13 +5723,8 @@ static void RunFloatingPlacementTests() {
 
   // Steps 2 and 4 of ReconcileDeferredLifecycle with `hwnd` dirty.
   auto settledPass = [&](const std::vector<HWND>& snapshot, const std::vector<HWND>& suspended) {
-    std::vector<DesktopMonitorKey> changed;
-    Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
-    const auto arranged =
-        Reconcile::DiscoverAndArrangeMonitors(f.key.desktopId, {monitor}, {snapshot}, {suspended}, &changed);
-    for (const auto& key : changed) {
-      if (std::find(arranged.begin(), arranged.end(), key) == arranged.end()) Placement::ArrangeWorkspace(key);
-    }
+    Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
+    Reconcile::DiscoverAndArrangeMonitors(f.key.desktopId, {monitor}, {snapshot}, {suspended});
   };
   auto record = [&]() -> std::optional<WindowRecord> {
     Workspace workspace;
@@ -6357,14 +6387,14 @@ static void RunFloatingSizeOriginTests() {
     ScriptedWindows windows;
     windows[hwnd].answer = ScriptedWindows::Answer::NotAtAll;
     f.SetWindowDesktop(GUID{0xC2DDEA68, 0x66F2, 0x4CF9, {0x82, 0x64, 0x1B, 0xFD, 0x00, 0xFB, 0xBB, 0xAC}}, hwnd);
-    Reconcile::ReconcileSettledKnownWindows({hwnd}, false, nullptr);
+    Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
     Placement::ArrangeWorkspace(f.key);
     workspace = f.Load();
     check(workspace.Find(hwnd)->pinned && workspace.Find(hwnd)->lastPlacementResult == PlacementResult::Unresponsive &&
               Layout::RectsNear(frame(), tiled), "the unanswered pin placement leaves the tile frame in place");
   }
   f.SetWindowDesktop(f.key.desktopId, hwnd);
-  Reconcile::ReconcileSettledKnownWindows({hwnd}, false, nullptr);
+  Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
   check(!f.Load().Find(hwnd)->pinned && EqualRect(&f.Load().Find(hwnd)->floatingRect, &remembered),
         "unpinning after an unanswered placement preserves the remembered floating frame");
 
@@ -7011,6 +7041,7 @@ static void RunDiagnosticReportShapeTest() {
   }
   g_workspaces.Save(key, workspace);
   g_wm.lifecycle.dirtyWindows = {reinterpret_cast<HWND>(0x7200000)};
+  g_wm.lifecycle.arrangeDue = {key};
 
   const std::wstring savedPath = g_settings.diagnosticsOutputPath;
   g_settings.diagnosticsOutputPath = directory;
@@ -7054,7 +7085,7 @@ static void RunDiagnosticReportShapeTest() {
   // recent events of the test before it (RunConformanceLocationTests), and
   // the border colors line ("off" here), and the auto-hidden taskbar line ("off").
   // Intentional report format changes must update this value.
-  if (digest != 0x06ab31bc5625a502ull) {
+  if (digest != 0x5561e9a838732675ull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
@@ -7083,13 +7114,15 @@ static void RunDiscoveryResultTests() {
   check(DesktopMonitorKey::FromHMonitor(current, monitor, &key), "resolve live monitor");
   Workspace empty; empty.SetLayout(TileLayout::Dwindle);
   g_workspaces.Save(key, empty);
+  std::vector<DesktopMonitorKey>& due = g_wm.lifecycle.arrangeDue;  // Ownership repairs mark what they change.
+  due.clear();
   auto result = Reconcile::DiscoverWorkspaceWindows(nullptr, current, {});
   check(result.status == WorkspaceDiscoveryStatus::Unavailable, "invalid monitor is Unavailable");
-  check(!result.key.monitor && result.ownershipChanges.empty(), "Unavailable has no resolved key or ownership changes");
+  check(!result.key.monitor && due.empty(), "Unavailable has no resolved key or ownership changes");
   result = Reconcile::DiscoverWorkspaceWindows(monitor, current, {});
   check(result.status == WorkspaceDiscoveryStatus::Unchanged, "existing empty workspace is Unchanged");
   check(Model::DesktopMonitorKeyEqual{}(result.key, key), "Unchanged returns the resolved key");
-  check(result.ownershipChanges.empty(), "Unchanged reports no incidental ownership changes");
+  check(due.empty(), "Unchanged reports no incidental ownership changes");
   DesktopMonitorKey oldKey = key; oldKey.desktopId = previous;
   HWND phantom = reinterpret_cast<HWND>(0x70000001);
   Workspace old;
@@ -7098,15 +7131,16 @@ static void RunDiscoveryResultTests() {
   const auto saves = Diagnostics::g_runtime.counters.workspaceSaves;
   result = Reconcile::DiscoverWorkspaceWindows(monitor, current, {phantom});
   check(result.status == WorkspaceDiscoveryStatus::Saved, "verified Manual departure saves requested workspace");
-  check(result.ownershipChanges.size() == 1 && Model::DesktopMonitorKeyEqual{}(result.ownershipChanges.front(), oldKey),
-        "result reports repaired source ownership");
+  check(due.size() == 1 && Model::DesktopMonitorKeyEqual{}(due.front(), oldKey),
+        "the repaired source is due to be arranged");
+  due.clear();
   check(!g_workspaces.IsTracked(phantom), "Manual policy still forgets cross-desktop membership");
   check(Diagnostics::g_runtime.counters.workspaceSaves == saves + 2, "exact source and requested workspace saves");
   manager.desktop.id = previous;
   result = Reconcile::DiscoverWorkspaceWindows(monitor, current, {});
   check(result.status == WorkspaceDiscoveryStatus::DesktopChanged, "stale snapshot is DesktopChanged");
   check(Model::DesktopMonitorKeyEqual{}(result.key, key), "DesktopChanged retains requested key");
-  check(result.ownershipChanges.empty(), "stale snapshot makes no ownership repairs");
+  check(due.empty(), "stale snapshot makes no ownership repairs");
   check(g_wm.timers.lifecycle != 0 && g_wm.desktop.state == ReconciledDesktopState::TransitionPending,
         "DesktopChanged retains deferred retry effects");
   KillTimer(nullptr, g_wm.timers.lifecycle); g_wm.timers.lifecycle = 0;
@@ -8135,8 +8169,7 @@ static void RunDirtyWindowShellQueryTests() {
   ShowWindow(candidate, SW_SHOWNOACTIVATE);
   auto queriesFor = [&](HWND hwnd) {
     const unsigned before = windows.onCurrentQueries;
-    std::vector<DesktopMonitorKey> changed;
-    Reconcile::CollectMonitorsForPass(desktop, false, {hwnd}, &changed);
+    Reconcile::CollectMonitorsForPass(desktop, false, {hwnd});
     return windows.onCurrentQueries - before;
   };
   check(queriesFor(hidden) == 0, "an unknown hidden window isn't asked about");
@@ -8199,6 +8232,7 @@ int main() {
   RunFreshSizeLimitTests();
   RunHiddenArrivalTests();
   RunFloatingArrivalTests();
+  RunDueArrangementTests();
   RunPinnedWindowTests();
   RunKeepPinnedOnTopTests();
   RunFloatingPlacementTests();

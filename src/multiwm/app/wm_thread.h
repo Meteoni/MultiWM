@@ -170,8 +170,8 @@ static void InitializeCurrentDesktopWorkspaces() {
 // Deferred overflow is temporarily Floating while native routing waits. When
 // that routing won't run (a switch to Manual mode, a settings reload), returns
 // each window still waiting to tiling and empties the queue, so none stays an
-// accidental float. Adds the workspaces it changed to `changedKeys` (optional).
-static void ReturnDeferredOverflowToTiling(std::vector<DesktopMonitorKey>* changedKeys = nullptr) {
+// accidental float. Marks the workspaces it changes to be arranged.
+static void ReturnDeferredOverflowToTiling() {
   std::vector<PendingWindowOverflow> deferredOverflow;
   deferredOverflow.swap(g_wm.overflow.queue);
   for (const PendingWindowOverflow& pending : deferredOverflow) {
@@ -189,7 +189,7 @@ static void ReturnDeferredOverflowToTiling(std::vector<DesktopMonitorKey>* chang
       if (reason != SuspensionReason::None) workspace.Suspend(pending.hwnd, reason);
       return true;
     });
-    if (changed && changedKeys) changedKeys->push_back(*changed);
+    if (changed) Placement::MarkArrangeDue(*changed);
     g_wm.overflow.windows.erase(pending.hwnd);
   }
 }
@@ -200,11 +200,10 @@ static void SetWindowManagementMode(ManagementMode mode) {
   const bool automatic = IsAutomaticMode();
   if (!automatic) {
     // Manual mode routes no overflow: windows waiting for it tile again.
-    std::vector<DesktopMonitorKey> changedKeys;
-    ReturnDeferredOverflowToTiling(&changedKeys);
+    ReturnDeferredOverflowToTiling();
     g_wm.overflow.follow = {};
     CancelActorTimer(g_wm.timers.overflow);
-    for (const DesktopMonitorKey& key : changedKeys) Placement::ArrangeWorkspace(key);
+    Placement::ArrangeDueWorkspaces();
   }
   Wh_Log(L"Window management mode: %s", automatic ? L"Automatic" : L"Manual");
   Diagnostics::RecordEvent(
@@ -236,11 +235,10 @@ static void HandleMoveSizeEndMessage(HWND hwnd) {
   ++Diagnostics::g_runtime.counters.moveSizeEndMessages;
   // Check desktop ownership before repairing the monitor so a pin stays in
   // its original workspace even if its view-change notification hasn't settled.
-  std::vector<DesktopMonitorKey> changedKeys;
   Reconcile::ReconcileKnownWindows(
-      Reconcile::ReconcileScope::Desktop | Reconcile::ReconcileScope::Monitor, &changedKeys, hwnd);
+      Reconcile::ReconcileScope::Desktop | Reconcile::ReconcileScope::Monitor, hwnd);
   Commands::ApplyUserMoveSize(hwnd);
-  for (const auto& key : changedKeys) Placement::ArrangeWorkspace(key);
+  Placement::ArrangeDueWorkspaces();
   Reconcile::ScheduleLifecycleReconcile(hwnd);
 }
 

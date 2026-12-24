@@ -970,6 +970,7 @@ static void ArrangeWorkspace(
     const DesktopMonitorKey& key, HWND preferredTiledWindow, bool mayRebuildBspTree) {
   ++Diagnostics::g_runtime.counters.arrangeCalls;
   if (!IsWorkspaceOnActiveDesktop(key)) return;
+  std::erase(g_wm.lifecycle.arrangeDue, key);
 
   Workspace workspace;
   if (!g_workspaces.Load(key, &workspace)) return;
@@ -1034,6 +1035,29 @@ static void ArrangeWorkspace(
     ShowAppToast(context.unresolvedConstraint, monitor);
   } else {
     ReportSpaceFloats(context.localFloats, monitor);
+  }
+}
+
+static bool IsArrangeDue(const DesktopMonitorKey& key) {
+  return std::ranges::find(g_wm.lifecycle.arrangeDue, key) != g_wm.lifecycle.arrangeDue.end();
+}
+
+// Notes that `key`'s workspace changed and its windows are yet to be arranged.
+// Whoever changes a workspace without arranging it marks it, so no caller has to
+// pass on what changed.
+static void MarkArrangeDue(const DesktopMonitorKey& key) {
+  if (!IsArrangeDue(key)) g_wm.lifecycle.arrangeDue.push_back(key);
+}
+
+// Arranges the marked workspaces on the active desktop, which ends their marks
+// (ArrangeWorkspace). The others stay marked.
+static void ArrangeDueWorkspaces() {
+  // A copy: arranging changes the list, and events it lets in may add to it.
+  const std::vector<DesktopMonitorKey> due = g_wm.lifecycle.arrangeDue;
+  GUID activeDesktop{};
+  if (due.empty() || !RuntimeLifecycle::GetActiveDesktopId(&activeDesktop)) return;
+  for (const DesktopMonitorKey& key : due) {
+    if (IsEqualGUID(key.desktopId, activeDesktop)) ArrangeWorkspace(key);
   }
 }
 

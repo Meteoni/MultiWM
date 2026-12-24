@@ -154,7 +154,7 @@ struct RecentEvent {
 struct LifecycleBurst {
   ULONGLONG tickMs = 0;
   size_t dirtyWindows = 0;
-  size_t pendingArranges = 0;
+  size_t arrangeDue = 0;
 };
 
 struct DiagnosticCost {
@@ -206,10 +206,10 @@ static void RecordEvent(const wchar_t* format, ...) {
   }
 }
 
-static void RecordLifecycleBurst(size_t dirtyWindows, size_t pendingArranges) {
+static void RecordLifecycleBurst(size_t dirtyWindows, size_t arrangeDue) {
   InitializeProcessRuntime();
   g_runtime.lifecycleBursts.push_back(
-      {GetTickCount64(), dirtyWindows, pendingArranges});
+      {GetTickCount64(), dirtyWindows, arrangeDue});
   while (g_runtime.lifecycleBursts.size() > kLifecycleBurstLimit) {
     g_runtime.lifecycleBursts.pop_front();
   }
@@ -226,11 +226,6 @@ static void BeginWmSession() {
 }  // namespace Diagnostics
 
 // Serialized actor state and thread-affinity policy.
-
-struct PendingWorkspaceArrange {
-  GUID desktopId{};
-  HMONITOR monitor = nullptr;
-};
 
 enum class SpaceFloatReason { CannotFit, CountLimit };
 
@@ -385,7 +380,13 @@ struct WmRuntime {
   // Work collected from window events, processed by the settled lifecycle pass.
   struct Lifecycle {
     std::vector<HWND> dirtyWindows;
-    std::vector<PendingWorkspaceArrange> pendingArranges;
+    // Workspaces changed since they were last arranged (Placement::MarkArrangeDue).
+    // One on an inactive desktop waits here until its desktop is active.
+    std::vector<DesktopMonitorKey> arrangeDue;
+    // The desktop was switched or its monitors changed: the next settled pass
+    // arranges every workspace on it, changed or not. Arranging one sooner
+    // doesn't count, since its windows may still be cloaked.
+    bool rearrangeDesktop = false;
     std::vector<PendingDiscoveryRetry> discoveryRetries;
     std::vector<HWND> titleChanges;  // Windows whose title changed since the batch began.
     // Settled passes each restored window waiting for its desktop has scheduled

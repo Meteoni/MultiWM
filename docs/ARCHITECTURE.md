@@ -273,7 +273,7 @@ WM thread message loop        app/wm_thread.h            HandleWmThreadMessage d
   └─ hotkey ────────► commands/commands.h     TileWindows, CycleCurrentWorkspaceLayout, …
           │
           ▼  model changed: save the Workspace, then
-placement/arrangement.h       ArrangeWorkspace
+placement/arrangement.h       ArrangeWorkspace, MarkArrangeDue, ArrangeDueWorkspaces
   │  Layout::BuildWorkspaceLayoutPlan    rectangles from saved ratios + minimum sizes
   ▼
 placement/leased_placement.h  PlaceUnderLease  place each window (PlaceWindowChecked: SetWindowPos,

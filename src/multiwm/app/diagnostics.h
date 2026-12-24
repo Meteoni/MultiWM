@@ -1048,10 +1048,10 @@ static void DumpLifecycleBursts(ReportBuilder& report, ULONGLONG now) {
         : 0;
     ULONGLONG age = now >= burst.tickMs ? now - burst.tickMs : 0;
     report.Line(
-        L"+%ls  age=%ls  dirtyWindows=%zu pendingArranges=%zu",
+        L"+%ls  age=%ls  dirtyWindows=%zu arrangeDue=%zu",
         DiagnosticDurationString(sinceStart).c_str(),
         DiagnosticDurationString(age).c_str(),
-        burst.dirtyWindows, burst.pendingArranges);
+        burst.dirtyWindows, burst.arrangeDue);
   }
 }
 
@@ -1130,8 +1130,9 @@ static void DumpRuntimeSummary(
       L"Workspaces=%zu records=%zu tiled=%zu suspended=%zu perWindowFloating=%zu",
       workspaceCount, summary.totalRecords, summary.tiled, summary.suspended, summary.floating);
   report.Line(
-      L"Pending lifecycle HWNDs=%zu pending workspace reinforcements=%zu",
-      g_wm.lifecycle.dirtyWindows.size(), g_wm.lifecycle.pendingArranges.size());
+      L"Pending lifecycle HWNDs=%zu workspaces due to be arranged=%zu whole desktop=%d",
+      g_wm.lifecycle.dirtyWindows.size(), g_wm.lifecycle.arrangeDue.size(),
+      g_wm.lifecycle.rearrangeDesktop ? 1 : 0);
   report.Line(
       L"Active conformance leases=%zu pending layout mutations=%zu runtime-maintenance timer=%d attempt=%u",
       Placement::CountActiveConformanceLeases(), Placement::g_pendingProofs.LayoutMutationCount(),
@@ -1233,12 +1234,6 @@ static void DumpWorkspace(
   }
 
   const HMONITOR resolvedMonitor = key.ResolveMonitor();
-  const bool pendingReinforcement = std::any_of(
-      g_wm.lifecycle.pendingArranges.begin(), g_wm.lifecycle.pendingArranges.end(),
-      [&](const PendingWorkspaceArrange& pending) {
-        return resolvedMonitor && pending.monitor == resolvedMonitor &&
-               IsEqualGUID(pending.desktopId, key.desktopId);
-      });
   if (!resolvedMonitor) {
     ++audit->staleMonitorWorkspaces;
     audit->recordsOnStaleMonitorWorkspaces += state.RecordCount();
@@ -1286,8 +1281,8 @@ static void DumpWorkspace(
       workspaceSuspended, workspaceFloating);
   report.Line(L"overflow: visibleTiled=%zu limit=%zu",
               state.VisibleWindowCount(), Placement::AutomaticWindowLimitForMonitor(key.monitor));
-  report.Line(L"pendingReinforcement=%d invariants=%ls",
-              pendingReinforcement ? 1 : 0, invariantsValid ? L"PASS" : L"FAIL");
+  report.Line(L"arrangeDue=%d invariants=%ls",
+              Placement::IsArrangeDue(key) ? 1 : 0, invariantsValid ? L"PASS" : L"FAIL");
   if (!invariantErrors.empty()) {
     report.Line(L"invariantErrors:");
     for (const std::wstring& error : invariantErrors) report.Line(L"  - %ls", error.c_str());
@@ -1363,15 +1358,15 @@ static void DumpPendingWork(ReportBuilder& report) {
       report.Line(L"  [%zu] hwnd=%p", i, reinterpret_cast<void*>(dirty[i]));
     }
   }
-  const auto& arranges = g_wm.lifecycle.pendingArranges;
+  const auto& arranges = g_wm.lifecycle.arrangeDue;
   if (arranges.empty()) {
-    report.Line(L"pendingWorkspaceReinforcements: none");
+    report.Line(L"workspacesDueToBeArranged: none");
   } else {
-    report.Line(L"pendingWorkspaceReinforcements: %zu", arranges.size());
+    report.Line(L"workspacesDueToBeArranged: %zu", arranges.size());
     for (size_t i = 0; i < arranges.size(); ++i) {
       const std::wstring desktopId = DiagnosticGuidString(arranges[i].desktopId);
-      report.Line(L"  [%zu] desktopId=%ls monitor=%p", i, desktopId.c_str(),
-                  reinterpret_cast<void*>(arranges[i].monitor));
+      report.Line(L"  [%zu] desktopId=%ls monitorId=%ls", i, desktopId.c_str(),
+                  arranges[i].monitor.deviceId.c_str());
     }
   }
 }

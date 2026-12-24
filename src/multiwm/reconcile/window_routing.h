@@ -160,7 +160,10 @@ static void DeferSuspendedInitialRoute(const InitialRouteAttempt& route, Suspens
   if (pending == g_wm.routing.pending.end()) return;
   if (reason == SuspensionReason::Maximized) {
     if (!pending->second.visibleGeneration) pending->second.visibleGeneration = Model::NextTilingGeneration();
-    AddPendingWorkspaceArrange(route.sourceDesktop, route.sourceMonitor);
+    DesktopMonitorKey sourceKey{};
+    if (DesktopMonitorKey::FromHMonitor(route.sourceDesktop, route.sourceMonitor, &sourceKey)) {
+      Placement::MarkArrangeDue(sourceKey);
+    }
   } else {
     pending->second.visibleGeneration = 0;
   }
@@ -229,11 +232,10 @@ static void UndoRouteMonitorMove(const InitialRouteAttempt& route, const RECT& s
 // even when several windows arrive together. Optionally follow it.
 static void PrepareRouteDestination(const InitialRouteAttempt& route, HWND foregroundWindow, DWORD inputTickMs) {
   DesktopMonitorKey targetKey{};
-  if (DesktopMonitorKey::FromHMonitor(route.request.targetDesktop, route.targetMonitor, &targetKey) &&
-      !g_workspaces.Contains(targetKey)) {
-    g_workspaces.Save(targetKey, MakeDefaultWorkspace(targetKey));
+  if (DesktopMonitorKey::FromHMonitor(route.request.targetDesktop, route.targetMonitor, &targetKey)) {
+    if (!g_workspaces.Contains(targetKey)) g_workspaces.Save(targetKey, MakeDefaultWorkspace(targetKey));
+    Placement::MarkArrangeDue(targetKey);
   }
-  AddPendingWorkspaceArrange(route.request.targetDesktop, route.targetMonitor);
   if (route.request.followWindow &&
       (!g_wm.routing.follow.hwnd || route.hwnd == foregroundWindow)) {
     g_wm.routing.follow = {route.hwnd, route.processId, route.sourceDesktop,
@@ -408,9 +410,8 @@ static void ReconcileOverflowWindowOwnership(HWND hwnd) {
   DesktopMonitorKey observedKey{};
   if (Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &observedDesktop) &&
       DesktopMonitorKey::FromHMonitor(observedDesktop, Platform::Windows::GetWindowPhysicalMonitor(hwnd), &observedKey)) {
-    std::vector<DesktopMonitorKey> changed;
-    MigrateManagedWindow(hwnd, observedKey, &changed);
-    for (const auto& key : changed) Placement::ArrangeWorkspace(key);
+    MigrateManagedWindow(hwnd, observedKey);
+    Placement::ArrangeDueWorkspaces();
   }
 }
 
@@ -888,7 +889,7 @@ static OverflowRequestResult TryCommitOverflowDestination(
   }
   g_workspaces.Save(targetKey, destination->workspace);
   if (createDesktop) SeedOverflowDesktopOnOtherMonitors(desktop, request.sourceDesktop, monitor, metadata);
-  AddPendingWorkspaceArrange(desktop, monitor);
+  Placement::MarkArrangeDue(targetKey);
   if (!differentDesktop) Placement::ArrangeWorkspace(targetKey);
   OverflowRequestResult result{OverflowOutcome::Placed};
   result.placedFloating = destination->workspace.Layout() == TileLayout::Floating;

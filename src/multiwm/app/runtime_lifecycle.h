@@ -148,13 +148,6 @@ void NotifyDisplayTopologyChanged() {
   // Every existing lease was computed against the old work-area/monitor topology.
   // Cancel it before Windows' own topology-induced LOCATIONCHANGE burst arrives.
   Placement::DiscardAllPendingProofs();
-  g_wm.lifecycle.pendingArranges.erase(
-      std::remove_if(
-          g_wm.lifecycle.pendingArranges.begin(), g_wm.lifecycle.pendingArranges.end(),
-          [](const PendingWorkspaceArrange& pending) {
-            return !Platform::Monitors::IsLiveMonitorHandle(pending.monitor);
-          }),
-      g_wm.lifecycle.pendingArranges.end());
   g_wm.lifecycle.forceMonitorReconcile = true;
 
   // Display/work-area changes normally require only model/geometry reconciliation.

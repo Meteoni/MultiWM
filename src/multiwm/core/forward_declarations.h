@@ -10,6 +10,8 @@ namespace Placement {
 // Defined in placement/arrangement.h.
 static void ArrangeWorkspace(const DesktopMonitorKey& key, HWND preferredTiledWindow = nullptr,
                              bool mayRebuildBspTree = false);
+static void MarkArrangeDue(const DesktopMonitorKey& key);
+static void ArrangeDueWorkspaces();
 static bool RefreshWorkspaceNativeConstraints(Workspace& workspace, bool forceAll, const wchar_t* reason);
 static std::wstring ProcessDisplayName(HWND hwnd);
 static void ShowWindowConstraintConflict(

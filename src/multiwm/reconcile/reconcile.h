@@ -26,12 +26,9 @@ constexpr bool HasReconcileScope(ReconcileScope value, ReconcileScope flag) {
   return (value & flag) != ReconcileScope::None;
 }
 
-static void ReconcileKnownWindows(
-    ReconcileScope scope, std::vector<DesktopMonitorKey>* changedKeys,
-    HWND onlyHwnd = nullptr);
-static bool MigrateManagedWindow(
-    HWND hwnd, const DesktopMonitorKey& targetKey, std::vector<DesktopMonitorKey>* changedKeys = nullptr);
-static void ForgetWindow(HWND hwnd, std::vector<DesktopMonitorKey>* changedKeys = nullptr);
+static void ReconcileKnownWindows(ReconcileScope scope, HWND onlyHwnd = nullptr);
+static bool MigrateManagedWindow(HWND hwnd, const DesktopMonitorKey& targetKey);
+static void ForgetWindow(HWND hwnd);
 static void RequeueDirtyWindows(const std::vector<HWND>& dirtyWindows);
 
 // Commit boundary for desktop-bound discovery. False schedules a settled retry
@@ -124,8 +121,7 @@ static Workspace MakeDefaultWorkspace(const DesktopMonitorKey& key) {
 }
 
 static bool ReconcileTrackedSnapshotOwnership(
-    const DesktopMonitorKey& key, const std::vector<HWND>& snapshot,
-    std::vector<DesktopMonitorKey>* changedKeys) {
+    const DesktopMonitorKey& key, const std::vector<HWND>& snapshot) {
   bool changed = false;
   for (HWND hwnd : snapshot) {
     if (!Platform::Windows::IsWindowTrackedInAnyState(hwnd)) continue;
@@ -143,11 +139,11 @@ static bool ReconcileTrackedSnapshotOwnership(
     if (!record || record->pinned) continue;
     if (RuntimeLifecycle::IsManualMode() &&
         !IsEqualGUID(g_workspaces.OwnerOf(hwnd)->desktopId, windowDesktop)) {
-      ForgetWindow(hwnd, changedKeys);
+      ForgetWindow(hwnd);
       changed = true;
       continue;
     }
-    if (MigrateManagedWindow(hwnd, key, changedKeys)) changed = true;
+    if (MigrateManagedWindow(hwnd, key)) changed = true;
   }
   return changed;
 }
@@ -392,9 +388,7 @@ static bool AdoptSnapshotGeometryIfEligible(
 // Reconciles a monitor snapshot into the current workspace while preserving known
 // order and inactive records. Explicit adoption can re-tile floated windows and
 // learn complete tiled geometry before persisting and arranging the result.
-static bool EnsureWorkspaceFromSnapshot(
-    HMONITOR monitor, bool adoptCurrentGeometry,
-    std::vector<DesktopMonitorKey>* ownershipChangedKeys = nullptr) {
+static bool EnsureWorkspaceFromSnapshot(HMONITOR monitor, bool adoptCurrentGeometry) {
   DesktopMonitorKey key{};
   if (!Platform::Monitors::GetCurrentWorkspaceKey(monitor, &key)) return false;
   Platform::Monitors::WorkspaceMetrics metrics;
@@ -408,8 +402,7 @@ static bool EnsureWorkspaceFromSnapshot(
       : Platform::Windows::CollectWorkspaceWindowsForInitialization(monitor, key.desktopId);
 
   if (!ValidateSnapshotDesktop(key.desktopId)) return false;
-  ReconcileTrackedSnapshotOwnership(
-      key, workspaceExisted ? snapshot : initialSnapshot, ownershipChangedKeys);
+  ReconcileTrackedSnapshotOwnership(key, workspaceExisted ? snapshot : initialSnapshot);
 
   if (!g_workspaces.Load(key, &workspace)) workspace = MakeDefaultWorkspace(key);
   std::unordered_set<HWND> known;
@@ -445,20 +438,8 @@ static bool EnsureWorkspaceFromSnapshot(
 // Forgets a destroyed (or, in Manual mode, minimized) window, then arranges the
 // workspace it left.
 static void ForgetManagedWindow(HWND hwnd) {
-  std::vector<DesktopMonitorKey> changedKeys;
-  ForgetWindow(hwnd, &changedKeys);
-  for (const auto& key : changedKeys) Placement::ArrangeWorkspace(key);
-}
-
-static void AddUniqueWorkspaceKey(
-    std::vector<DesktopMonitorKey>& keys, const DesktopMonitorKey& key) {
-  if (!key.monitor) return;
-  if (std::none_of(keys.begin(), keys.end(),
-                   [&](const DesktopMonitorKey& existing) {
-                     return existing == key;
-                   })) {
-    keys.push_back(key);
-  }
+  ForgetWindow(hwnd);
+  Placement::ArrangeDueWorkspaces();
 }
 
 // Whether a window moving into a Floating-layout workspace from one in
@@ -479,11 +460,11 @@ static bool AlwaysFloatNeedsFloatingFrame(const Workspace& workspace, const Wind
 }
 
 // Moves `hwnd` from the workspace that owns it to the one it was observed on,
-// whose layout decides its slot and weight there. False, moving nothing, when it
-// is unmanaged or already there, for the pin marker desktop, and for a pin, which
-// stays with its workspace (Workspace::AdmitMigrated).
-static bool MigrateManagedWindow(
-    HWND hwnd, const DesktopMonitorKey& targetKey, std::vector<DesktopMonitorKey>* changedKeys) {
+// whose layout decides its slot and weight there, and marks both to be arranged
+// (Placement::MarkArrangeDue). False, moving nothing, when it is unmanaged or
+// already there, for the pin marker desktop, and for a pin, which stays with its
+// workspace (Workspace::AdmitMigrated).
+static bool MigrateManagedWindow(HWND hwnd, const DesktopMonitorKey& targetKey) {
   if (Platform::VirtualDesktop::IsPinnedDesktopId(targetKey.desktopId)) return false;
   const auto owner = g_workspaces.OwnerOf(hwnd);
   if (!owner || *owner == targetKey || g_workspaces.RecordOf(hwnd)->pinned) return false;
@@ -532,10 +513,8 @@ static bool MigrateManagedWindow(
 
   g_workspaces.Save(sourceKey, source);
   g_workspaces.Save(targetKey, target);
-  if (changedKeys) {
-    AddUniqueWorkspaceKey(*changedKeys, sourceKey);
-    AddUniqueWorkspaceKey(*changedKeys, targetKey);
-  }
+  Placement::MarkArrangeDue(sourceKey);
+  Placement::MarkArrangeDue(targetKey);
   ++Diagnostics::g_runtime.counters.workspaceMigrations;
   Diagnostics::RecordEvent(
       L"workspace migration hwnd=%p sourceDesktop=%08X targetDesktop=%08X sourceMonitorId=%ls targetMonitorId=%ls",
@@ -544,10 +523,10 @@ static bool MigrateManagedWindow(
   return true;
 }
 
-// Removes `hwnd` from the workspace that owns it.
-static void ForgetWindow(HWND hwnd, std::vector<DesktopMonitorKey>* changedKeys) {
+// Removes `hwnd` from the workspace that owns it, which it marks to be arranged.
+static void ForgetWindow(HWND hwnd) {
   const auto owner = g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.Forget(hwnd); });
-  if (owner && changedKeys) AddUniqueWorkspaceKey(*changedKeys, *owner);
+  if (owner) Placement::MarkArrangeDue(*owner);
   Gestures::ClearMoveSizeSamples(hwnd);
   // At once, not at the next discovery sweep: the same pass may admit it again.
   g_wm.ruleRuns.StoppedManaging(hwnd);
@@ -556,8 +535,7 @@ static void ForgetWindow(HWND hwnd, std::vector<DesktopMonitorKey>* changedKeys)
 // Brings the workspace that owns `hwnd` in line with the desktop and monitor
 // the window is on, as far as `scope` asks: marks or unmarks a pin, moves the
 // window, or in Manual mode forgets it when it changed desktop.
-static void ReconcileWindowOwnership(
-    HWND hwnd, ReconcileScope scope, std::vector<DesktopMonitorKey>* changedKeys) {
+static void ReconcileWindowOwnership(HWND hwnd, ReconcileScope scope) {
   if (!HasReconcileScope(scope, ReconcileScope::Desktop | ReconcileScope::Monitor)) return;
 
   GUID desktopId{};
@@ -573,7 +551,7 @@ static void ReconcileWindowOwnership(
     if (g_workspaces.RecordOf(hwnd)->pinned != pinned) {
       if (pinned) Gestures::ClearMoveSizeSamples(hwnd);
       g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.SetPinned(hwnd, pinned); });
-      if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, *owner);
+      Placement::MarkArrangeDue(*owner);
     }
     if (pinned) return;
     observedKey.desktopId = desktopId;
@@ -590,10 +568,10 @@ static void ReconcileWindowOwnership(
   // desktop's workspace. Monitor-only moves retain the existing migration
   // behavior; Automatic mode continues to migrate across both dimensions.
   if (RuntimeLifecycle::IsManualMode() && !IsEqualGUID(owner->desktopId, observedKey.desktopId)) {
-    ForgetWindow(hwnd, changedKeys);
+    ForgetWindow(hwnd);
     return;
   }
-  MigrateManagedWindow(hwnd, observedKey, changedKeys);
+  MigrateManagedWindow(hwnd, observedKey);
 }
 
 // True when a suspended window that is visible again is on another desktop than
@@ -632,8 +610,7 @@ static SuspensionReason EffectiveSuspensionReason(
 // schedule (each ReconcileDelayMs apart). The shell assigns one in about 10 ms.
 inline constexpr unsigned kMaxDesktopOwnershipWaits = 5;
 
-static void ReconcileWindowParticipation(
-    HWND hwnd, std::vector<DesktopMonitorKey>* changedKeys) {
+static void ReconcileWindowParticipation(HWND hwnd) {
   const SuspensionReason physicalReason = Platform::Windows::GetPhysicalSuspensionReason(hwnd);
 
   // In Manual mode, minimizing is an explicit departure from the managed group.
@@ -641,7 +618,7 @@ static void ReconcileWindowParticipation(
   // because Manual discovery remains closed. Maximization is intentionally
   // different: suspend it so restore returns to the exact saved slot/weight.
   if (RuntimeLifecycle::IsManualMode() && physicalReason == SuspensionReason::Minimized) {
-    ForgetWindow(hwnd, changedKeys);
+    ForgetWindow(hwnd);
     return;
   }
 
@@ -716,17 +693,15 @@ static void ReconcileWindowParticipation(
 
   if (changed) {
     g_workspaces.Save(ownerKey, workspace);
-    if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
+    Placement::MarkArrangeDue(ownerKey);
   }
 }
 
-static void ReconcileKnownWindow(
-    HWND hwnd, ReconcileScope scope,
-    std::vector<DesktopMonitorKey>* changedKeys) {
+static void ReconcileKnownWindow(HWND hwnd, ReconcileScope scope) {
   if (!g_workspaces.IsTracked(hwnd)) return;
 
   if (!IsWindow(hwnd) || Platform::Windows::IsWindowExcludedByRules(hwnd)) {
-    ForgetWindow(hwnd, changedKeys);
+    ForgetWindow(hwnd);
     return;
   }
 
@@ -740,11 +715,11 @@ static void ReconcileKnownWindow(
     Diagnostics::RecordEvent(
         L"discarded stale HWND ownership after PID reuse hwnd=%p livePid=%lu",
         hwnd, livePid);
-    ForgetWindow(hwnd, changedKeys);
+    ForgetWindow(hwnd);
     return;
   }
 
-  ReconcileWindowOwnership(hwnd, scope, changedKeys);
+  ReconcileWindowOwnership(hwnd, scope);
 
   // Always Float follows the match. Clear the flag when the match ends so
   // the window can be tiled later. The workspace is updated only if its record
@@ -762,44 +737,30 @@ static void ReconcileKnownWindow(
       }
       return true;
     });
-    if (owner && changedKeys) AddUniqueWorkspaceKey(*changedKeys, *owner);
+    if (owner) Placement::MarkArrangeDue(*owner);
   } else if (!alwaysFloat && record->alwaysFloating) {
     g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.ClearAlwaysFloating(hwnd); });
   }
 
-  if (HasReconcileScope(scope, ReconcileScope::Participation)) ReconcileWindowParticipation(hwnd, changedKeys);
+  if (HasReconcileScope(scope, ReconcileScope::Participation)) ReconcileWindowParticipation(hwnd);
 }
 
 // Orchestration only: choose the known HWND set, then run the explicitly scoped
-// ownership/participation phases for each one.
-static void ReconcileKnownWindows(
-    ReconcileScope scope, std::vector<DesktopMonitorKey>* changedKeys,
-    HWND onlyHwnd) {
+// ownership/participation phases for each one. Marks the workspaces it changes to
+// be arranged; places nothing.
+static void ReconcileKnownWindows(ReconcileScope scope, HWND onlyHwnd) {
   ++Diagnostics::g_runtime.counters.reconcileCalls;
   const std::vector<HWND> known = onlyHwnd
                                       ? std::vector<HWND>{onlyHwnd}
                                       : g_workspaces.KnownWindows();
   Diagnostics::g_runtime.counters.reconcileWindowsExamined += known.size();
-  for (HWND hwnd : known) ReconcileKnownWindow(hwnd, scope, changedKeys);
+  for (HWND hwnd : known) ReconcileKnownWindow(hwnd, scope);
 }
 
 static void AddUniqueMonitor(std::vector<HMONITOR>& monitors, HMONITOR monitor) {
   if (Platform::Monitors::IsLiveMonitorHandle(monitor) &&
       std::find(monitors.begin(), monitors.end(), monitor) == monitors.end()) {
     monitors.push_back(monitor);
-  }
-}
-
-static void AddPendingWorkspaceArrange(const GUID& desktopId, HMONITOR monitor) {
-  if (!Platform::Monitors::IsLiveMonitorHandle(monitor)) return;
-  // Only if not scheduled already
-  auto it = std::find_if(
-      g_wm.lifecycle.pendingArranges.begin(), g_wm.lifecycle.pendingArranges.end(),
-      [&](const PendingWorkspaceArrange& pending) {
-        return pending.monitor == monitor && IsEqualGUID(pending.desktopId, desktopId);
-      });
-  if (it == g_wm.lifecycle.pendingArranges.end()) {
-    g_wm.lifecycle.pendingArranges.push_back({desktopId, monitor});
   }
 }
 
@@ -845,19 +806,17 @@ enum class WorkspaceDiscoveryStatus { Unavailable, DesktopChanged, Unchanged, Sa
 struct WorkspaceDiscovery {
   DesktopMonitorKey key{}; // Resolved unless status is Unavailable.
   WorkspaceDiscoveryStatus status = WorkspaceDiscoveryStatus::Unavailable;
-  // Ownership repair may save other workspaces even when this one is Unchanged.
-  std::vector<DesktopMonitorKey> ownershipChanges;
 };
 
 // WM thread only. Merges a desktop-bound snapshot; absence never removes a record.
 // Tracked ownership is verified separately from Automatic-only new admission.
 // DesktopChanged schedules a retry without importing this snapshot. Other outcomes
-// may query native windows and save ownership repairs; nothing is placed here
-// (arrangement places new floating windows). Saved means the requested workspace
-// itself was saved. Input snapshots are never retained. With
-// `rememberArrivalFrames` (as a pause ends), each window it newly tiles keeps
-// its current frame, where it was before it was tiled, for the next pause to
-// return it to (RememberFramesBeforeTiling).
+// may query native windows and save ownership repairs, which mark the workspaces
+// they change to be arranged; nothing is placed here (arrangement places new
+// floating windows). Saved means the requested workspace itself was saved. Input
+// snapshots are never retained. With `rememberArrivalFrames` (as a pause ends),
+// each window it newly tiles keeps its current frame, where it was before it was
+// tiled, for the next pause to return it to (RememberFramesBeforeTiling).
 static WorkspaceDiscovery DiscoverWorkspaceWindows(
     HMONITOR monitor, const GUID& desktopId, const std::vector<HWND>& snapshot,
     const std::vector<HWND>* suspendedSnapshot = nullptr, bool rememberArrivalFrames = false) {
@@ -878,8 +837,7 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
     return result;
   }
   result.status = WorkspaceDiscoveryStatus::Unchanged;
-  bool changed = ReconcileTrackedSnapshotOwnership(
-      key, initializing ? initialSnapshot : snapshot, &result.ownershipChanges);
+  bool changed = ReconcileTrackedSnapshotOwnership(key, initializing ? initialSnapshot : snapshot);
 
   Workspace workspace;
   bool hasState = g_workspaces.Load(key, &workspace);
@@ -944,44 +902,27 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
 // DiscoverWorkspaceWindows() alone decides whether unknown HWNDs may be admitted;
 // Manual-mode retention decisions are handled by the reconciliation policy.
 // `rememberArrivalFrames`: see DiscoverWorkspaceWindows.
-static bool DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArrivalFrames = false) {
-  if (!monitor) return false;
+static void DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArrivalFrames = false) {
+  if (!monitor) return;
 
   GUID currentDesktop{};
   if (!Platform::VirtualDesktop::InitializeVirtualDesktopAPI() || !Platform::VirtualDesktop::GetCurrentDesktopId(&currentDesktop)) {
-    return false;
+    return;
   }
 
   std::vector<HMONITOR> monitors{monitor};
   RouteNewWindows(monitors);
   const auto snapshots = Platform::Windows::CollectTileWindowsForMonitors(monitors, currentDesktop);
-  bool arranged = false;
-  std::vector<DesktopMonitorKey> arrangedKeys;
-  std::vector<DesktopMonitorKey> ownershipChanged;
   for (size_t i = 0; i < monitors.size(); ++i) {
-    DesktopMonitorKey key{};
-    if (!DesktopMonitorKey::FromHMonitor(currentDesktop, monitors[i], &key)) continue;
     const auto discovery =
         DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i], nullptr, rememberArrivalFrames);
-    for (const auto& changed : discovery.ownershipChanges) AddUniqueWorkspaceKey(ownershipChanged, changed);
+    // An unchanged workspace may still need its layout applied again.
+    if (g_workspaces.Contains(discovery.key)) Placement::MarkArrangeDue(discovery.key);
     // Before arranging, as in DiscoverAndArrangeMonitors: Make master places a
     // window once.
     if (discovery.status == WorkspaceDiscoveryStatus::Saved) RunDiscoveredWindowRules();
-
-    // An unchanged workspace may still need its existing layout reinforced.
-    if (discovery.status != WorkspaceDiscoveryStatus::Saved && !g_workspaces.Contains(key)) continue;
-    Placement::ArrangeWorkspace(key);
-    AddUniqueWorkspaceKey(arrangedKeys, key);
-    arranged = true;
   }
-  // A workspace ownership repair took a window from would keep its gap until
-  // its next event; the settled pass arranges these too (globallyChanged).
-  for (const DesktopMonitorKey& changed : ownershipChanged) {
-    if (std::find(arrangedKeys.begin(), arrangedKeys.end(), changed) != arrangedKeys.end()) continue;
-    Placement::ArrangeWorkspace(changed);
-    arranged = true;
-  }
-  return arranged;
+  Placement::ArrangeDueWorkspaces();
 }
 
 static void EnumerateCurrentMonitors(std::vector<HMONITOR>& monitors) {
@@ -1071,40 +1012,22 @@ static void HandleVirtualDesktopChanged() {
   // A native VD transition is an authoritative reason to repair desktop ownership.
   // Do not infer monitor migration here; defer visibility/window-state participation
   // until the shell's cloak/show burst has settled.
-  std::vector<DesktopMonitorKey> changedKeys;
-  ReconcileKnownWindows(ReconcileScope::Desktop, &changedKeys);
-  for (const auto& key : changedKeys) {
-    if (IsEqualGUID(key.desktopId, currentDesktop)) {
-      AddPendingWorkspaceArrange(key.desktopId, key.ResolveMonitor());
-    }
-  }
-
-  std::vector<HMONITOR> monitors;
-  EnumerateCurrentMonitors(monitors);
+  ReconcileKnownWindows(ReconcileScope::Desktop);
 
   // FancyWM refreshes ownership and then unconditionally invalidates the incoming
   // desktop layout. Do the equivalent here, but defer actual placement until the
-  // shell's cloak/uncloak burst settles. Existing workspaces are reinforced even
+  // shell's cloak/uncloak burst settles. Existing workspaces are arranged even
   // when their bookkeeping did not change.
-  for (HMONITOR monitor : monitors) {
-    DesktopMonitorKey knownKey{};
-    if (!DesktopMonitorKey::FromHMonitor(currentDesktop, monitor, &knownKey)) continue;
-    if (g_workspaces.Contains(knownKey)) {
-      AddPendingWorkspaceArrange(currentDesktop, monitor);
-    }
-  }
+  g_wm.lifecycle.rearrangeDesktop = true;
 
+  std::vector<HMONITOR> monitors;
+  EnumerateCurrentMonitors(monitors);
   for (HMONITOR monitor : monitors) {
-    std::vector<HWND> snapshot = GetTileWindowsAfterDesktopSwitch(monitor, currentDesktop);
-    const auto discovery = DiscoverWorkspaceWindows(monitor, currentDesktop, snapshot);
-    if (discovery.status == WorkspaceDiscoveryStatus::Saved) {
-      // New/migrated membership is also reinforced by the same settled pass.
-      AddPendingWorkspaceArrange(currentDesktop, monitor);
-    }
+    DiscoverWorkspaceWindows(monitor, currentDesktop, GetTileWindowsAfterDesktopSwitch(monitor, currentDesktop));
   }
 
   // Coalesce the remaining shell burst for discovery/fallback and the unconditional
-  // incoming-desktop reinforcement. The settled pass may also repair physical state.
+  // arrangement of the incoming desktop. The settled pass may also repair physical state.
   ScheduleLifecycleReconcile(nullptr);
 }
 
@@ -1238,30 +1161,25 @@ static bool CannotStartWorkspace(HWND hwnd) {
 }
 
 // Chooses the monitors this pass must discover on. After a desktop switch or a
-// display change, that is every connected monitor (and existing workspaces are
-// re-arranged); otherwise only monitors with a known workspace. Either way, add
+// display change, that is every connected monitor (and every workspace on them is
+// arranged again); otherwise only monitors with a known workspace. Either way, add
 // monitors showing a dirty window, so a new desktop+monitor workspace can start:
 // a tracked one, or an unknown one that could be admitted (CannotStartWorkspace).
-// May reconcile monitor ownership (topology changes) into `globallyChanged`.
+// May reconcile monitor ownership (topology changes).
 static std::vector<HMONITOR> CollectMonitorsForPass(
-    const GUID& currentDesktop, bool desktopSwitched, const std::vector<HWND>& dirtyWindows,
-    std::vector<DesktopMonitorKey>* globallyChanged) {
+    const GUID& currentDesktop, bool desktopSwitched, const std::vector<HWND>& dirtyWindows) {
   std::vector<HMONITOR> monitors;
   if (desktopSwitched || g_wm.lifecycle.forceMonitorReconcile) {
     // Authoritative desktop/topology passes derive their boundary set from the OS,
     // not from whatever workspace keys happened to exist before the transition.
     EnumerateCurrentMonitors(monitors);
-    for (HMONITOR monitor : monitors) {
-      DesktopMonitorKey key{};
-      if (!DesktopMonitorKey::FromHMonitor(currentDesktop, monitor, &key)) continue;
-      if (g_workspaces.Contains(key)) AddPendingWorkspaceArrange(currentDesktop, monitor);
-    }
+    g_wm.lifecycle.rearrangeDesktop = true;
   } else {
     monitors = g_workspaces.MonitorsOnDesktop(currentDesktop);
   }
 
   if (g_wm.lifecycle.forceMonitorReconcile) {
-    ReconcileKnownWindows(ReconcileScope::Monitor, globallyChanged);
+    ReconcileKnownWindows(ReconcileScope::Monitor);
     g_wm.lifecycle.forceMonitorReconcile = false;
   }
 
@@ -1276,35 +1194,26 @@ static std::vector<HMONITOR> CollectMonitorsForPass(
   return monitors;
 }
 
-// Runs discovery for each monitor's snapshot and arranges every workspace that
-// was saved or has a pending arrange request. Returns the keys it arranged;
-// ownership repairs found along the way are added to `globallyChanged`.
-static std::vector<DesktopMonitorKey> DiscoverAndArrangeMonitors(
+// Runs discovery for each monitor's snapshot, then arranges the workspaces on the
+// current desktop that changed; after a desktop switch or a display change, all
+// of them (Lifecycle::rearrangeDesktop).
+static void DiscoverAndArrangeMonitors(
     const GUID& currentDesktop, const std::vector<HMONITOR>& monitors,
     const std::vector<std::vector<HWND>>& snapshots,
-    const std::vector<std::vector<HWND>>& suspendedSnapshots,
-    std::vector<DesktopMonitorKey>* globallyChanged) {
-  std::vector<DesktopMonitorKey> arrangedKeys;
+    const std::vector<std::vector<HWND>>& suspendedSnapshots) {
   for (size_t monitorIndex = 0; monitorIndex < monitors.size(); ++monitorIndex) {
-    const HMONITOR monitor = monitors[monitorIndex];
     const auto discovery = DiscoverWorkspaceWindows(
-        monitor, currentDesktop, snapshots[monitorIndex], &suspendedSnapshots[monitorIndex]);
-    for (const auto& key : discovery.ownershipChanges) AddUniqueWorkspaceKey(*globallyChanged, key);
+        monitors[monitorIndex], currentDesktop, snapshots[monitorIndex], &suspendedSnapshots[monitorIndex]);
+    const bool saved = discovery.status == WorkspaceDiscoveryStatus::Saved;
+    if (saved || (g_wm.lifecycle.rearrangeDesktop && g_workspaces.Contains(discovery.key))) {
+      Placement::MarkArrangeDue(discovery.key);
+    }
     // New windows run their Discovered actions before the first arrangement,
     // so Make master places a window once, in the master slot, rather than
     // moving it there afterwards.
-    if (discovery.status == WorkspaceDiscoveryStatus::Saved) RunDiscoveredWindowRules();
-    const bool pendingArrange = std::any_of(
-        g_wm.lifecycle.pendingArranges.begin(), g_wm.lifecycle.pendingArranges.end(),
-        [&](const PendingWorkspaceArrange& pending) {
-          return pending.monitor == monitor && IsEqualGUID(pending.desktopId, currentDesktop);
-        });
-    if (discovery.status == WorkspaceDiscoveryStatus::Saved || pendingArrange) {
-      Placement::ArrangeWorkspace(discovery.key);
-      AddUniqueWorkspaceKey(arrangedKeys, discovery.key);
-    }
+    if (saved) RunDiscoveredWindowRules();
   }
-  return arrangedKeys;
+  Placement::ArrangeDueWorkspaces();
 }
 
 // Admission is intentionally decided only after the settled snapshot. If a
@@ -1348,28 +1257,25 @@ static void ScheduleDiscoveryRetries(const std::vector<HWND>& dirtyWindows) {
 // since per-window moves emit no desktop change. A hidden window shown on
 // another desktop then moves to that desktop's workspace before participation
 // restores it there, never at its old workspace's geometry first.
-static void ReconcileSettledKnownWindows(
-    const std::vector<HWND>& dirtyWindows, bool desktopSwitched,
-    std::vector<DesktopMonitorKey>* changedKeys) {
-  if (desktopSwitched) ReconcileKnownWindows(ReconcileScope::Desktop, changedKeys);
+static void ReconcileSettledKnownWindows(const std::vector<HWND>& dirtyWindows, bool desktopSwitched) {
+  if (desktopSwitched) ReconcileKnownWindows(ReconcileScope::Desktop);
   for (HWND hwnd : dirtyWindows) {
     if (!hwnd || !Platform::Windows::IsWindowTrackedInAnyState(hwnd)) continue;
-    ReconcileKnownWindows(ReconcileScope::Desktop, changedKeys, hwnd);
+    ReconcileKnownWindows(ReconcileScope::Desktop, hwnd);
   }
-  ReconcileKnownWindows(ReconcileScope::Participation, changedKeys);
+  ReconcileKnownWindows(ReconcileScope::Participation);
   // A dirty window still waiting for a floating placement (it was cloaked when
   // its workspace was last arranged, say) may be placeable now. Arranging its
   // workspace tries again; its own events are the retries, so nothing polls.
-  if (!changedKeys) return;
   for (HWND hwnd : dirtyWindows) {
     const WindowRecord* record = g_workspaces.RecordOf(hwnd);
-    if (record && record->pendingFloatingPlacement) AddUniqueWorkspaceKey(*changedKeys, *g_workspaces.OwnerOf(hwnd));
+    if (record && record->pendingFloatingPlacement) Placement::MarkArrangeDue(*g_workspaces.OwnerOf(hwnd));
   }
 }
 
 // After a lifecycle burst settles, reconcile tracked-window physical and desktop
 // state, discover eligible windows only on the current desktop, then arrange each
-// changed or pending workspace once and refresh the tray.
+// marked workspace once and refresh the tray.
 //
 // If the active desktop changes while this runs, the pass stops and requeues its
 // work; nothing it already committed is lost. WM thread only.
@@ -1379,7 +1285,7 @@ static void ReconcileDeferredLifecycle() {
 
   std::vector<HWND> dirtyWindows;
   dirtyWindows.swap(g_wm.lifecycle.dirtyWindows);
-  Diagnostics::RecordLifecycleBurst(dirtyWindows.size(), g_wm.lifecycle.pendingArranges.size());
+  Diagnostics::RecordLifecycleBurst(dirtyWindows.size(), g_wm.lifecycle.arrangeDue.size());
 
   // 1. Resolve desktop identity before mutating model state. If Explorer is still
   // coming up (or restarting), preserve the dirty set and let the single runtime
@@ -1403,12 +1309,11 @@ static void ReconcileDeferredLifecycle() {
 
   // 2. Repair ownership, liveness/exclusions and participation globally before
   // doing current-desktop discovery.
-  std::vector<DesktopMonitorKey> globallyChanged;
-  ReconcileSettledKnownWindows(dirtyWindows, missedDesktopSwitch, &globallyChanged);
+  ReconcileSettledKnownWindows(dirtyWindows, missedDesktopSwitch);
 
   // 3. Snapshot the monitors involved (one top-level enumeration for all).
   std::vector<HMONITOR> monitors =
-      CollectMonitorsForPass(currentDesktop, missedDesktopSwitch, dirtyWindows, &globallyChanged);
+      CollectMonitorsForPass(currentDesktop, missedDesktopSwitch, dirtyWindows);
   RouteNewWindows(monitors);
   const std::vector<std::vector<HWND>> snapshots =
       Platform::Windows::CollectTileWindowsForMonitors(monitors, currentDesktop);
@@ -1416,11 +1321,10 @@ static void ReconcileDeferredLifecycle() {
       CollectDirtySuspendedWindowsForMonitors(dirtyWindows, monitors, currentDesktop);
 
   // The snapshots are only valid while the desktop has not changed. On a change,
-  // retain dirty suspended admissions and already-committed ownership changes.
+  // retain dirty suspended admissions; changed workspaces stay marked.
   auto snapshotStillCurrent = [&] {
     if (ValidateSnapshotDesktop(currentDesktop)) return true;
     RequeueDirtyWindows(dirtyWindows);
-    for (const auto& key : globallyChanged) AddPendingWorkspaceArrange(key.desktopId, key.ResolveMonitor());
     return false;
   };
   if (!snapshotStillCurrent()) return;
@@ -1429,23 +1333,13 @@ static void ReconcileDeferredLifecycle() {
   // A now-active window's queued rule can change its first restored frame.
   RunPendingRuleEvents();
   if (!snapshotStillCurrent()) return;
-  const std::vector<DesktopMonitorKey> arrangedKeys = DiscoverAndArrangeMonitors(
-      currentDesktop, monitors, snapshots, suspendedSnapshots, &globallyChanged);
+  DiscoverAndArrangeMonitors(currentDesktop, monitors, snapshots, suspendedSnapshots);
   ScheduleDiscoveryRetries(dirtyWindows);
-  for (const auto& key : globallyChanged) {
-    if (std::none_of(arrangedKeys.begin(), arrangedKeys.end(),
-                     [&](const DesktopMonitorKey& arranged) { return arranged == key; })) {
-      Placement::ArrangeWorkspace(key);
-    }
-  }
 
   // 5. Discovery/placement can itself take time. Do not consume pending work for
   // a pass overtaken by another switch.
   if (!snapshotStillCurrent()) return;
-  std::erase_if(g_wm.lifecycle.pendingArranges, [&](const PendingWorkspaceArrange& pending) {
-    return IsEqualGUID(pending.desktopId, currentDesktop);
-  });
-
+  g_wm.lifecycle.rearrangeDesktop = false;
   g_wm.lifecycle.retryAfterPlatformRecovery = false;
   if (g_wm.desktop.pendingSwitchToasts) {
     g_wm.desktop.pendingSwitchToasts = false;
@@ -1463,10 +1357,12 @@ static void ReconcileDeferredLifecycle() {
 }
 static void ReconcileManagedWindowStateNow(
     HWND hwnd, ReconcileScope scope = ReconcileScope::Participation) {
-  std::vector<DesktopMonitorKey> changedKeys;
-  ReconcileKnownWindows(scope, &changedKeys, hwnd);
-  if (!changedKeys.empty() && g_wm.ruleRuns.pendingEvents.contains(hwnd)) RunPendingRuleEvents(hwnd);
-  for (const auto& key : changedKeys) Placement::ArrangeWorkspace(key);
+  ReconcileKnownWindows(scope, hwnd);
+  if (g_wm.ruleRuns.pendingEvents.contains(hwnd)) {
+    const auto owner = g_workspaces.OwnerOf(hwnd);
+    if (owner && Placement::IsArrangeDue(*owner)) RunPendingRuleEvents(hwnd);
+  }
+  Placement::ArrangeDueWorkspaces();
 }
 
 // True when Exclude or Always Float now decide differently for the managed
