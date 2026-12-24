@@ -469,9 +469,11 @@ struct WmRuntime {
   } maintenance;
 
   // Automatic overflow: windows that exceeded a limit and are waiting to move.
+  // A request stays queued until it is settled, and a follow is kept until the
+  // desktop arrives or the move is rolled back. A drag, a command or the
+  // window's destruction cancels a move by removing them, which the work in
+  // progress sees (HasPendingOverflow, IsOverflowMoveWanted).
   struct Overflow {
-    // Destroy events retire queued HWND lifetimes before deferred work runs.
-    std::unordered_set<HWND> windows;
     std::vector<PendingWindowOverflow> queue;
     PendingDesktopFollow follow{};  // Switch to the desktop a window overflowed to.
   } overflow;
@@ -578,15 +580,18 @@ struct WmRuntime {
     ruleRuns.pendingFocus = nullptr;
   }
 
-  // True when `hwnd` has a queued overflow request that has not run yet.
+  // True when `hwnd` has a queued overflow request that isn't settled yet.
   bool HasPendingOverflow(HWND hwnd) const {
     return std::any_of(overflow.queue.begin(), overflow.queue.end(),
                        [hwnd](const PendingWindowOverflow& request) { return request.hwnd == hwnd; });
   }
 
+  // True while nothing cancelled the overflow move of `hwnd`: it is queued, or
+  // done and its desktop is being followed.
+  bool IsOverflowMoveWanted(HWND hwnd) const { return HasPendingOverflow(hwnd) || overflow.follow.hwnd == hwnd; }
+
   // Drops any queued overflow request for `hwnd`. Does not touch desktop switches.
   void CancelPendingOverflow(HWND hwnd) {
-    overflow.windows.erase(hwnd);
     std::erase_if(overflow.queue,
                   [hwnd](const PendingWindowOverflow& request) { return request.hwnd == hwnd; });
   }

@@ -501,12 +501,11 @@ static void RunWinEventRoutingTests() {
   send(EVENT_OBJECT_LOCATIONCHANGE, tracked);
   check(windowEvent(EVENT_OBJECT_LOCATIONCHANGE, tracked), "tiled window location change is forwarded");
   TestLeases()[tracked] = Placement::ConformanceLease{};
-  g_wm.overflow.windows.insert(tracked);
   g_wm.overflow.queue.push_back({tracked});
   send(EVENT_SYSTEM_MOVESIZESTART, tracked);
   check(drain().empty(), "tracked drag start posts nothing");
   check(!TestLeases().count(tracked), "drag start cancels the conformance lease");
-  check(!g_wm.HasPendingOverflow(tracked) && !g_wm.overflow.windows.count(tracked), "drag start cancels queued overflow");
+  check(!g_wm.HasPendingOverflow(tracked), "drag start cancels queued overflow");
   check(Gestures::g_moveSize.startRects.count(tracked) == 1, "drag start records the start frame");
   send(EVENT_SYSTEM_MOVESIZEEND, tracked);
   check(postedOnly(WM_APP_MOVE_SIZE_END, reinterpret_cast<WPARAM>(tracked), 0), "drag end posts MOVE_SIZE_END");
@@ -2619,11 +2618,10 @@ static void RunFloatAndTileWindowTests() {
     workspace.Float(second);
     g_workspaces.Save(f.key, workspace);
     g_wm.managementMode = ManagementMode::Automatic;
-    g_wm.overflow.windows.insert(second);
     g_wm.overflow.queue.push_back({.hwnd = second, .processId = GetCurrentProcessId(),
                                    .tilingGeneration = workspace.Find(second)->tilingGeneration});
     RuntimeLifecycle::SetWindowManagementMode(ManagementMode::Manual);
-    check(f.Load().IsTiled(second) && g_wm.overflow.queue.empty() && !g_wm.overflow.windows.count(second),
+    check(f.Load().IsTiled(second) && g_wm.overflow.queue.empty(),
           "switching to Manual mode tiles a window that was waiting for overflow routing");
   }
 
@@ -2656,20 +2654,53 @@ static void RunOverflowRollbackSpotTests() {
     g_workspaces.Save(f.key, workspace);
   }
   Placement::ArrangeWorkspace(f.key);
-  g_wm.overflow.windows.insert(second);
   const std::optional<DWORD> inputTick = Platform::Input::LastInputTick();
   check(inputTick.has_value(), "read the last input time");
   // The move failed; the window is still on its source desktop. No target
   // desktop was created, so there is none to clean up.
-  Reconcile::RollbackOverflowMove(
-      {second, GetCurrentProcessId(), f.key.desktopId, GUID{}, tile, 0, inputTick.value_or(0)});
+  g_wm.overflow.follow = {second, GetCurrentProcessId(), f.key.desktopId, GUID{}, tile, 0, inputTick.value_or(0)};
+  const PendingDesktopFollow failed = g_wm.overflow.follow;
+  // The user drags it first: the move is cancelled, and nothing is rolled back.
+  g_wm.CancelPendingWindowMoves(second);
+  const RECT dropped = FloatingWindowFixture::Frame(second);
+  Reconcile::RollbackOverflowMove(failed);
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(second), dropped, 0), "a cancelled overflow move isn't rolled back");
+  g_wm.overflow.follow = failed;
+  Reconcile::RollbackOverflowMove(failed);
   const Workspace after = f.Load();
   const WindowRecord* record = after.Find(second);
   check(record && record->state == ManageState::Floating && !record->pendingFloatingPlacement &&
             IsCenteredIn(FloatingWindowFixture::Frame(second), f.center) && FloatingWindowFixture::Lease(second),
         "a failed overflow move centers the window it returns, and holds it there");
 
-  g_wm.overflow.windows.erase(second);
+  g_wm.overflow.follow = {};
+
+  // Requests that must wait (a cloaked window can't be routed) stay queued in
+  // their order; one whose window has left overflow's float is dropped.
+  const HWND third = f.CreateTestWindow(nullptr);
+  {
+    Workspace workspace;
+    workspace.SetLayout(TileLayout::Columns);
+    for (HWND window : {f.hwnd, second, third}) {
+      workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      if (window != f.hwnd) workspace.Float(window);
+    }
+    g_workspaces.Save(f.key, workspace);
+    f.Cloak(second, true);
+    f.Cloak(third, true);
+    for (HWND window : {second, f.hwnd, third}) {
+      g_wm.overflow.queue.push_back({.hwnd = window, .processId = GetCurrentProcessId(),
+                                     .sourceDesktop = f.key.desktopId, .sourceMonitorId = f.key.monitor.deviceId,
+                                     .tilingGeneration = workspace.Find(window)->tilingGeneration});
+    }
+  }
+  g_wm.managementMode = ManagementMode::Automatic;
+  Reconcile::ProcessWindowOverflow();
+  check(g_wm.overflow.queue.size() == 2 && g_wm.overflow.queue[0].hwnd == second &&
+            g_wm.overflow.queue[1].hwnd == third,
+        "requests that wait stay queued in order, and a tiled window's is dropped");
+  g_wm.managementMode = ManagementMode::Manual;
+  g_wm.overflow.queue.clear();
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u overflow rollback spot checks.\n", check.passed);
 }
@@ -6812,7 +6843,7 @@ static void RunSettledWindowRecoveryTests() {
       check(recover(workspace) == Placement::ArrangementStep::Replan && localFloats.empty(),
             "a BSP arrival no tile fits goes to overflow, not a local float");
       const WindowRecord* rejected = workspace.Find(d);
-      check(rejected && rejected->state == ManageState::Floating && g_wm.overflow.windows.contains(d) &&
+      check(rejected && rejected->state == ManageState::Floating && g_wm.HasPendingOverflow(d) &&
                 workspace.Bsp() == established.Bsp(),
             "overflow routes it, as Overflow Action says, and its tile goes back");
       g_wm.CancelPendingOverflow(d);
@@ -6856,7 +6887,7 @@ static void RunSettledWindowRecoveryTests() {
       check(recover(workspace) == Placement::ArrangementStep::Replan && !tiled(workspace, d) &&
                 localFloats.size() == 1 && localFloats[0].shortSide == ShortSide::Width &&
                 Placement::SpaceFloatMessage(localFloats) == L"A window floated: no tile is wide enough" &&
-                !g_wm.overflow.windows.contains(d),
+                !g_wm.HasPendingOverflow(d),
             "Manual mode floats it in place: no tile is wide enough");
       // The right half turned gives a full-height tile, so only a window taller
       // than the work area is too tall for every tile.
@@ -6892,7 +6923,7 @@ static void RunSettledWindowRecoveryTests() {
             "Tile Workspace rebuilds the tree, and everyone fits");
       workspace = established;
       check(workspace.AdmitTiled(newcomer) && recover(workspace) == Placement::ArrangementStep::Replan &&
-                !tiled(workspace, d) && g_wm.overflow.windows.contains(d),
+                !tiled(workspace, d) && g_wm.HasPendingOverflow(d),
             "other arrangements keep the user's splits and send the window to overflow");
       g_wm.CancelPendingOverflow(d);
     }
@@ -7002,7 +7033,6 @@ static void RunConstraintRecoveryDigest() {
     TestAdmissionRecoveries().clear();
     TestLeases().clear();
     g_wm.overflow.queue.clear();
-    g_wm.overflow.windows.clear();
   }
   if (g_wm.timers.overflow) KillTimer(nullptr, g_wm.timers.overflow);
   if (g_wm.timers.conformance) KillTimer(nullptr, g_wm.timers.conformance);
@@ -8035,7 +8065,6 @@ static void RunOverflowFloatPredictionTests() {
     TestAdmissionRecoveries().clear();
     TestLeases().clear();
     g_wm.overflow.queue.clear();
-    g_wm.overflow.windows.clear();
   }
   if (g_wm.timers.overflow) KillTimer(nullptr, g_wm.timers.overflow);
   if (g_wm.timers.conformance) KillTimer(nullptr, g_wm.timers.conformance);

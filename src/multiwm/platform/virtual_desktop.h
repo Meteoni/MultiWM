@@ -987,7 +987,7 @@ bool RemoveEmptyOverflowDesktop(const GUID& desktopId, const GUID& fallbackDeskt
 bool MoveWindowToDesktop(HWND hwnd, DWORD processId, const GUID& sourceDesktop, const GUID& desktopId,
                          WindowMovePurpose purpose) {
   auto requestPending = [&] {
-    if (purpose == WindowMovePurpose::Overflow) return g_wm.overflow.windows.count(hwnd) != 0;
+    if (purpose == WindowMovePurpose::Overflow) return g_wm.IsOverflowMoveWanted(hwnd);
     const auto& route = g_wm.Window(hwnd).route;
     return route && route->processId == processId && IsEqualGUID(route->sourceDesktop, sourceDesktop) &&
         IsEqualGUID(route->targetDesktop, desktopId) && !Gestures::IsMoveSizeGestureInProgress(hwnd);
@@ -1066,12 +1066,11 @@ bool SwitchToDesktop(HWND hwnd, DWORD processId, const GUID& desktopId, const GU
     if (!IsWindowOnDesktop(hwnd, desktopId) || !IsCurrentDesktop(sourceDesktop) ||
         !manager || g_vd.managerInternal != manager) return false;
     // Owner queries can pump destroy/user-gesture events. Check intent last.
-    const auto& initial = g_wm.routing.follow;
-    const bool requestPending = purpose == WindowMovePurpose::Overflow
-        ? g_wm.overflow.windows.count(hwnd) != 0
-        : initial.hwnd == hwnd && initial.processId == processId &&
-          initial.inputTickMs == inputTickMs && IsEqualGUID(initial.sourceDesktop, sourceDesktop) &&
-          IsEqualGUID(initial.targetDesktop, desktopId) && !Gestures::IsMoveSizeGestureInProgress(hwnd);
+    const PendingDesktopFollow& follow =
+        purpose == WindowMovePurpose::Overflow ? g_wm.overflow.follow : g_wm.routing.follow;
+    const bool requestPending = follow.hwnd == hwnd && follow.processId == processId &&
+        follow.inputTickMs == inputTickMs && IsEqualGUID(follow.sourceDesktop, sourceDesktop) &&
+        IsEqualGUID(follow.targetDesktop, desktopId) && !Gestures::IsMoveSizeGestureInProgress(hwnd);
     return Platform::Windows::IsSameLiveWindow(hwnd, processId) && requestPending &&
            Platform::Input::NoInputSince(inputTickMs);
   };

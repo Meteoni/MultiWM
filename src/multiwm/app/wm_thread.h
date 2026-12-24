@@ -172,11 +172,10 @@ static void InitializeCurrentDesktopWorkspaces() {
 // each window still waiting to tiling and empties the queue, so none stays an
 // accidental float. Marks the workspaces it changes to be arranged.
 static void ReturnDeferredOverflowToTiling() {
-  std::vector<PendingWindowOverflow> deferredOverflow;
-  deferredOverflow.swap(g_wm.overflow.queue);
+  const std::vector<PendingWindowOverflow> deferredOverflow = g_wm.overflow.queue;
   for (const PendingWindowOverflow& pending : deferredOverflow) {
     if (!Platform::Windows::IsSameLiveWindow(pending.hwnd, pending.processId) ||
-        !g_wm.overflow.windows.count(pending.hwnd)) continue;
+        !g_wm.HasPendingOverflow(pending.hwnd)) continue;
     const auto changed = g_workspaces.UpdateOwner(pending.hwnd, [&](Workspace& workspace) {
       if (workspace.Layout() == TileLayout::Floating) return false;
       const WindowRecord* record = workspace.Find(pending.hwnd);
@@ -190,8 +189,8 @@ static void ReturnDeferredOverflowToTiling() {
       return true;
     });
     if (changed) Placement::MarkArrangeDue(*changed);
-    g_wm.overflow.windows.erase(pending.hwnd);
   }
+  g_wm.overflow.queue.clear();
 }
 
 static void SetWindowManagementMode(ManagementMode mode) {

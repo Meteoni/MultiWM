@@ -419,7 +419,7 @@ static void ReconcileOverflowWindowOwnership(HWND hwnd) {
 static void RollbackOverflowMove(const PendingDesktopFollow& pending) {
   GUID observed{};
   if (!Platform::Windows::IsSameLiveWindow(pending.hwnd, pending.processId) ||
-      !g_wm.overflow.windows.count(pending.hwnd)) {
+      !g_wm.IsOverflowMoveWanted(pending.hwnd)) {
     Platform::VirtualDesktop::RemoveEmptyOverflowDesktop(pending.targetDesktop, pending.sourceDesktop);
     return;
   }
@@ -467,35 +467,28 @@ static void RollbackOverflowMove(const PendingDesktopFollow& pending) {
 // A user desktop change cancels the follow and is never reversed.
 static bool UpdateOverflowDesktopFollow(
     const GUID& currentDesktop, bool desktopKnown, ULONGLONG now) {
-  bool waitForSwitch = false;
-  PendingDesktopFollow transition = g_wm.overflow.follow;
-  if (transition.hwnd) {
-    if (!Platform::Windows::IsSameLiveWindow(transition.hwnd, transition.processId) ||
-        !g_wm.overflow.windows.count(transition.hwnd) ||
-        !Platform::Input::NoInputSince(transition.inputTickMs) ||
-        !Platform::VirtualDesktop::IsWindowOnDesktop(transition.hwnd, transition.targetDesktop)) {
-      transition = {}; // User input or a changed lifetime cancels the follow.
-    } else if (desktopKnown && IsEqualGUID(currentDesktop, transition.targetDesktop)) {
-      // Desktop arrival is enough. Let the shell reveal and focus application
-      // views; neither a cloaking sample nor SetForegroundWindow proves readiness.
-      Diagnostics::RecordEvent(L"overflow desktop arrived target=%08X hwnd=%p",
-                               transition.targetDesktop.Data1, transition.hwnd);
-      ScheduleLifecycleReconcile(transition.hwnd);
-      transition = {};
-    } else if ((desktopKnown && !IsEqualGUID(currentDesktop, transition.sourceDesktop)) ||
-               now >= transition.deadlineTickMs) {
-      const PendingDesktopFollow failed = transition;
-      transition = {};
-      // A user-initiated desktop change should never be reversed.
-      if (desktopKnown && IsEqualGUID(currentDesktop, failed.sourceDesktop)) {
-        RollbackOverflowMove(failed);
-      }
-    } else {
-      waitForSwitch = true;
-    }
+  const PendingDesktopFollow follow = g_wm.overflow.follow;
+  if (!follow.hwnd) return false;
+  if (!Platform::Windows::IsSameLiveWindow(follow.hwnd, follow.processId) ||
+      !Platform::Input::NoInputSince(follow.inputTickMs) ||
+      !Platform::VirtualDesktop::IsWindowOnDesktop(follow.hwnd, follow.targetDesktop)) {
+    // User input or a changed lifetime cancels the follow.
+  } else if (desktopKnown && IsEqualGUID(currentDesktop, follow.targetDesktop)) {
+    // Desktop arrival is enough. Let the shell reveal and focus application
+    // views; neither a cloaking sample nor SetForegroundWindow proves readiness.
+    Diagnostics::RecordEvent(L"overflow desktop arrived target=%08X hwnd=%p",
+                             follow.targetDesktop.Data1, follow.hwnd);
+    ScheduleLifecycleReconcile(follow.hwnd);
+  } else if (desktopKnown && !IsEqualGUID(currentDesktop, follow.sourceDesktop)) {
+    // A user-initiated desktop change should never be reversed.
+  } else if (now >= follow.deadlineTickMs) {
+    // The follow stays set meanwhile, so a drag still cancels the rollback.
+    if (desktopKnown) RollbackOverflowMove(follow);
+  } else {
+    return g_wm.overflow.follow.hwnd != nullptr;  // The queries above can deliver a cancelling event.
   }
-  g_wm.overflow.follow = transition;
-  return waitForSwitch;
+  g_wm.overflow.follow = {};
+  return false;
 }
 
 // The workspace a desktop that overflow created starts with on `key`: an
@@ -724,7 +717,7 @@ static bool OverflowMoveStillWanted(const PendingWindowOverflow& request, const 
                                     const GUID& desktop, HMONITOR monitor) {
   const HWND hwnd = request.hwnd;
   return Platform::Windows::IsSameLiveWindow(hwnd, request.processId) &&
-         g_wm.overflow.windows.count(hwnd) && !Gestures::IsMoveSizeGestureInProgress(hwnd) &&
+         g_wm.HasPendingOverflow(hwnd) && !Gestures::IsMoveSizeGestureInProgress(hwnd) &&
          Platform::Windows::GetPhysicalSuspensionReason(hwnd) == SuspensionReason::None &&
          (hwnd == batch.foreground ? Platform::Input::NoInputSince(batch.inputTick)
                                    : Platform::Input::LastInputTick().has_value()) &&
@@ -788,7 +781,7 @@ static OverflowRequestResult TryCommitOverflowDestination(
     const std::optional<DWORD> liveTick = Platform::Input::LastInputTick();
     return liveTick &&
         (hwnd != batch.foreground || (Platform::Windows::ReadForegroundWindow() == hwnd && *liveTick == batch.inputTick)) &&
-        Platform::Windows::IsSameLiveWindow(hwnd, processId) && g_wm.overflow.windows.count(hwnd) &&
+        Platform::Windows::IsSameLiveWindow(hwnd, processId) && g_wm.HasPendingOverflow(hwnd) &&
         Platform::VirtualDesktop::IsCurrentDesktop(request.sourceDesktop) &&
         Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, request.sourceDesktop) &&
         Platform::Windows::GetWindowPhysicalMonitor(hwnd) == source.monitor &&
@@ -861,7 +854,7 @@ static OverflowRequestResult TryCommitOverflowDestination(
   const WindowRecord* liveRecord = sourceLoaded ? source.workspace.Find(hwnd) : nullptr;
   if (!liveRecord || liveRecord->pid != processId ||
       liveRecord->tilingGeneration != request.tilingGeneration ||
-      !g_wm.overflow.windows.count(hwnd)) {
+      !g_wm.HasPendingOverflow(hwnd)) {
     return repairOwnershipAndFail();
   }
   // Destination membership can change during the native calls. Repeat the
@@ -908,7 +901,7 @@ static OverflowRequestResult ProcessOverflowRequest(
   const HWND hwnd = request.hwnd;
   const DWORD processId = request.processId;
   if (!processId || !Platform::Windows::IsSameLiveWindow(hwnd, processId) ||
-      !g_wm.overflow.windows.count(hwnd) || Gestures::IsMoveSizeGestureInProgress(hwnd)) return {OverflowOutcome::Ignored};
+      !g_wm.HasPendingOverflow(hwnd) || Gestures::IsMoveSizeGestureInProgress(hwnd)) return {OverflowOutcome::Ignored};
   GUID observedDesktop{};
   source.monitor = Platform::Windows::GetWindowPhysicalMonitor(hwnd);
   if (!batch.desktopKnown || !Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &observedDesktop)) {
@@ -928,7 +921,7 @@ static OverflowRequestResult ProcessOverflowRequest(
   const WindowRecord* sourceRecord = source.workspace.Find(hwnd);
   if (!sourceRecord || sourceRecord->pinned || sourceRecord->pid != processId ||
       sourceRecord->tilingGeneration != request.tilingGeneration ||
-      !g_wm.overflow.windows.count(hwnd) ||
+      !g_wm.HasPendingOverflow(hwnd) ||
       sourceRecord->state != ManageState::Floating || sourceRecord->alwaysFloating ||
       source.workspace.Layout() == TileLayout::Floating || Platform::Windows::IsWindowExcludedByRules(hwnd) ||
       Platform::Windows::ShouldWindowAlwaysFloat(hwnd)) return {OverflowOutcome::Ignored};
@@ -983,7 +976,7 @@ static OverflowRequestResult ProcessOverflowRequest(
     if (result.outcome != OverflowOutcome::NoDestination) break;
   }
 
-  if (result.outcome != OverflowOutcome::Placed && IsWindow(hwnd) && g_wm.overflow.windows.count(hwnd) &&
+  if (result.outcome != OverflowOutcome::Placed && IsWindow(hwnd) && g_wm.HasPendingOverflow(hwnd) &&
       (result.outcome == OverflowOutcome::Retry || Platform::Windows::IsSuspendedOrCloaked(hwnd))) {
     return {OverflowOutcome::Retry};
   }
@@ -1030,37 +1023,56 @@ static void ProcessWindowOverflow() {
   batch.desktopKnown = Platform::VirtualDesktop::GetCurrentDesktopId(&batch.desktop);
   bool waitForSwitch = UpdateOverflowDesktopFollow(batch.desktop, batch.desktopKnown, now);
 
-  std::vector<PendingWindowOverflow> pending;
-  pending.swap(g_wm.overflow.queue);
+  const std::vector<PendingWindowOverflow> pending = g_wm.overflow.queue;
   batch.foreground = Platform::Windows::ReadForegroundWindow();
   batch.inputTick = Platform::Input::LastInputTick().value_or(0);
-  PendingDesktopFollow follow{};
+  const PendingDesktopFollow earlierFollow = g_wm.overflow.follow;
+  bool newFollow = false;
   std::unordered_map<HMONITOR, std::vector<SpaceFloat>> floatsByMonitor;
   for (PendingWindowOverflow request : pending) {
     const auto result = ProcessOverflowRequest(request, batch);
-    if (result.outcome == OverflowOutcome::Retry) {
-      g_wm.overflow.queue.push_back(std::move(request));
-    } else if (HMONITOR monitor = FinishedOverflowFloatMonitor(request, result)) {
+    // The request stayed queued meanwhile; gone now, it was cancelled. A newer
+    // one, for a window released again at its destination, comes after it.
+    const auto queued = std::ranges::find_if(g_wm.overflow.queue, [&](const PendingWindowOverflow& other) {
+      return other.hwnd == request.hwnd && other.tilingGeneration == request.tilingGeneration;
+    });
+    if (queued != g_wm.overflow.queue.end()) {
+      if (result.follow.hwnd) {
+        g_wm.overflow.follow = result.follow;
+        newFollow = true;
+      }
+      if (result.outcome == OverflowOutcome::Retry) {
+        *queued = request;  // With the ownership it was rebased to.
+      } else {
+        g_wm.overflow.queue.erase(queued);
+      }
+    }
+    if (result.outcome == OverflowOutcome::Retry) continue;
+    if (HMONITOR monitor = FinishedOverflowFloatMonitor(request, result)) {
       floatsByMonitor[monitor].push_back({request.hwnd, request.reason, request.announceLocalFloat, request.shortSide});
     }
-    if (result.follow.hwnd) follow = result.follow;
   }
   for (const auto& [monitor, floats] : floatsByMonitor) Placement::ReportSpaceFloats(floats, monitor);
 
-  if (follow.hwnd) {
-    if (Platform::Input::NoInputSince(follow.inputTickMs) && IsWindow(follow.hwnd) &&
-        g_wm.overflow.windows.count(follow.hwnd) &&
+  if (newFollow) {
+    const PendingDesktopFollow follow = g_wm.overflow.follow;  // Empty when cancelled since.
+    bool switching = false;
+    if (follow.hwnd && Platform::Input::NoInputSince(follow.inputTickMs) && IsWindow(follow.hwnd) &&
         Platform::VirtualDesktop::IsCurrentDesktop(follow.sourceDesktop)) {
-      if (Platform::VirtualDesktop::SwitchToDesktop(follow.hwnd, follow.processId, follow.targetDesktop, follow.sourceDesktop, follow.inputTickMs)) {
-        follow.deadlineTickMs = GetTickCount64() + kOverflowFollowTimeoutMs;
-        g_wm.overflow.follow = follow;
-        RuntimeLifecycle::MarkDesktopTransitionPending();
-        waitForSwitch = true;
-        ScheduleLifecycleReconcile(nullptr);
-      } else {
-        if (Platform::Input::NoInputSince(follow.inputTickMs) &&
-            Platform::VirtualDesktop::IsCurrentDesktop(follow.sourceDesktop)) RollbackOverflowMove(follow);
+      switching = Platform::VirtualDesktop::SwitchToDesktop(
+          follow.hwnd, follow.processId, follow.targetDesktop, follow.sourceDesktop, follow.inputTickMs);
+      if (!switching && Platform::Input::NoInputSince(follow.inputTickMs) &&
+          Platform::VirtualDesktop::IsCurrentDesktop(follow.sourceDesktop)) {
+        RollbackOverflowMove(follow);
       }
+    }
+    if (switching) {
+      g_wm.overflow.follow.deadlineTickMs = GetTickCount64() + kOverflowFollowTimeoutMs;
+      RuntimeLifecycle::MarkDesktopTransitionPending();
+      waitForSwitch = true;
+      ScheduleLifecycleReconcile(nullptr);
+    } else {
+      g_wm.overflow.follow = earlierFollow;  // Its next poll drops it if it ended meanwhile.
     }
   }
   ULONGLONG nextDue = waitForSwitch ? GetTickCount64() + 50 : 0;

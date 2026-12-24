@@ -341,7 +341,6 @@ static bool FloatAutomaticOverflowWindow(
   const bool announce = LayoutPolicyOf(workspace.Layout()).announcesSpaceFloats && reason != SpaceFloatReason::CountLimit;
   if (!(route ? workspace.Float(hwnd) : FloatWindowAfterFailure(workspace, hwnd))) return false;
   if (route) {
-    g_wm.overflow.windows.insert(hwnd);
     g_wm.overflow.queue.push_back(
         {hwnd, processId, key.desktopId, key.monitor.deviceId, monitorFixed, generation, reason, announce,
          shortSide});
