@@ -34,7 +34,7 @@ except the sibling `shared/` and `companion/` roots.
 | `model/` | `Model` | `Workspace` (membership, order, saved ratios) and `WorkspaceRepository` (all workspaces, who owns which window) |
 | `layout/` | `Layout` | Pure rectangle math, planning with minimum sizes, learning ratios from resize gestures. No Win32 calls. |
 | `placement/` | `Placement` | Applying a plan to real windows, floating geometry, conformance leases, and committing or rolling back user layout mutations (`placement/user_layout_mutation.h`) |
-| `reconcile/` | `Reconcile` | Turning observed OS state into model changes: discovery, ownership repair, rules' Move actions, overflow |
+| `reconcile/` | `Reconcile` | Turning observed OS state into model changes: discovery, moving windows between workspaces, rules' Move actions, overflow |
 | `commands/` | `Commands`, `Gestures` | Hotkey/tray commands and interpreting user drags and resizes |
 | `platform/` | `Platform::*` | The only code that talks to Windows: windows, monitors, WinEvent hooks, private virtual-desktop COM |
 | `app/` | `Configuration`, `TrayUi`, `Diagnostics`, `RuntimeLifecycle`, `CompanionSnapshot`, `DragPreview`, `Overlay`, `WindowBorders` | Settings loading, tray icon and the toasts' text and theme, diagnostic reports, the WM thread and its message loop, publishing the companion snapshot, the drag session and what its preview shows (`DragPreview`, WM thread), drawing every overlay (`Overlay`, see below), and the focused and pinned windows' border colors (`WindowBorders`, WM thread) |
@@ -194,7 +194,7 @@ Tracked entries identify HWND, PID, owning desktop/monitor and tiled/floating
 treatment. The reader selects admission for unknown windows, restore for members
 returning to their workspace, and arrival for tiled owners elsewhere. Borders
 belong to the tracked entry, so inactive-desktop owners retain measurements too.
-Ambiguous ownership, PID mismatch and retained floating treatment pass through.
+PID mismatch and retained floating treatment pass through.
 
 Tiled migration uses the same AdmitTiled/AdmitTiledAfter insertion as fresh
 admission. Suspended arrivals reserve that position with Suspend; hidden members

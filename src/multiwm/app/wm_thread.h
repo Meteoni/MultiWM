@@ -150,9 +150,7 @@ static void RememberManagedForeground(HWND hwnd) {
   if (!hwnd) return;
   if (const HWND hung = Platform::Windows::HungWindowOfGhost(hwnd)) hwnd = hung;
 
-  g_workspaces.UpdateEach(g_workspaces.OwnersOf(hwnd), [&](const DesktopMonitorKey&, Workspace& workspace) {
-    return workspace.RememberFocusedWindow(hwnd);
-  });
+  g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.RememberFocusedWindow(hwnd); });
 }
 
 static void InitializeCurrentDesktopWorkspaces() {
@@ -179,23 +177,19 @@ static void ReturnDeferredOverflowToTiling(std::vector<DesktopMonitorKey>* chang
   for (const PendingWindowOverflow& pending : deferredOverflow) {
     if (!Platform::Windows::IsSameLiveWindow(pending.hwnd, pending.processId) ||
         !g_wm.overflow.windows.count(pending.hwnd)) continue;
-    g_workspaces.UpdateEach(
-        g_workspaces.OwnersOf(pending.hwnd),
-        [&](const DesktopMonitorKey&, Workspace& workspace) {
-          if (workspace.Layout() == TileLayout::Floating) return false;
-          const WindowRecord* record = workspace.Find(pending.hwnd);
-          if (!record || record->pid != pending.processId || record->state != ManageState::Floating ||
-              record->alwaysFloating || record->tilingGeneration != pending.tilingGeneration) {
-            return false;
-          }
-          workspace.ActivateTiled(pending.hwnd);
-          const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(pending.hwnd);
-          if (reason != SuspensionReason::None) workspace.Suspend(pending.hwnd, reason);
-          return true;
-        },
-        [&](const DesktopMonitorKey& key) {
-          if (changedKeys) changedKeys->push_back(key);
-        });
+    const auto changed = g_workspaces.UpdateOwner(pending.hwnd, [&](Workspace& workspace) {
+      if (workspace.Layout() == TileLayout::Floating) return false;
+      const WindowRecord* record = workspace.Find(pending.hwnd);
+      if (record->pid != pending.processId || record->state != ManageState::Floating || record->alwaysFloating ||
+          record->tilingGeneration != pending.tilingGeneration) {
+        return false;
+      }
+      workspace.ActivateTiled(pending.hwnd);
+      const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(pending.hwnd);
+      if (reason != SuspensionReason::None) workspace.Suspend(pending.hwnd, reason);
+      return true;
+    });
+    if (changed && changedKeys) changedKeys->push_back(*changed);
     g_wm.overflow.windows.erase(pending.hwnd);
   }
 }

@@ -433,21 +433,12 @@ static void AppendTrackedWindows(CompanionAbi::SnapshotBody* body) {
     }
   }
   std::sort(values.begin(), values.end(), [](const auto& left, const auto& right) { return left.hwnd < right.hwnd; });
-  bool complete = true;
-  for (size_t index = 0; index < values.size();) {
-    auto hint = values[index];
-    size_t end = index + 1;
-    while (end < values.size() && values[end].hwnd == hint.hwnd) ++end;
-    if (end != index + 1) {
-      const uint32_t hwnd = hint.hwnd;
-      hint = {};
-      hint.hwnd = hwnd;  // Ambiguous ownership stays known, without a usable hint.
-    }
-    if (body->trackedCount == CompanionAbi::kMaxTrackedWindows) { complete = false; break; }
-    body->trackedWindows[body->trackedCount++] = hint;
-    index = end;
+  if (values.size() > CompanionAbi::kMaxTrackedWindows) {
+    values.resize(CompanionAbi::kMaxTrackedWindows);
+  } else {
+    body->flags |= CompanionAbi::kFlagTrackedComplete;
   }
-  if (complete) body->flags |= CompanionAbi::kFlagTrackedComplete;
+  for (const auto& hint : values) body->trackedWindows[body->trackedCount++] = hint;
 }
 
 // Fills `*body` from current model state. Zeroes it first so unused entries

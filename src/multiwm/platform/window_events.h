@@ -28,11 +28,8 @@ static bool HasTrackedMonitorOwnershipMismatch(HWND hwnd) {
     return false;
   }
 
-  const std::vector<DesktopMonitorKey> owners = g_workspaces.OwnersOf(hwnd);
-  if (owners.empty()) return false;
-  return std::any_of(
-      owners.begin(), owners.end(),
-      [&](const DesktopMonitorKey& owner) { return owner.monitor != observedId; });
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  return owner && owner->monitor != observedId;
 }
 
 // --- WinEvent callback -------------------------------------------------------
@@ -186,18 +183,17 @@ static void OnWindowDestroyed(HWND hwnd, bool tracked) {
 // hasn't recorded: the app sized it (Reconcile::RecordUnheldAppResize). Its moves
 // aren't forwarded, nor a user's drag, which MOVESIZEEND handles.
 static bool HasUnrecordedAppResize(HWND hwnd) {
-  const auto owners = g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) {
-    return (record.state == ManageState::Floating || record.pinned) && !record.pendingFloatingPlacement;
-  });
-  RECT current{};
-  if (owners.size() != 1 || Gestures::IsMoveSizeGestureInProgress(hwnd) ||
-      !Platform::Windows::GetWindowFrameRect(hwnd, &current) || Platform::Windows::IsSuspendedOrCloaked(hwnd)) {
+  const WindowRecord* record = g_workspaces.RecordOf(hwnd);
+  if (!record || (record->state != ManageState::Floating && !record->pinned) || record->pendingFloatingPlacement) {
     return false;
   }
-  return !g_workspaces.OwnersWhereRecord(hwnd, [&](const WindowRecord& record) {
-    if (!IsRectEmpty(&record.lastObservedRect)) return !SharedGeometry::SameSize(record.lastObservedRect, current);
-    return !record.appFrame || !SharedGeometry::SameSize(record.appFrame->frame, current);
-  }).empty();
+  RECT current{};
+  if (Gestures::IsMoveSizeGestureInProgress(hwnd) || !Platform::Windows::GetWindowFrameRect(hwnd, &current) ||
+      Platform::Windows::IsSuspendedOrCloaked(hwnd)) {
+    return false;
+  }
+  if (!IsRectEmpty(&record->lastObservedRect)) return !SharedGeometry::SameSize(record->lastObservedRect, current);
+  return !record->appFrame || !SharedGeometry::SameSize(record->appFrame->frame, current);
 }
 
 // LOCATIONCHANGE fires constantly, so only forward the ones the WM thread needs.
@@ -221,9 +217,7 @@ static void OnWindowLocationChanged(HWND hwnd, bool tracked) {
     return;
   }
 
-  if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) {
-        return record.state == ManageState::Suspended;
-      }).empty()) {
+  if (const WindowRecord* record = g_workspaces.RecordOf(hwnd); record && record->state == ManageState::Suspended) {
     CompanionSnapshot::NotifySuspendedFrameChanged();
   }
   const bool stateOrLeaseNeedsObservation =

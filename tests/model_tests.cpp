@@ -642,8 +642,8 @@ void RunRandomChecks(int windows, int runs, int length) {
 
 // --- Several workspaces ------------------------------------------------------
 // Two desktops on two monitors, driven through the repository and the code
-// that moves a window between workspaces (Reconcile::EnsureUniqueWindowOwnership,
-// MigrateManagedWindow, ForgetWindowFromOwners).
+// that moves a window between workspaces (Reconcile::MigrateManagedWindow,
+// ForgetWindow).
 
 constexpr int kKeys = 4;
 
@@ -662,14 +662,13 @@ enum class Scope {
   Workspace,  // `op` on workspace `key`.
   Move,       // The window is seen on `key`'s desktop and monitor.
   Forget,     // The window is destroyed.
-  Duplicate,  // An old bug left a copy on `key`; the window is then seen on `target`'s.
+  StaleSave,  // The window moves to `key`; then a copy loaded before that is saved where it was.
 };
 
 struct RepoOp {
   Scope scope;
   Op op;
   int key = 0;
-  int target = 0;
 };
 
 std::string Describe(const RepoOp& step) {
@@ -678,19 +677,17 @@ std::string Describe(const RepoOp& step) {
     case Scope::Workspace: return KeyName(step.key) + ": " + Describe(step.op);
     case Scope::Move: return "move " + w + " to " + KeyName(step.key);
     case Scope::Forget: return "destroy " + w;
-    case Scope::Duplicate: return "copy " + w + " into " + KeyName(step.key) + ", then see it on " + KeyName(step.target);
+    case Scope::StaleSave: return "move " + w + " to " + KeyName(step.key) + ", then save an old copy of where it was";
   }
   return "?";
 }
 
 std::vector<int> OwnerIndexes(HWND hwnd) {
-  std::vector<int> owners;
-  for (const DesktopMonitorKey& key : g_workspaces.OwnersOf(hwnd)) {
-    for (int k = 0; k < kKeys; ++k) {
-      if (key == KeyAt(k)) owners.push_back(k);
-    }
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  for (int k = 0; owner && k < kKeys; ++k) {
+    if (*owner == KeyAt(k)) return {k};
   }
-  return owners;
+  return {};
 }
 
 Workspace LoadAt(int key) {
@@ -715,10 +712,8 @@ bool RepoApplicable(const RepoOp& step) {
       return Applicable(LoadAt(step.key), step.op);
     case Scope::Move: return owners.size() == 1 && foreign;
     case Scope::Forget: return !owners.empty();
-    // Pins never migrate (EnsureUniqueWindowOwnership), so no bug copies one.
-    case Scope::Duplicate:
-      return owners.size() == 1 && foreign && (step.target == step.key || step.target == owners.front()) &&
-             !LoadAt(owners.front()).Find(WindowAt(step.op.window))->pinned;
+    case Scope::StaleSave:  // Pins never move.
+      return owners.size() == 1 && foreign && !LoadAt(owners.front()).Find(WindowAt(step.op.window))->pinned;
   }
   return false;
 }
@@ -735,7 +730,7 @@ std::vector<RepoOp> EnumerateRepo(int windows) {
     offer({Scope::Forget, {Kind::Close, w}});
     for (int k = 0; k < kKeys; ++k) {
       offer({Scope::Move, {Kind::Close, w}, k});
-      for (int t = 0; t < kKeys; ++t) offer({Scope::Duplicate, {Kind::Close, w}, k, t});
+      offer({Scope::StaleSave, {Kind::Close, w}, k});
     }
   }
   return steps;
@@ -781,7 +776,7 @@ bool ApplyRepo(const RepoOp& step, int windows, Verdict& verdict) {
     }
     case Scope::Move: {
       const int source = ownersBefore.front();
-      Reconcile::EnsureUniqueWindowOwnership(hwnd, KeyAt(step.key), nullptr);
+      Reconcile::MigrateManagedWindow(hwnd, KeyAt(step.key));
       if (old->pinned) {
         verdict.Require(OwnerIndexes(hwnd) == ownersBefore, "a pinned window stays with its workspace");
         break;
@@ -798,21 +793,21 @@ bool ApplyRepo(const RepoOp& step, int windows, Verdict& verdict) {
       break;
     }
     case Scope::Forget:
-      Reconcile::ForgetWindowFromOwners(hwnd, g_workspaces.OwnersOf(hwnd), nullptr);
+      Reconcile::ForgetWindow(hwnd);
       verdict.Require(OwnerIndexes(hwnd).empty(), "a destroyed window is forgotten everywhere");
       touched = ownersBefore;
       break;
-    case Scope::Duplicate: {
-      Workspace copy = before[step.key];
-      copy.AdmitMigrated(*old);
-      g_workspaces.Save(KeyAt(step.key), copy);
-      Reconcile::EnsureUniqueWindowOwnership(hwnd, KeyAt(step.target), nullptr);
-      verdict.Require(OwnerIndexes(hwnd) == std::vector{step.target}, "a duplicated window is repaired to one owner");
-      if (step.target == ownersBefore.front()) {
-        verdict.Require(WorkspaceInspector::Fingerprint(LoadAt(step.target)) == printsBefore[step.target],
-                        "repairing a copy leaves the true owner alone");
-      }
-      touched = {step.key, ownersBefore.front()};
+    case Scope::StaleSave: {
+      const int source = ownersBefore.front();
+      Reconcile::MigrateManagedWindow(hwnd, KeyAt(step.key));
+      const std::string moved = WorkspaceInspector::Fingerprint(LoadAt(step.key));
+      g_workspaces.Save(KeyAt(source), before[source]);
+      verdict.Require(OwnerIndexes(hwnd) == std::vector{step.key}, "an out-of-date copy can't bring a moved window back");
+      verdict.Require(WorkspaceInspector::Fingerprint(LoadAt(step.key)) == moved,
+                      "saving an out-of-date copy leaves the window's new workspace alone");
+      verdict.Require(LoadAt(source).TiledWindows() == TiledWithout(before[source], hwnd),
+                      "the out-of-date copy is saved without the window that moved");
+      touched = {source, step.key};
       break;
     }
   }

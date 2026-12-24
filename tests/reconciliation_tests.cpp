@@ -975,7 +975,7 @@ static void RunPinnedWindowTests() {
   DesktopMonitorKey markerKey = fixture.key;
   markerKey.desktopId = windowPin;
   check(!Commands::LoadForegroundWorkspace(hwnd) &&
-            !Reconcile::EnsureUniqueWindowOwnership(hwnd, markerKey) &&
+            !Reconcile::MigrateManagedWindow(hwnd, markerKey) &&
             !g_workspaces.Contains(markerKey), "the window pin marker cannot be used as a workspace");
 
   // Exercise the Current sink through its vtable and dispatch the posted message.
@@ -1055,7 +1055,7 @@ static void RunPinnedWindowTests() {
   const auto placements = Diagnostics::g_runtime.counters.placementChecks;
   Commands::ApplyUserMoveSize(hwnd);
   check(Diagnostics::g_runtime.counters.placementChecks == placements &&
-            g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{fixture.key},
+            g_workspaces.OwnerOf(hwnd) == fixture.key,
         "a completed drag leaves the pin's ownership and placement alone");
   g_wm.managementMode = ManagementMode::Automatic;
   fixture.SwitchToDesktop(other.desktopId);
@@ -1065,7 +1065,7 @@ static void RunPinnedWindowTests() {
   check(Diagnostics::g_runtime.counters.placementChecks == placements &&
             EqualRect(&movedFrame, &switchedFrame),
         "switching desktops issues no placement and preserves the pin's frame");
-  check(!g_workspaces.Contains(other) && g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{fixture.key},
+  check(!g_workspaces.Contains(other) && g_workspaces.OwnerOf(hwnd) == fixture.key,
         "the switch creates no destination workspace or second record for the pin");
 
   fixture.SwitchToDesktop(fixture.key.desktopId);
@@ -1091,12 +1091,12 @@ static void RunPinnedWindowTests() {
     fixture.SwitchToDesktop(other.desktopId);
     fixture.SetWindowDesktop(other.desktopId, hwnd);
     check(!Reconcile::ReconcileTrackedSnapshotOwnership(other, {hwnd}, nullptr) &&
-              g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{fixture.key},
+              g_workspaces.OwnerOf(hwnd) == fixture.key,
           "a snapshot waits for desktop reconciliation before moving a pin that was just unpinned");
     settle({hwnd});
     Workspace destination;
     if (mode == ManagementMode::Automatic) {
-      check(g_workspaces.OwnersOf(hwnd) == std::vector<DesktopMonitorKey>{other} &&
+      check(g_workspaces.OwnerOf(hwnd) == other &&
                 g_workspaces.Load(other, &destination) && destination.IsTiled(hwnd) && !destination.Find(hwnd)->pinned,
             "Automatic unpin on another desktop migrates and tiles the window there");
       Reconcile::ForgetManagedWindow(hwnd);
@@ -1350,8 +1350,7 @@ static void RunFloatingLeaseTests() {
     const RECT home = FloatingWindowFixture::Frame(hwnd);
     FloatingWindowFixture::AppMove(hwnd, other->left + 30, other->top + 30, 400, 300);
     Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd);
-    check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), home) && g_workspaces.OwnersOf(hwnd).size() == 1 &&
-              g_workspaces.OwnersOf(hwnd).front() == f.key,
+    check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), home) && g_workspaces.OwnerOf(hwnd) == f.key,
           "an app's move to another monitor inside the lease is put back; the window keeps its owner");
   } else {
     std::printf("Skipped the other-monitor lease checks: one monitor.\n");
@@ -2727,8 +2726,8 @@ static void RunDepartureProofTests() {
   save([&](Workspace& workspace) { workspace.Forget(hwnd); });
   check(!lease() && !recovery(), "a forgotten window loses its proofs");
 
-  // The window left this workspace, but another still owns it (a migration
-  // half done, or a duplicate being repaired): that owner's saves decide.
+  // Another workspace saving an out-of-date copy with this window in it doesn't
+  // take the window, or its proofs.
   hold(TileLayout::Columns);
   DesktopMonitorKey other = f.key;
   other.desktopId.Data1 ^= 0x5A5A5A5Au;
@@ -2738,16 +2737,10 @@ static void RunDepartureProofTests() {
     workspace.AdmitTiled(FloatingWindowFixture::Record(hwnd));
     g_workspaces.Save(other, workspace);
   }
-  save([&](Workspace& workspace) { workspace.Forget(hwnd); });
-  check(lease(), "a window another workspace still owns keeps its lease");
-  {
-    Workspace workspace;
-    g_workspaces.Load(other, &workspace);
-    workspace.Forget(hwnd);
-    g_workspaces.Save(other, workspace);
-  }
-  check(!lease(), "its last owner letting it go ends it");
-
+  check(lease() && recovery() && g_workspaces.OwnerOf(hwnd) == f.key, "an out-of-date copy doesn't end them");
+  check(Reconcile::MigrateManagedWindow(hwnd, other) && g_workspaces.OwnerOf(hwnd) == other && !lease() && !recovery(),
+        "moving to another workspace does");
+  Reconcile::ForgetWindow(hwnd);
   Placement::g_pendingProofs.DiscardSettlingRecovery(hwnd);
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u departure proof checks.\n", check.passed);
@@ -5039,11 +5032,11 @@ static void RunExhaustivePlacementRetryTests() {
             break;
         }
 
-        const auto owners = g_workspaces.OwnersOf(window);
+        const auto owner = g_workspaces.OwnerOf(window);
         if (excluded || (moved && mode == ManagementMode::Manual)) {
-          verify(owners.empty() && requests.empty(), "a released window receives no further placement");
+          verify(!owner && requests.empty(), "a released window receives no further placement");
         } else {
-          verify(owners.size() == 1 && owners.front() == (moved ? destination : fixture.key),
+          verify(owner == (moved ? destination : fixture.key),
                  "a tracked window has exactly one owner on its observed desktop");
           if (moved || switched) {
             verify(std::ranges::none_of(requests, [&](const RECT& frame) { return Layout::RectsNear(frame, sourceTile); }),
@@ -5500,7 +5493,7 @@ static void RunHiddenArrivalTests() {
   Reconcile::ReconcileManagedWindowStateNow(hwnd, Reconcile::ReconcileScope::Participation |
                                                       Reconcile::ReconcileScope::Monitor);
   Reconcile::ReconcileSettledKnownWindows({hwnd}, false, &changed);
-  check(stateIn(f.key) == ManageState::Suspended && g_workspaces.OwnersOf(hwnd).size() == 1,
+  check(stateIn(f.key) == ManageState::Suspended && g_workspaces.OwnerOf(hwnd) == f.key,
         "without a desktop it is neither restored nor moved to a desktop-less workspace");
   check(Model::ContainsWindow(g_wm.lifecycle.dirtyWindows, hwnd), "the next settled pass looks again");
   check(g_wm.timers.lifecycle != 0, "and that pass is scheduled, not left for an unrelated event");
@@ -6325,7 +6318,7 @@ static void RunFloatingSizeOriginTests() {
   destination.SetLayout(TileLayout::Floating);
   g_workspaces.Save(other, destination);
   const DesktopMonitorKey home = f.key;
-  check(Reconcile::MigrateManagedWindow(hwnd, home, other), "move the minimized window to another Floating workspace");
+  check(Reconcile::MigrateManagedWindow(hwnd, other), "move the minimized window to another Floating workspace");
   f.SetWindowDesktop(other.desktopId, hwnd);
   f.SwitchToDesktop(other.desktopId);
   f.key = other;
@@ -7061,7 +7054,7 @@ static void RunDiagnosticReportShapeTest() {
   // recent events of the test before it (RunConformanceLocationTests), and
   // the border colors line ("off" here), and the auto-hidden taskbar line ("off").
   // Intentional report format changes must update this value.
-  if (digest != 0x159c44787cf36296ull) {
+  if (digest != 0x97fdf7fc93adf2f0ull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }
@@ -7107,7 +7100,7 @@ static void RunDiscoveryResultTests() {
   check(result.status == WorkspaceDiscoveryStatus::Saved, "verified Manual departure saves requested workspace");
   check(result.ownershipChanges.size() == 1 && Model::DesktopMonitorKeyEqual{}(result.ownershipChanges.front(), oldKey),
         "result reports repaired source ownership");
-  check(g_workspaces.OwnersOf(phantom).empty(), "Manual policy still forgets cross-desktop membership");
+  check(!g_workspaces.IsTracked(phantom), "Manual policy still forgets cross-desktop membership");
   check(Diagnostics::g_runtime.counters.workspaceSaves == saves + 2, "exact source and requested workspace saves");
   manager.desktop.id = previous;
   result = Reconcile::DiscoverWorkspaceWindows(monitor, current, {});

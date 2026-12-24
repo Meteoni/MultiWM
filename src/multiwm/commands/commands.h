@@ -48,10 +48,8 @@ static std::optional<ForegroundWorkspace> LoadForegroundWorkspace(
       !g_workspaces.Load(current.key, &current.workspace)) {
     return std::nullopt;
   }
-  if (!g_workspaces.OwnersWhereRecord(current.foreground,
-          [](const WindowRecord& record) { return record.pinned; }).empty()) {
-    return std::nullopt;
-  }
+  const WindowRecord* record = g_workspaces.RecordOf(current.foreground);
+  if (record && record->pinned) return std::nullopt;
   return current;
 }
 
@@ -922,12 +920,13 @@ void ApplyUserMoveSize(HWND hwnd) {
 
   GUID desktopId{};
   if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId)) return;
-  const auto pinOwners = g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; });
-  if (Platform::VirtualDesktop::IsPinnedDesktopId(desktopId) || !pinOwners.empty()) {
+  const WindowRecord* managed = g_workspaces.RecordOf(hwnd);
+  const bool managedPin = managed && managed->pinned;
+  if (Platform::VirtualDesktop::IsPinnedDesktopId(desktopId) || managedPin) {
     const MoveSizeGesture gesture = Gestures::PeekMoveSizeGesture(hwnd);
     Gestures::ClearMoveSizeSamples(hwnd);
-    if (gesture.intent == MoveSizeIntent::Resize) {
-      g_workspaces.UpdateEach(pinOwners, [&](const DesktopMonitorKey&, Workspace& owner) {
+    if (managedPin && gesture.intent == MoveSizeIntent::Resize) {
+      g_workspaces.UpdateOwner(hwnd, [&](Workspace& owner) {
         return owner.AcceptSizeChange(hwnd, gesture.start, gesture.end, Model::SizeOrigin::Chosen);
       });
     }

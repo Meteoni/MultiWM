@@ -300,11 +300,11 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
     return;
   }
   // Actions change the window's workspace, which must be on the active desktop
-  // (and the only one that owns it). Until it is, the event waits rather than
-  // spend a Run once rule on nothing (RunPendingRuleEvents).
-  const std::vector<DesktopMonitorKey> owners = g_workspaces.OwnersOf(hwnd);
-  if (owners.empty()) return;
-  if (owners.size() != 1 || !IsRuleWorkspaceActive(owners.front())) {
+  // first. Until it is, the event waits rather than spend a Run once rule on
+  // nothing (RunPendingRuleEvents).
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  if (!owner) return;
+  if (!IsRuleWorkspaceActive(*owner)) {
     g_wm.ruleRuns.pendingEvents[hwnd] |= event;
     return;
   }
@@ -312,7 +312,8 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
   // unpinned, as for an inactive desktop, rather than count as run; its other
   // events are dropped.
   GUID desktopId{};
-  if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty() ||
+  const WindowRecord* record = g_workspaces.RecordOf(hwnd);
+  if ((record && record->pinned) ||
       (Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId) &&
        Platform::VirtualDesktop::IsPinnedDesktopId(desktopId))) {
     if (event == kRuleOnDiscovered) g_wm.ruleRuns.pendingEvents[hwnd] |= event;
@@ -376,8 +377,8 @@ static void RunPendingRuleEvents(HWND onlyWindow = nullptr) {
     if (!onlyWindow || entry.first == onlyWindow) waiting.push_back(entry.first);
   }
   for (HWND hwnd : waiting) {
-    const std::vector<DesktopMonitorKey> owners = g_workspaces.OwnersOf(hwnd);
-    if (owners.size() != 1 || !IsRuleWorkspaceActive(owners.front())) continue;
+    const auto owner = g_workspaces.OwnerOf(hwnd);
+    if (!owner || !IsRuleWorkspaceActive(*owner)) continue;
     const auto entry = g_wm.ruleRuns.pendingEvents.find(hwnd);
     if (entry == g_wm.ruleRuns.pendingEvents.end()) continue;
     const uint8_t events = entry->second;
@@ -395,7 +396,7 @@ static void RunPendingRuleEvents(HWND onlyWindow = nullptr) {
 // windows may have been admitted: after a settled pass, and after Tile
 // Workspace. WM thread only.
 static void RunDiscoveredWindowRules() {
-  // Windows MultiWM stopped managing by other paths than ForgetWindowFromOwners.
+  // Windows MultiWM stopped managing by other paths than ForgetWindow.
   auto unmanaged = [](HWND hwnd) { return !Platform::Windows::IsWindowTrackedInAnyState(hwnd); };
   std::erase_if(g_wm.ruleRuns.discovered, unmanaged);
   std::erase_if(g_wm.ruleRuns.managedBeforeReload, unmanaged);

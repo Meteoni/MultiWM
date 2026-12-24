@@ -29,12 +29,9 @@ constexpr bool HasReconcileScope(ReconcileScope value, ReconcileScope flag) {
 static void ReconcileKnownWindows(
     ReconcileScope scope, std::vector<DesktopMonitorKey>* changedKeys,
     HWND onlyHwnd = nullptr);
-static bool EnsureUniqueWindowOwnership(
-    HWND hwnd, const DesktopMonitorKey& targetKey,
-    std::vector<DesktopMonitorKey>* changedKeys = nullptr);
-static void ForgetWindowFromOwners(
-    HWND hwnd, const std::vector<DesktopMonitorKey>& ownerKeys,
-    std::vector<DesktopMonitorKey>* changedKeys);
+static bool MigrateManagedWindow(
+    HWND hwnd, const DesktopMonitorKey& targetKey, std::vector<DesktopMonitorKey>* changedKeys = nullptr);
+static void ForgetWindow(HWND hwnd, std::vector<DesktopMonitorKey>* changedKeys = nullptr);
 static void RequeueDirtyWindows(const std::vector<HWND>& dirtyWindows);
 
 // Commit boundary for desktop-bound discovery. False schedules a settled retry
@@ -142,19 +139,15 @@ static bool ReconcileTrackedSnapshotOwnership(
       continue;
     }
     // A pin that just got a real desktop is still owned until the desktop pass.
-    if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty()) {
-      continue;
-    }
-    const auto owners = g_workspaces.OwnersOf(hwnd);
-    if (RuntimeLifecycle::IsManualMode() && std::any_of(
-            owners.begin(), owners.end(), [&](const DesktopMonitorKey& owner) {
-              return !IsEqualGUID(owner.desktopId, windowDesktop);
-            })) {
-      ForgetWindowFromOwners(hwnd, owners, changedKeys);
+    const WindowRecord* record = g_workspaces.RecordOf(hwnd);
+    if (!record || record->pinned) continue;
+    if (RuntimeLifecycle::IsManualMode() &&
+        !IsEqualGUID(g_workspaces.OwnerOf(hwnd)->desktopId, windowDesktop)) {
+      ForgetWindow(hwnd, changedKeys);
       changed = true;
       continue;
     }
-    if (EnsureUniqueWindowOwnership(hwnd, key, changedKeys)) changed = true;
+    if (MigrateManagedWindow(hwnd, key, changedKeys)) changed = true;
   }
   return changed;
 }
@@ -449,11 +442,11 @@ static bool EnsureWorkspaceFromSnapshot(
   return true;
 }
 
-// Forgets a destroyed (or, in Manual mode, minimized) window in every workspace
-// that knows it, then arranges the workspaces it left.
+// Forgets a destroyed (or, in Manual mode, minimized) window, then arranges the
+// workspace it left.
 static void ForgetManagedWindow(HWND hwnd) {
   std::vector<DesktopMonitorKey> changedKeys;
-  ForgetWindowFromOwners(hwnd, g_workspaces.OwnersOf(hwnd), &changedKeys);
+  ForgetWindow(hwnd, &changedKeys);
   for (const auto& key : changedKeys) Placement::ArrangeWorkspace(key);
 }
 
@@ -485,28 +478,30 @@ static bool AlwaysFloatNeedsFloatingFrame(const Workspace& workspace, const Wind
          (workspace.Layout() != TileLayout::Floating || record.sizeOrigin == Model::SizeOrigin::Tile);
 }
 
-// Transfers one managed record between repositories while allowing Workspace to
-// rebase its layout-specific logical slot/weight at the destination. A pin stays
-// with its workspace (Workspace::AdmitMigrated): false, moving nothing.
+// Moves `hwnd` from the workspace that owns it to the one it was observed on,
+// whose layout decides its slot and weight there. False, moving nothing, when it
+// is unmanaged or already there, for the pin marker desktop, and for a pin, which
+// stays with its workspace (Workspace::AdmitMigrated).
 static bool MigrateManagedWindow(
-    HWND hwnd, const DesktopMonitorKey& sourceKey, const DesktopMonitorKey& targetKey) {
-  if (!hwnd || sourceKey == targetKey) return false;
+    HWND hwnd, const DesktopMonitorKey& targetKey, std::vector<DesktopMonitorKey>* changedKeys) {
+  if (Platform::VirtualDesktop::IsPinnedDesktopId(targetKey.desktopId)) return false;
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  if (!owner || *owner == targetKey || g_workspaces.RecordOf(hwnd)->pinned) return false;
+  const DesktopMonitorKey& sourceKey = *owner;
+
+  Workspace target;
+  if (!g_workspaces.Load(targetKey, &target)) {
+    target = MakeDefaultWorkspace(targetKey);
+  }
 
   Workspace source;
-  if (!g_workspaces.Load(sourceKey, &source)) return false;
-  if (const WindowRecord* record = source.Find(hwnd); record && record->pinned) return false;
+  g_workspaces.Load(sourceKey, &source);
   const TileLayout sourceLayout = source.Layout();
   const bool wasFocused = source.LastFocusedWindow() == hwnd;
 
   WindowRecord record;
   if (!source.ExtractForMigration(hwnd, &record)) return false;
   const bool needsFloatingFrame = ArrivalNeedsFloatingFrame(sourceLayout, record);
-  g_workspaces.Save(sourceKey, source);
-
-  Workspace target;
-  if (!g_workspaces.Load(targetKey, &target)) {
-    target = MakeDefaultWorkspace(targetKey);
-  }
 
   HWND insertionAnchor = nullptr;
   if (InsertsAfterFocusedWindow(RuntimeLifecycle::IsAutomaticMode())) {
@@ -535,7 +530,12 @@ static bool MigrateManagedWindow(
     }
   }
 
+  g_workspaces.Save(sourceKey, source);
   g_workspaces.Save(targetKey, target);
+  if (changedKeys) {
+    AddUniqueWorkspaceKey(*changedKeys, sourceKey);
+    AddUniqueWorkspaceKey(*changedKeys, targetKey);
+  }
   ++Diagnostics::g_runtime.counters.workspaceMigrations;
   Diagnostics::RecordEvent(
       L"workspace migration hwnd=%p sourceDesktop=%08X targetDesktop=%08X sourceMonitorId=%ls targetMonitorId=%ls",
@@ -544,134 +544,56 @@ static bool MigrateManagedWindow(
   return true;
 }
 
-// Reconcile one tracked HWND to a single logical workspace. This mirrors the
-// mature WM model: physical ownership is queried/observed globally, while the
-// layout tree keeps one logical owner. If an older path already duplicated the
-// HWND, prefer the record that is already in the observed workspace and remove
-// every stale copy.
-static bool EnsureUniqueWindowOwnership(
-    HWND hwnd, const DesktopMonitorKey& targetKey,
-    std::vector<DesktopMonitorKey>* changedKeys) {
-  if (Platform::VirtualDesktop::IsPinnedDesktopId(targetKey.desktopId)) return false;
-  const std::vector<DesktopMonitorKey> owners = g_workspaces.OwnersOf(hwnd);
-  if (owners.empty()) return false;
-
-  const bool targetAlreadyOwns = std::any_of(
-      owners.begin(), owners.end(), [&](const DesktopMonitorKey& key) {
-        return key == targetKey;
-      });
-
-  bool changed = false;
-  if (!targetAlreadyOwns) {
-    if (!g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.pinned; }).empty()) {
-      return false;
-    }
-    const DesktopMonitorKey sourceKey = owners.front();
-    if (!MigrateManagedWindow(hwnd, sourceKey, targetKey)) {
-      Wh_Log(L"Failed to reconcile HWND %p to observed workspace", hwnd);
-      return false;
-    }
-
-    changed = true;
-    if (changedKeys) {
-      AddUniqueWorkspaceKey(*changedKeys, sourceKey);
-      AddUniqueWorkspaceKey(*changedKeys, targetKey);
-    }
-  }
-
-  // MigrateManagedWindow removes its selected source and any pre-existing
-  // destination record, but an old bug may have left more than two copies.
-  // Remove every remaining non-target owner explicitly.
-  g_workspaces.UpdateEach(
-      owners,
-      [&](const DesktopMonitorKey& ownerKey, Workspace& ownerState) {
-        return ownerKey != targetKey && ownerState.Forget(hwnd);
-      },
-      [&](const DesktopMonitorKey& ownerKey) {
-        changed = true;
-        if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
-      });
-
-  if (owners.size() > 1) {
-    Wh_Log(L"Repaired duplicate HWND ownership for %p (%zu logical owners)",
-           hwnd, owners.size());
-  }
-
-  return changed;
-}
-
-static void ForgetWindowFromOwners(
-    HWND hwnd, const std::vector<DesktopMonitorKey>& ownerKeys,
-    std::vector<DesktopMonitorKey>* changedKeys) {
-  g_workspaces.UpdateEach(
-      ownerKeys,
-      [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.Forget(hwnd); },
-      [&](const DesktopMonitorKey& ownerKey) {
-        if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
-      });
+// Removes `hwnd` from the workspace that owns it.
+static void ForgetWindow(HWND hwnd, std::vector<DesktopMonitorKey>* changedKeys) {
+  const auto owner = g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.Forget(hwnd); });
+  if (owner && changedKeys) AddUniqueWorkspaceKey(*changedKeys, *owner);
   Gestures::ClearMoveSizeSamples(hwnd);
   // At once, not at the next discovery sweep: the same pass may admit it again.
-  if (!g_workspaces.IsTracked(hwnd)) g_wm.ruleRuns.StoppedManaging(hwnd);
+  g_wm.ruleRuns.StoppedManaging(hwnd);
 }
 
-static std::vector<DesktopMonitorKey> ReconcileWindowOwnership(
-    HWND hwnd, ReconcileScope scope,
-    std::vector<DesktopMonitorKey> ownerKeys,
-    std::vector<DesktopMonitorKey>* changedKeys) {
-  const ReconcileScope ownershipScope = scope & (ReconcileScope::Desktop | ReconcileScope::Monitor);
-  if (ownershipScope == ReconcileScope::None || ownerKeys.empty()) return ownerKeys;
+// Brings the workspace that owns `hwnd` in line with the desktop and monitor
+// the window is on, as far as `scope` asks: marks or unmarks a pin, moves the
+// window, or in Manual mode forgets it when it changed desktop.
+static void ReconcileWindowOwnership(
+    HWND hwnd, ReconcileScope scope, std::vector<DesktopMonitorKey>* changedKeys) {
+  if (!HasReconcileScope(scope, ReconcileScope::Desktop | ReconcileScope::Monitor)) return;
 
-  DesktopMonitorKey observedKey = ownerKeys.front();
-  bool observedAnything = false;
   GUID desktopId{};
   // A newly shown window can report GUID_NULL until the shell assigns it a desktop.
-  if (HasReconcileScope(ownershipScope, ReconcileScope::Desktop) &&
-      Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId) &&
-      !IsEqualGUID(desktopId, GUID_NULL)) {
+  const bool desktopObserved = HasReconcileScope(scope, ReconcileScope::Desktop) &&
+                               Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &desktopId) &&
+                               !IsEqualGUID(desktopId, GUID_NULL);
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  if (!owner) return;
+  DesktopMonitorKey observedKey = *owner;
+  if (desktopObserved) {
     const bool pinned = Platform::VirtualDesktop::IsPinnedDesktopId(desktopId);
-    const auto changedOwners = g_workspaces.OwnersWhereRecord(
-        hwnd, [&](const WindowRecord& record) { return record.pinned != pinned; });
-    if (pinned && !changedOwners.empty()) Gestures::ClearMoveSizeSamples(hwnd);
-    g_workspaces.UpdateEach(
-        changedOwners,
-        [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.SetPinned(hwnd, pinned); },
-        [&](const DesktopMonitorKey& key) {
-          if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, key);
-        });
-    if (pinned) {
-      if (ownerKeys.size() > 1) {
-        EnsureUniqueWindowOwnership(hwnd, ownerKeys.front(), changedKeys);
-        ownerKeys.resize(1);
-      }
-      return ownerKeys;
+    if (g_workspaces.RecordOf(hwnd)->pinned != pinned) {
+      if (pinned) Gestures::ClearMoveSizeSamples(hwnd);
+      g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.SetPinned(hwnd, pinned); });
+      if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, *owner);
     }
+    if (pinned) return;
     observedKey.desktopId = desktopId;
-    observedAnything = true;
   }
 
-  if (HasReconcileScope(ownershipScope, ReconcileScope::Monitor)) {
+  if (HasReconcileScope(scope, ReconcileScope::Monitor)) {
     HMONITOR monitor = Platform::Windows::GetWindowPhysicalMonitor(hwnd);
     Model::MonitorId monitorId;
-    if (monitor && Model::MonitorId::FromHMonitor(monitor, &monitorId)) {
-      observedKey.monitor = std::move(monitorId);
-      observedAnything = true;
-    }
+    if (monitor && Model::MonitorId::FromHMonitor(monitor, &monitorId)) observedKey.monitor = std::move(monitorId);
   }
 
-  if (observedAnything && observedKey.monitor) {
-    // Manual groups are deliberately inert. Moving a member to another virtual
-    // desktop breaks its membership instead of transplanting it into that
-    // desktop's workspace. Monitor-only moves retain the existing migration
-    // behavior; Automatic mode continues to migrate across both dimensions.
-    if (RuntimeLifecycle::IsManualMode() && !IsEqualGUID(ownerKeys.front().desktopId, observedKey.desktopId)) {
-      ForgetWindowFromOwners(hwnd, ownerKeys, changedKeys);
-      return {};
-    }
-
-    EnsureUniqueWindowOwnership(hwnd, observedKey, changedKeys);
-    ownerKeys = g_workspaces.OwnersOf(hwnd);
+  // Manual groups are deliberately inert. Moving a member to another virtual
+  // desktop breaks its membership instead of transplanting it into that
+  // desktop's workspace. Monitor-only moves retain the existing migration
+  // behavior; Automatic mode continues to migrate across both dimensions.
+  if (RuntimeLifecycle::IsManualMode() && !IsEqualGUID(owner->desktopId, observedKey.desktopId)) {
+    ForgetWindow(hwnd, changedKeys);
+    return;
   }
-  return ownerKeys;
+  MigrateManagedWindow(hwnd, observedKey, changedKeys);
 }
 
 // True when a suspended window that is visible again is on another desktop than
@@ -711,8 +633,7 @@ static SuspensionReason EffectiveSuspensionReason(
 inline constexpr unsigned kMaxDesktopOwnershipWaits = 5;
 
 static void ReconcileWindowParticipation(
-    HWND hwnd, const std::vector<DesktopMonitorKey>& ownerKeys,
-    std::vector<DesktopMonitorKey>* changedKeys) {
+    HWND hwnd, std::vector<DesktopMonitorKey>* changedKeys) {
   const SuspensionReason physicalReason = Platform::Windows::GetPhysicalSuspensionReason(hwnd);
 
   // In Manual mode, minimizing is an explicit departure from the managed group.
@@ -720,94 +641,92 @@ static void ReconcileWindowParticipation(
   // because Manual discovery remains closed. Maximization is intentionally
   // different: suspend it so restore returns to the exact saved slot/weight.
   if (RuntimeLifecycle::IsManualMode() && physicalReason == SuspensionReason::Minimized) {
-    ForgetWindowFromOwners(hwnd, ownerKeys, changedKeys);
+    ForgetWindow(hwnd, changedKeys);
     return;
   }
 
-  for (const auto& ownerKey : ownerKeys) {
-    Workspace workspace;
-    if (!g_workspaces.Load(ownerKey, &workspace)) continue;
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  if (!owner) return;
+  const DesktopMonitorKey& ownerKey = *owner;
+  Workspace workspace;
+  g_workspaces.Load(ownerKey, &workspace);
+  const WindowRecord* record = workspace.Find(hwnd);
 
-    const WindowRecord* record = workspace.Find(hwnd);
-    if (!record) continue;
+  SuspensionReason reason =
+      EffectiveSuspensionReason(ownerKey, workspace, hwnd, record->state, physicalReason);
+  if (reason == SuspensionReason::None && record->pinned) reason = SuspensionReason::Pinned;
 
-    SuspensionReason reason =
-        EffectiveSuspensionReason(ownerKey, workspace, hwnd, record->state, physicalReason);
-    if (reason == SuspensionReason::None && record->pinned) reason = SuspensionReason::Pinned;
+  bool changed = false;
+  const bool settlingBeforeSuspension =
+      record->state == ManageState::Tiled &&
+      record->settling;
+  // A pin still at its tile's size gets the frame Float would give it (ADR 0006).
+  const bool pinLeavesTile = reason == SuspensionReason::Pinned && record->sizeOrigin == Model::SizeOrigin::Tile &&
+      (record->state == ManageState::Tiled ||
+       (record->state == ManageState::Suspended && record->suspensionReason != SuspensionReason::Pinned));
 
-    bool changed = false;
-    const bool settlingBeforeSuspension =
-        record->state == ManageState::Tiled &&
-        record->settling;
-    // A pin still at its tile's size gets the frame Float would give it (ADR 0006).
-    const bool pinLeavesTile = reason == SuspensionReason::Pinned && record->sizeOrigin == Model::SizeOrigin::Tile &&
-        (record->state == ManageState::Tiled ||
-         (record->state == ManageState::Suspended && record->suspensionReason != SuspensionReason::Pinned));
-
-    if (record->state == ManageState::Tiled &&
-        reason != SuspensionReason::None) {
-      Gestures::ClearMoveSizeSamples(hwnd);
-      const bool suspended = workspace.Suspend(hwnd, reason);
-      changed |= suspended;
-      if (suspended && settlingBeforeSuspension) {
-        changed |= Placement::RestorePendingSettlingRecoveryAfterSuspension(
-            ownerKey, hwnd, &workspace);
+  if (record->state == ManageState::Tiled &&
+      reason != SuspensionReason::None) {
+    Gestures::ClearMoveSizeSamples(hwnd);
+    const bool suspended = workspace.Suspend(hwnd, reason);
+    changed |= suspended;
+    if (suspended && settlingBeforeSuspension) {
+      changed |= Placement::RestorePendingSettlingRecoveryAfterSuspension(
+          ownerKey, hwnd, &workspace);
+    }
+  } else if (record->state == ManageState::Suspended) {
+    if (reason == SuspensionReason::None) {
+      if (AwaitsDesktopOwnership(hwnd, ownerKey)) {
+        // The next settled pass moves it to its desktop's workspace first,
+        // then restores it there (ReconcileSettledKnownWindows). Schedule
+        // that pass rather than wait for an unrelated event, a few times:
+        // a window that never reports a desktop must not poll forever.
+        unsigned& waits = g_wm.lifecycle.desktopOwnershipWaits[hwnd];
+        if (waits < kMaxDesktopOwnershipWaits) {
+          ++waits;
+          ScheduleLifecycleReconcile(hwnd);
+        } else {
+          RequeueDirtyWindows({hwnd});
+        }
+        return;
       }
-    } else if (record->state == ManageState::Suspended) {
-      if (reason == SuspensionReason::None) {
-        if (AwaitsDesktopOwnership(hwnd, ownerKey)) {
-          // The next settled pass moves it to its desktop's workspace first,
-          // then restores it there (ReconcileSettledKnownWindows). Schedule
-          // that pass rather than wait for an unrelated event, a few times:
-          // a window that never reports a desktop must not poll forever.
-          unsigned& waits = g_wm.lifecycle.desktopOwnershipWaits[hwnd];
-          if (waits < kMaxDesktopOwnershipWaits) {
-            ++waits;
-            ScheduleLifecycleReconcile(hwnd);
-          } else {
-            RequeueDirtyWindows({hwnd});
-          }
-          continue;
-        }
-        g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
-        // Keep where the pin was left, if its size actually changed from the tile's.
-        RECT pinFrame{};
-        if (record->suspensionReason == SuspensionReason::Pinned && record->sizeOrigin != Model::SizeOrigin::Tile &&
-            Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &pinFrame)) {
-          changed |= workspace.RememberFloatingGeometry(
-              hwnd, pinFrame,
-              Platform::Monitors::GetMonitorEffectiveDpi(Platform::Windows::GetWindowPhysicalMonitor(hwnd)));
-        }
-        // In the Floating layout it now waits for its floating frame, which
-        // arranging its workspace applies.
-        changed |= workspace.Restore(hwnd);
-      } else {
-        if (workspace.Suspend(hwnd, reason)) {
-          changed = true;
-        }
+      g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
+      // Keep where the pin was left, if its size actually changed from the tile's.
+      RECT pinFrame{};
+      if (record->suspensionReason == SuspensionReason::Pinned && record->sizeOrigin != Model::SizeOrigin::Tile &&
+          Platform::Windows::GetDisplayedWindowFrameRect(hwnd, &pinFrame)) {
+        changed |= workspace.RememberFloatingGeometry(
+            hwnd, pinFrame,
+            Platform::Monitors::GetMonitorEffectiveDpi(Platform::Windows::GetWindowPhysicalMonitor(hwnd)));
+      }
+      // In the Floating layout it now waits for its floating frame, which
+      // arranging its workspace applies.
+      changed |= workspace.Restore(hwnd);
+    } else {
+      if (workspace.Suspend(hwnd, reason)) {
+        changed = true;
       }
     }
-    const WindowRecord* suspended = workspace.Find(hwnd);
-    if (pinLeavesTile && suspended && suspended->state == ManageState::Suspended &&
-        suspended->suspensionReason == SuspensionReason::Pinned) {
-      changed |= workspace.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::CenterWithFloatingSize});
-    }
+  }
+  const WindowRecord* suspended = workspace.Find(hwnd);
+  if (pinLeavesTile && suspended && suspended->state == ManageState::Suspended &&
+      suspended->suspensionReason == SuspensionReason::Pinned) {
+    changed |= workspace.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::CenterWithFloatingSize});
+  }
 
-    if (changed) {
-      g_workspaces.Save(ownerKey, workspace);
-      if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
-    }
+  if (changed) {
+    g_workspaces.Save(ownerKey, workspace);
+    if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
   }
 }
 
 static void ReconcileKnownWindow(
     HWND hwnd, ReconcileScope scope,
     std::vector<DesktopMonitorKey>* changedKeys) {
-  std::vector<DesktopMonitorKey> ownerKeys = g_workspaces.OwnersOf(hwnd);
-  if (ownerKeys.empty()) return;
+  if (!g_workspaces.IsTracked(hwnd)) return;
 
   if (!IsWindow(hwnd) || Platform::Windows::IsWindowExcludedByRules(hwnd)) {
-    ForgetWindowFromOwners(hwnd, ownerKeys, changedKeys);
+    ForgetWindow(hwnd, changedKeys);
     return;
   }
 
@@ -816,58 +735,39 @@ static void ReconcileKnownWindow(
   // Never let the old logical record silently attach itself to that new window.
   DWORD livePid = 0;
   GetWindowThreadProcessId(hwnd, &livePid);
-  bool pidMismatch = false;
-  for (const auto& ownerKey : ownerKeys) {
-    Workspace workspace;
-    if (!g_workspaces.Load(ownerKey, &workspace)) continue;
-    const WindowRecord* record = workspace.Find(hwnd);
-    if (record && record->pid != 0 && livePid != 0 && record->pid != livePid) {
-      pidMismatch = true;
-      break;
-    }
-  }
-  if (pidMismatch) {
+  const WindowRecord* record = g_workspaces.RecordOf(hwnd);
+  if (record && record->pid != 0 && livePid != 0 && record->pid != livePid) {
     Diagnostics::RecordEvent(
         L"discarded stale HWND ownership after PID reuse hwnd=%p livePid=%lu",
         hwnd, livePid);
-    ForgetWindowFromOwners(hwnd, ownerKeys, changedKeys);
+    ForgetWindow(hwnd, changedKeys);
     return;
   }
 
-  ownerKeys = ReconcileWindowOwnership(hwnd, scope, std::move(ownerKeys), changedKeys);
-  if (ownerKeys.empty()) return;
+  ReconcileWindowOwnership(hwnd, scope, changedKeys);
 
   // Always Float follows the match. Clear the flag when the match ends so
-  // the window can be tiled later. Only owners whose record would change are
-  // updated: this runs for every known window on a desktop switch, and
+  // the window can be tiled later. The workspace is updated only if its record
+  // would change: this runs for every known window on a desktop switch, and
   // updating means copying the workspace.
-  if (Platform::Windows::ShouldWindowAlwaysFloat(hwnd)) {
-    g_workspaces.UpdateEach(
-        g_workspaces.OwnersWhereRecord(
-            hwnd, [](const WindowRecord& record) {
-              return !record.pinned && (!record.alwaysFloating || record.state != ManageState::Floating);
-            }),
-        [&](const DesktopMonitorKey&, Workspace& workspace) {
-          const WindowRecord* record = workspace.Find(hwnd);
-          const bool needsFloatingFrame = record && AlwaysFloatNeedsFloatingFrame(workspace, *record);
-          if (!workspace.EnforceAlwaysFloating(hwnd)) return false;
-          if (needsFloatingFrame) {
-            workspace.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::RuleFloatedCenter});
-          }
-          return true;
-        },
-        [&](const DesktopMonitorKey& ownerKey) {
-          if (changedKeys) AddUniqueWorkspaceKey(*changedKeys, ownerKey);
-        });
-  } else {
-    g_workspaces.UpdateEach(
-        g_workspaces.OwnersWhereRecord(hwnd, [](const WindowRecord& record) { return record.alwaysFloating; }),
-        [&](const DesktopMonitorKey&, Workspace& workspace) { return workspace.ClearAlwaysFloating(hwnd); });
+  const bool alwaysFloat = Platform::Windows::ShouldWindowAlwaysFloat(hwnd);
+  record = g_workspaces.RecordOf(hwnd);
+  if (!record) return;
+  if (alwaysFloat && !record->pinned && (!record->alwaysFloating || record->state != ManageState::Floating)) {
+    const auto owner = g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) {
+      const bool needsFloatingFrame = AlwaysFloatNeedsFloatingFrame(workspace, *workspace.Find(hwnd));
+      if (!workspace.EnforceAlwaysFloating(hwnd)) return false;
+      if (needsFloatingFrame) {
+        workspace.AwaitFloatingPlacement(hwnd, {Placement::FloatingPlacementIntent::RuleFloatedCenter});
+      }
+      return true;
+    });
+    if (owner && changedKeys) AddUniqueWorkspaceKey(*changedKeys, *owner);
+  } else if (!alwaysFloat && record->alwaysFloating) {
+    g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.ClearAlwaysFloating(hwnd); });
   }
 
-  if (HasReconcileScope(scope, ReconcileScope::Participation)) {
-    ReconcileWindowParticipation(hwnd, ownerKeys, changedKeys);
-  }
+  if (HasReconcileScope(scope, ReconcileScope::Participation)) ReconcileWindowParticipation(hwnd, changedKeys);
 }
 
 // Orchestration only: choose the known HWND set, then run the explicitly scoped
@@ -1462,9 +1362,8 @@ static void ReconcileSettledKnownWindows(
   // workspace tries again; its own events are the retries, so nothing polls.
   if (!changedKeys) return;
   for (HWND hwnd : dirtyWindows) {
-    for (const auto& key : g_workspaces.OwnersAwaitingFloatingPlacement(hwnd)) {
-      AddUniqueWorkspaceKey(*changedKeys, key);
-    }
+    const WindowRecord* record = g_workspaces.RecordOf(hwnd);
+    if (record && record->pendingFloatingPlacement) AddUniqueWorkspaceKey(*changedKeys, *g_workspaces.OwnerOf(hwnd));
   }
 }
 
@@ -1571,18 +1470,14 @@ static void ReconcileManagedWindowStateNow(
 }
 
 // True when Exclude or Always Float now decide differently for the managed
-// window `hwnd` than its records say. Checked without copying a workspace, so
+// window `hwnd` than its record says. Checked without copying a workspace, so
 // a title that keeps changing costs only rule matching.
 static bool TitleChangeAffectsProperties(HWND hwnd) {
   if (Platform::Windows::IsWindowExcludedByRules(hwnd)) return true;
   const bool alwaysFloat = Platform::Windows::ShouldWindowAlwaysFloat(hwnd);
-  return !g_workspaces
-              .OwnersWhereRecord(hwnd,
-                                 [&](const WindowRecord& record) {
-                                   return record.alwaysFloating != alwaysFloat ||
-                                          (alwaysFloat && record.state != ManageState::Floating);
-                                 })
-              .empty();
+  const WindowRecord* record = g_workspaces.RecordOf(hwnd);
+  return record && (record->alwaysFloating != alwaysFloat ||
+                    (alwaysFloat && record->state != ManageState::Floating));
 }
 
 // Records whether the unmanaged window `hwnd` could be managed after a title
@@ -1645,13 +1540,12 @@ static void QueueWindowTitleChange(HWND hwnd) {
 
 // Records an app resize once a floating window or pin is free to size itself.
 static void RecordUnheldAppResize(HWND hwnd) {
-  const auto owners = g_workspaces.OwnersOf(hwnd);
   RECT current{};
-  if (owners.empty() || Platform::Windows::IsSuspendedOrCloaked(hwnd) || Platform::Windows::GhostWindowOf(hwnd) ||
+  if (!g_workspaces.IsTracked(hwnd) || Platform::Windows::IsSuspendedOrCloaked(hwnd) || Platform::Windows::GhostWindowOf(hwnd) ||
       !Platform::Windows::GetWindowFrameRect(hwnd, &current)) {
     return;
   }
-  g_workspaces.UpdateEach(owners, [&](const DesktopMonitorKey&, Workspace& workspace) {
+  g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) {
     const WindowRecord* record = workspace.Find(hwnd);
     if (record->pendingFloatingPlacement || (!record->pinned && !Placement::IsFloatingPlacementMember(workspace, *record)) ||
         !Placement::ConformanceWindowMatchesRecordIdentity(hwnd, *record)) return false;

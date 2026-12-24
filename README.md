@@ -39,7 +39,7 @@ src/
     model/        Workspace and WorkspaceRepository
     layout/       rectangle math, constraint planning, resize learning
     placement/    floating geometry, applying layouts, conformance leases
-    reconcile/    discovery, ownership repair, window routing and overflow
+    reconcile/    discovery, moving windows between workspaces, window routing and overflow
     commands/     hotkey/tray commands and drag/resize gestures
     platform/     Windows APIs: windows, monitors, WinEvents, virtual desktops
     app/          settings loading, tray UI, overlays (drag preview, toasts),

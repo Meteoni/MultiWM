@@ -2326,14 +2326,16 @@ static void RunTrackedWindowPublicationTests() {
             migrated.Find(floating.hwnd)->hasFloatingRect &&
             EqualRect(&migrated.Find(floating.hwnd)->floatingRect, &floating.floatingRect),
         "migration retains explicit floating treatment and remembered geometry");
-  Workspace duplicate;
-  duplicate.AdmitTiled(tiled);
-  g_workspaces.Save(target, duplicate);
+  Workspace outOfDate;
+  outOfDate.AdmitTiled(tiled);
+  g_workspaces.Save(target, outOfDate);
   *body = {};
   CompanionSnapshot::AppendTrackedWindows(body.get());
   hidden = find(tiled.hwnd);
-  check(hidden && hidden->treatment == CompanionAbi::WindowTreatment::Unknown && hidden->processId == 0,
-        "duplicate ownership stays tracked without granting either placement policy");
+  check(hidden && hidden->processId == tiled.pid && IsEqualGUID(hidden->desktopId, desktop) &&
+            std::count_if(body->trackedWindows, body->trackedWindows + body->trackedCount,
+                          [&](const auto& hint) { return hint.hwnd == hidden->hwnd; }) == 1,
+        "a workspace can't claim a window another one owns: it is published once, for its owner");
   g_workspaces.Save(source, Workspace{});
   g_workspaces.Save(target, Workspace{});
 

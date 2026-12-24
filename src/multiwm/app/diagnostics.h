@@ -1064,59 +1064,26 @@ static void DumpLifecycleBursts(ReportBuilder& report, ULONGLONG now) {
 
 // --- Diagnostic report: sections ---------------------------------------------
 
-// Record counts and ownership-index consistency across every workspace.
-struct ReportOwnershipSummary {
+// Record counts across every workspace.
+struct ReportRecordSummary {
   size_t totalRecords = 0;
   size_t tiled = 0;
   size_t floating = 0;
   size_t suspended = 0;
-  size_t duplicateOwners = 0;           // HWNDs recorded by more than one workspace.
-  size_t ownershipIndexMismatches = 0;  // Reverse index disagrees with the records.
 };
 
-static ReportOwnershipSummary SummarizeOwnership(
-    const std::vector<std::pair<DesktopMonitorKey, Workspace>>& workspaces,
-    const std::vector<std::pair<HWND, std::vector<DesktopMonitorKey>>>& ownershipIndex) {
-  ReportOwnershipSummary summary;
-  std::unordered_map<HWND, size_t> ownerCounts;
-  std::unordered_map<HWND, std::vector<DesktopMonitorKey>> expectedOwners;
+static ReportRecordSummary SummarizeRecords(
+    const std::vector<std::pair<DesktopMonitorKey, Workspace>>& workspaces) {
+  ReportRecordSummary summary;
   for (const auto& workspaceKv : workspaces) {
     for (const auto& recordKv : workspaceKv.second.Records()) {
       ++summary.totalRecords;
-      ++ownerCounts[recordKv.first];
-      expectedOwners[recordKv.first].push_back(workspaceKv.first);
       switch (recordKv.second.state) {
         case ManageState::Tiled: ++summary.tiled; break;
         case ManageState::Floating: ++summary.floating; break;
         case ManageState::Suspended: ++summary.suspended; break;
       }
     }
-  }
-  for (const auto& ownerKv : ownerCounts) {
-    if (ownerKv.second > 1) ++summary.duplicateOwners;
-  }
-
-  auto sameKeySet = [](const std::vector<DesktopMonitorKey>& a, const std::vector<DesktopMonitorKey>& b) {
-    if (a.size() != b.size()) return false;
-    for (const DesktopMonitorKey& key : a) {
-      if (std::none_of(b.begin(), b.end(), [&](const DesktopMonitorKey& candidate) {
-            return key == candidate;
-          })) {
-        return false;
-      }
-    }
-    return true;
-  };
-  std::unordered_set<HWND> indexedHwnds;
-  for (const auto& indexKv : ownershipIndex) {
-    indexedHwnds.insert(indexKv.first);
-    auto expectedIt = expectedOwners.find(indexKv.first);
-    if (expectedIt == expectedOwners.end() || !sameKeySet(indexKv.second, expectedIt->second)) {
-      ++summary.ownershipIndexMismatches;
-    }
-  }
-  for (const auto& expectedKv : expectedOwners) {
-    if (indexedHwnds.find(expectedKv.first) == indexedHwnds.end()) ++summary.ownershipIndexMismatches;
   }
   return summary;
 }
@@ -1162,24 +1129,20 @@ static void DumpReportHeader(ReportBuilder& report, uint64_t reportSequence, con
 }
 
 static void DumpRuntimeSummary(
-    ReportBuilder& report, size_t workspaceCount, size_t indexEntries,
-    const ReportOwnershipSummary& summary, const Counters& counters) {
+    ReportBuilder& report, size_t workspaceCount,
+    const ReportRecordSummary& summary, const Counters& counters) {
   report.Section(L"Current runtime summary");
   report.Line(L"Management mode: %ls", RuntimeLifecycle::IsAutomaticMode() ? L"Automatic" : L"Manual");
   report.Line(
       L"Workspaces=%zu records=%zu tiled=%zu suspended=%zu perWindowFloating=%zu",
       workspaceCount, summary.totalRecords, summary.tiled, summary.suspended, summary.floating);
   report.Line(
-      L"Pending lifecycle HWNDs=%zu pending workspace reinforcements=%zu duplicate-owned HWNDs=%zu",
-      g_wm.lifecycle.dirtyWindows.size(), g_wm.lifecycle.pendingArranges.size(),
-      summary.duplicateOwners);
+      L"Pending lifecycle HWNDs=%zu pending workspace reinforcements=%zu",
+      g_wm.lifecycle.dirtyWindows.size(), g_wm.lifecycle.pendingArranges.size());
   report.Line(
       L"Active conformance leases=%zu pending layout mutations=%zu runtime-maintenance timer=%d attempt=%u",
       Placement::CountActiveConformanceLeases(), Placement::g_pendingProofs.LayoutMutationCount(),
       g_wm.timers.maintenance ? 1 : 0, g_wm.maintenance.attempts);
-  report.Line(
-      L"Reverse ownership index: entries=%zu mismatches=%zu",
-      indexEntries, summary.ownershipIndexMismatches);
   report.Line(
       L"WM sessions started=%llu settings reloads=%llu prior reports written=%llu prior report write failures=%llu",
       static_cast<unsigned long long>(counters.wmSessionStarts),
@@ -1468,12 +1431,9 @@ static bool DumpTelemetryConsistency(ReportBuilder& report, const Counters& c) {
 }
 
 static void DumpAuditSummary(
-    ReportBuilder& report, const ReportOwnershipSummary& summary, const ReportWorkspaceAudit& audit,
-    const Counters& counters) {
+    ReportBuilder& report, const ReportWorkspaceAudit& audit, const Counters& counters) {
   report.Section(L"Audit summary");
   report.Line(L"Workspace invariant failures: %zu", audit.invariantFailures);
-  report.Line(L"Duplicate-owned HWNDs:        %zu", summary.duplicateOwners);
-  report.Line(L"Ownership-index mismatches:   %zu", summary.ownershipIndexMismatches);
   report.Line(L"Dead HWND records:            %zu", audit.deadRecords);
   report.Line(L"Live PID mismatches:           %zu", audit.pidMismatches);
   report.Line(L"Records with placement issue:  %zu", audit.recordsWithPlacementFailures);
@@ -1490,8 +1450,7 @@ static void DumpAuditSummary(
   const bool vdNotificationsHealthy = g_vd.abi.notification.methodCount <= 0 || g_vd.notificationsRegistered;
   const bool currentDesktopHealthy = !g_vd.initialized || g_vd.lastKnownDesktopValid;
 
-  const bool structuralHealthy =
-      audit.invariantFailures == 0 && summary.duplicateOwners == 0 && summary.ownershipIndexMismatches == 0;
+  const bool structuralHealthy = audit.invariantFailures == 0;
   const bool runtimeWindowHealthy =
       audit.deadRecords == 0 && audit.pidMismatches == 0 && audit.recordsWithPlacementFailures == 0 &&
       audit.currentDesktopRecordsOnStaleMonitorWorkspaces == 0 &&
@@ -1559,18 +1518,17 @@ static void WriteDiagnosticReport() {
   const uint64_t reportSequence = g_runtime.reportSequence + 1;
 
   std::vector<std::pair<DesktopMonitorKey, Workspace>> workspaces = g_workspaces.Snapshot();
-  const auto ownershipIndex = g_workspaces.OwnershipIndexSnapshot();
   std::sort(workspaces.begin(), workspaces.end(), [](const auto& a, const auto& b) {
     const std::wstring aDesktop = DiagnosticGuidString(a.first.desktopId);
     const std::wstring bDesktop = DiagnosticGuidString(b.first.desktopId);
     if (aDesktop != bDesktop) return aDesktop < bDesktop;
     return a.first.monitor.deviceId < b.first.monitor.deviceId;
   });
-  const ReportOwnershipSummary summary = SummarizeOwnership(workspaces, ownershipIndex);
+  const ReportRecordSummary summary = SummarizeRecords(workspaces);
 
   ReportBuilder report;
   DumpReportHeader(report, reportSequence, timing);
-  DumpRuntimeSummary(report, workspaces.size(), ownershipIndex.size(), summary, counters);
+  DumpRuntimeSummary(report, workspaces.size(), summary, counters);
   DumpConfigurationSnapshot(report);
   report.Section(L"Platform / hook health");
   DumpPlatformHealth(report);
@@ -1585,7 +1543,7 @@ static void WriteDiagnosticReport() {
     DumpWorkspace(report, i, workspaces.size(), workspaces[i].first, workspaces[i].second, &audit);
   }
   DumpPendingWork(report);
-  DumpAuditSummary(report, summary, audit, counters);
+  DumpAuditSummary(report, audit, counters);
   DumpReportSelfCost(report, reportStartTickMs, reportStartCpu);
   report.Line();
   report.Line(L"========================== END REPORT ==========================");

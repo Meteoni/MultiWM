@@ -360,14 +360,14 @@ static bool ConformanceWindowMatchesRecordIdentity(
   return hwnd && record.pid && Platform::Windows::IsSameLiveWindow(hwnd, record.pid);
 }
 
-// WM thread only. Returns a local copy of the sole owner on the active desktop,
-// or no value if ownership cannot be established. Retains no HWND/record pointers.
+// WM thread only. Returns a local copy of the window's workspace, or no value
+// when it has none or that one isn't on the active desktop. Retains no HWND/record pointers.
 // Physical eligibility and target checks stay with each caller's preflight.
 static std::optional<ConformanceWorkspace> LoadConformanceWorkspace(HWND hwnd) {
-  const auto owners = g_workspaces.OwnersOf(hwnd);
-  if (owners.size() != 1 || !IsWorkspaceOnActiveDesktop(owners.front())) return std::nullopt;
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  if (!owner || !IsWorkspaceOnActiveDesktop(*owner)) return std::nullopt;
   ConformanceWorkspace current;
-  current.key = owners.front();
+  current.key = *owner;
   if (!g_workspaces.Load(current.key, &current.workspace)) return std::nullopt;
   return current;
 }
@@ -958,25 +958,20 @@ static void ProcessConformanceTimer() {
 // answer (WatchForAnswer). What waited on it is retried now,
 // however long after any lease ended: its tile, the floating placement it waits
 // for, or the floating frame it didn't get (a keyboard step, a hold), and size
-// limits it never reported. Each owner on the active desktop is arranged,
+// limits it never reported. Its workspace is arranged if its desktop is active,
 // which places it and asks for its limits again.
 static void RetryAfterAnswer(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"RetryAfterAnswer");
-  std::vector<DesktopMonitorKey> toArrange;
-  for (const DesktopMonitorKey& key : g_workspaces.OwnersOf(hwnd)) {
-    Workspace workspace;
-    if (!g_workspaces.Load(key, &workspace)) continue;
-    const WindowRecord* record = workspace.Find(hwnd);
-    if (!record || !Platform::Windows::IsSameLiveWindow(hwnd, record->pid)) continue;
-    const bool unplaced = record->lastPlacementResult == PlacementResult::Unresponsive;
-    if (!unplaced && !record->pendingFloatingPlacement && record->constraints.valid) continue;
-    toArrange.push_back(key);
-  }
+  const auto owner = g_workspaces.OwnerOf(hwnd);
+  const WindowRecord* record = g_workspaces.RecordOf(hwnd);
+  const bool waiting = record && Platform::Windows::IsSameLiveWindow(hwnd, record->pid) &&
+                       (record->lastPlacementResult == PlacementResult::Unresponsive ||
+                        record->pendingFloatingPlacement || !record->constraints.valid);
   // Counted before arranging: a placement that goes through clears the count.
-  g_wm.lifecycle.answers.Answered(hwnd, !toArrange.empty());
-  if (toArrange.empty()) return;
+  g_wm.lifecycle.answers.Answered(hwnd, waiting);
+  if (!waiting) return;
   Diagnostics::RecordEvent(L"window answered again; retrying hwnd=%p", hwnd);
-  for (const DesktopMonitorKey& key : toArrange) ArrangeWorkspace(key);
+  ArrangeWorkspace(*owner);
 }
 
 } // namespace Placement

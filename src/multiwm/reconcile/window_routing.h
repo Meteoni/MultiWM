@@ -409,7 +409,7 @@ static void ReconcileOverflowWindowOwnership(HWND hwnd) {
   if (Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &observedDesktop) &&
       DesktopMonitorKey::FromHMonitor(observedDesktop, Platform::Windows::GetWindowPhysicalMonitor(hwnd), &observedKey)) {
     std::vector<DesktopMonitorKey> changed;
-    EnsureUniqueWindowOwnership(hwnd, observedKey, &changed);
+    MigrateManagedWindow(hwnd, observedKey, &changed);
     for (const auto& key : changed) Placement::ArrangeWorkspace(key);
   }
 }
@@ -448,16 +448,12 @@ static void RollbackOverflowMove(const PendingDesktopFollow& pending) {
   // when rollback cannot return the window home: it floats, centered as a window
   // that failed its tile is. Overflow floated it in place before routing it, so
   // it may float already, still at its old tile.
-  g_workspaces.UpdateEach(
-      g_workspaces.OwnersOf(pending.hwnd),
-      [&](const DesktopMonitorKey&, Workspace& workspace) {
-        const WindowRecord* record = workspace.Find(pending.hwnd);
-        if (!record || record->pinned) return false;
-        workspace.Float(pending.hwnd);
-        return workspace.AwaitFloatingPlacement(
-            pending.hwnd, Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::FailureCenter});
-      },
-      [](const DesktopMonitorKey& key) { Placement::ArrangeWorkspace(key); });
+  const auto owner = g_workspaces.UpdateOwner(pending.hwnd, [&](Workspace& workspace) {
+    if (workspace.Find(pending.hwnd)->pinned) return false;
+    workspace.Float(pending.hwnd);
+    return workspace.AwaitFloatingPlacement(pending.hwnd, {Placement::FloatingPlacementIntent::FailureCenter});
+  });
+  if (owner) Placement::ArrangeWorkspace(*owner);
   Platform::VirtualDesktop::RemoveEmptyOverflowDesktop(pending.targetDesktop, pending.sourceDesktop);
   Diagnostics::RecordEvent(L"overflow rollback hwnd=%p returned=%d", pending.hwnd, returned ? 1 : 0);
   if (!returned) {
@@ -593,8 +589,8 @@ static bool ImportUntrackedDestinationWindows(
     }
     if (!IsEqualGUID(desktop, context.key->desktopId)) return TRUE;
     if (context.trial->HasRecord(candidate)) return TRUE;
-    // A stale owner must be reconciled before importing this destination;
-    // copying it here would duplicate ownership or lose its floating policy.
+    // Its present owner must be reconciled before importing this destination:
+    // it can't be admitted here as well.
     if (Platform::Windows::IsWindowTrackedInAnyState(candidate) || Platform::Windows::IsWindowAwaitingInitialPlacement(candidate)) {
       context.complete = false;
       return TRUE;
@@ -1010,13 +1006,10 @@ static HMONITOR FinishedOverflowFloatMonitor(const PendingWindowOverflow& reques
   if (result.outcome != OverflowOutcome::NoDestination && result.outcome != OverflowOutcome::Failed &&
       !result.placedFloating) return nullptr;
   if (!Platform::Windows::IsSameLiveWindow(request.hwnd, request.processId)) return nullptr;
-  const auto owners = g_workspaces.OwnersOf(request.hwnd);
-  Workspace workspace;
-  if (owners.size() != 1 || !g_workspaces.Load(owners.front(), &workspace)) return nullptr;
-  const WindowRecord* record = workspace.Find(request.hwnd);
+  const WindowRecord* record = g_workspaces.RecordOf(request.hwnd);
   if (!record || record->pid != request.processId || record->state != ManageState::Floating || record->alwaysFloating ||
       (!result.placedFloating && record->tilingGeneration != request.tilingGeneration)) return nullptr;
-  return owners.front().ResolveMonitor();
+  return g_workspaces.OwnerOf(request.hwnd)->ResolveMonitor();
 }
 
 // Overflow work runs only after admission/arrangement has saved every source.

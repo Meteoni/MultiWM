@@ -545,7 +545,7 @@ static StepResult StepWindowDirectly(HWND hwnd, HMONITOR monitor, bool resizes, 
     const auto origin = resizes && (placed.result == PlacementResult::Success ||
                                    SharedGeometry::SameSize(*target, placed.observed))
         ? Model::SizeOrigin::Chosen : Model::SizeOrigin::App;
-    g_workspaces.UpdateEach(g_workspaces.OwnersOf(hwnd), [&](const DesktopMonitorKey&, Workspace& owner) {
+    g_workspaces.UpdateOwner(hwnd, [&](Workspace& owner) {
       const WindowRecord* record = owner.Find(hwnd);
       return record->pinned && record->pid == window.pid &&
              owner.AcceptSizeChange(hwnd, placed.before, placed.observed, origin);

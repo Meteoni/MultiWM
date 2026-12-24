@@ -256,7 +256,7 @@ struct SnapshotBody {
   uint32_t reserved0;
   WorkspaceHint workspaces[kMaxWorkspaces];
   // Every known window, including owners on other desktops. HWND values are
-  // 32-bit significant on Windows. Duplicate owners publish Unknown treatment.
+  // 32-bit significant on Windows.
   TrackedWindowHint trackedWindows[kMaxTrackedWindows];
   uint8_t rules[kRulesCapacity];  // See SerializeRules.
   RestoreWindowHint restoreWindows[kMaxRestoreWindows];  // The current desktop's first.

@@ -52,8 +52,8 @@ below are separate steps.
 - **Ownership and placement intent.** Each tracked entry publishes HWND, PID,
   owner desktop/monitor, tiled/floating treatment and valid measured borders.
   The reader distinguishes admission, restore, arrival and retained floating
-  treatment. Missing restore geometry never implies new admission. Duplicate
-  ownership and stale PID records give no hint.
+  treatment. Missing restore geometry never implies new admission. Stale
+  PID records give no hint.
 - **Matching migration insertion.** Real migration and admission use the same
   insertion methods. Hidden suspended migrants now reserve the configured
   destination position, including After focused. The publisher reuses one

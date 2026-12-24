@@ -717,7 +717,7 @@ using WorkspaceMap = std::unordered_map<
 // Access boundary for the workspace graph. WM thread only: every caller,
 // including the out-of-context WinEvent callbacks, the tray windows and the
 // companion publisher, runs there, so the repository needs no lock. It keeps its
-// workspace snapshots and reverse ownership index consistent.
+// workspace snapshots and window-to-owner index consistent.
 //
 // The repository hands out copies. Nothing you do to a loaded Workspace is
 // visible to anyone else until you Save() it.
@@ -736,63 +736,40 @@ class WorkspaceRepository {
   std::optional<TileLayout> PausedLayoutOf(const DesktopMonitorKey& key) const;
   // Stores a copy of `workspace` under `key`, replacing any previous one, and
   // updates the HWND -> owner index. Logs (but still saves) invariant violations.
+  // A window another workspace owns is left out: `workspace` is then a copy
+  // loaded before the window moved there. So a window has one owner at most, and
+  // moving one saves the workspace it leaves first.
   // A window that left its tile or floating place here loses the lease and
   // settling recovery tied to it (Placement::DiscardProofsOfDepartures), so
   // the code that moves it needn't end them.
   void Save(const DesktopMonitorKey& key, const Workspace& workspace);
-  // For each of `keys` with a saved workspace, in order: loads a copy, passes it
-  // to `change(key, workspace)`, and when that returns true saves the copy and
-  // then calls `afterSave(key)`. Each save happens before the next key is
-  // loaded, so `afterSave` may arrange or reload. `keys` must not be changed
-  // by the callbacks.
-  template <typename Change, typename AfterSave>
-  void UpdateEach(const std::vector<DesktopMonitorKey>& keys, Change&& change, AfterSave&& afterSave) {
-    for (const DesktopMonitorKey& key : keys) {
-      Workspace workspace;
-      if (!Load(key, &workspace) || !change(key, workspace)) continue;
-      Save(key, workspace);
-      afterSave(key);
-    }
-  }
+  // The workspace that owns `hwnd`, if any does.
+  std::optional<DesktopMonitorKey> OwnerOf(HWND hwnd) const;
+  // `hwnd`'s record, read in place without copying its workspace; nullptr when
+  // no workspace has one. Don't keep it across a Save.
+  const WindowRecord* RecordOf(HWND hwnd) const;
+  // Passes a copy of the workspace that owns `hwnd` to `change(workspace)` and
+  // saves it when that returns true. The owner's key when it was saved.
   template <typename Change>
-  void UpdateEach(const std::vector<DesktopMonitorKey>& keys, Change&& change) {
-    UpdateEach(keys, std::forward<Change>(change), [](const DesktopMonitorKey&) {});
+  std::optional<DesktopMonitorKey> UpdateOwner(HWND hwnd, Change&& change) {
+    std::optional<DesktopMonitorKey> owner = OwnerOf(hwnd);
+    Workspace workspace;
+    if (!owner || !Load(*owner, &workspace) || !change(workspace)) return std::nullopt;
+    Save(*owner, workspace);
+    return owner;
   }
   // True when any workspace has a record for `hwnd`, in any state.
   bool IsTracked(HWND hwnd) const;
-  // True when some owning workspace has `hwnd` in its tiled layout.
+  // True when `hwnd` is in its workspace's tiled layout.
   bool IsTiled(HWND hwnd) const;
-  // True when some owning workspace holds `hwnd` suspended because it is maximized.
+  // True when `hwnd` is suspended because it is maximized.
   bool IsSuspendedMaximized(HWND hwnd) const;
-  // The owning workspaces in which `hwnd` waits for a floating placement.
-  std::vector<DesktopMonitorKey> OwnersAwaitingFloatingPlacement(HWND hwnd) const;
-  // The owning workspaces whose record of `hwnd` `test` accepts, read in place:
-  // a caller updates only these instead of copying every owner to find out.
-  template <typename Test>
-  std::vector<DesktopMonitorKey> OwnersWhereRecord(HWND hwnd, Test&& test) const {
-    std::vector<DesktopMonitorKey> owners;
-    const auto ownersIt = ownersByWindow_.find(hwnd);
-    if (!hwnd || ownersIt == ownersByWindow_.end()) return owners;
-    for (const DesktopMonitorKey& key : ownersIt->second) {
-      const auto stateIt = states_.find(key);
-      if (stateIt == states_.end()) continue;
-      const WindowRecord* record = stateIt->second.Find(hwnd);
-      if (record && test(*record)) owners.push_back(key);
-    }
-    return owners;
-  }
-  // Workspaces with a record for `hwnd`. Normally zero or one; more than one
-  // means ownership needs repair (Reconcile::EnsureUniqueWindowOwnership).
-  std::vector<DesktopMonitorKey> OwnersOf(HWND hwnd) const;
   // Every HWND known to any workspace.
   std::vector<HWND> KnownWindows() const;
   // Connected monitors that have a saved workspace on `desktopId`.
   std::vector<HMONITOR> MonitorsOnDesktop(const GUID& desktopId) const;
   // Copies of every saved workspace, for diagnostics and global passes.
   std::vector<std::pair<DesktopMonitorKey, Workspace>> Snapshot() const;
-  // Copy of the HWND -> owners index, for diagnostics.
-  std::vector<std::pair<HWND, std::vector<DesktopMonitorKey>>>
-      OwnershipIndexSnapshot() const;
   // Increases with every Save(), whether or not the workspace changed. Lets
   // observers such as the companion snapshot skip work when nothing was saved.
   uint64_t Revision() const;
@@ -801,10 +778,9 @@ class WorkspaceRepository {
   WorkspaceMap states_;
   uint64_t revision_ = 0;
 
-  // Fast reverse ownership index used by WinEvent/reconciliation hot paths.
-  // The vector normally contains exactly one key (global uniqueness invariant),
-  // but retaining all keys preserves duplicate-owner repair semantics.
-  std::unordered_map<HWND, std::vector<DesktopMonitorKey>> ownersByWindow_;
+  // Which workspace has each window's record, for WinEvent and reconciliation
+  // hot paths. Only Save writes it, from the records it stores.
+  std::unordered_map<HWND, DesktopMonitorKey> ownerByWindow_;
 };
 
 }  // namespace Model

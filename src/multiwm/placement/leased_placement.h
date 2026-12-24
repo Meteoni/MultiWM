@@ -213,16 +213,12 @@ static std::optional<ConformanceLeaseKind> PlacementLeaseKind(const Workspace& w
 // Called by WorkspaceRepository::Save, after it saved `after` over `before`.
 // A window that left its place there (its tile, its floating place, or the
 // workspace) loses the proofs tied to that place: a lease of another kind than
-// its new place takes (rule 2), and, off a tile, its settling recovery. A
-// window that left this workspace but another still owns keeps them: that
-// owner's saves decide.
-static void DiscardProofsOfDepartures(
-    const Workspace& before, const Workspace& after, const WorkspaceRepository& repository) {
+// its new place takes (rule 2), and, off a tile, its settling recovery.
+static void DiscardProofsOfDepartures(const Workspace& before, const Workspace& after) {
   for (const auto& [hwnd, record] : before.Records()) {
     const std::optional<ConformanceLeaseKind> was = PlacementLeaseKind(before, hwnd);
     const std::optional<ConformanceLeaseKind> now = PlacementLeaseKind(after, hwnd);
     if (!was || was == now) continue;
-    if (!after.HasRecord(hwnd) && repository.IsTracked(hwnd)) continue;
     ConformanceLease lease;
     if (ReadConformanceLease(hwnd, &lease) != ConformanceLeaseReadResult::Missing && lease.kind != now) {
       CancelConformanceLease(hwnd, lease.generation);
