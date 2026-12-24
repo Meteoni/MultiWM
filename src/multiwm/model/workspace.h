@@ -87,12 +87,16 @@ struct DesktopMonitorKeyEqual {
   bool operator()(const DesktopMonitorKey& a, const DesktopMonitorKey& b) const { return a == b; }
 };
 
-// Where a suspended window returns to when restored.
-struct SuspendedSlot {
-  size_t index = 0;        // Logical position, counting other suspended windows too.
-  double weight = 1.0;     // Saved weight or Dwindle ratio for that slot.
-  bool hasWeight = false;  // False: use the layout's default weight on restore.
-  bool wasMaster = false;  // Master + Stack: it was the master window.
+// A place in a workspace's layout: a tiled window's, or the one a suspended
+// window returns to.
+struct LayoutSlot {
+  HWND window = nullptr;
+  // The saved preference that sizes it: its weight in a grid or stack, or its
+  // Dwindle split's ratio (the last slot's is dormant until another follows).
+  // The default in layouts without one, and for the first slot of Master +
+  // Stack, which the master ratio sizes.
+  double size = 1.0;
+  bool operator==(const LayoutSlot&) const = default;
 };
 
 // How a known window participates in its workspace. See the glossary in CONTRIBUTING.md.
@@ -101,7 +105,7 @@ enum class ManageState {
   // except in the Floating layout, whose members have none and float freely.
   Tiled,
   Floating,   // Known, but placed freely; never occupies a slot.
-  Suspended,  // Tiled member temporarily out of the layout; keeps a SuspendedSlot.
+  Suspended,  // Tiled member temporarily out of the layout; keeps its slot.
 };
 
 // Why a logically managed tiled window is temporarily absent from the active
@@ -213,11 +217,8 @@ struct WindowRecord {
   UINT floatingDpi = 96;
   bool hasFloatingRect = false;
 
-  // Only meaningful while state == Suspended. It preserves the tiled logical
-  // position/weight across non-participating physical states.
+  // Only meaningful while state == Suspended.
   SuspensionReason suspensionReason = SuspensionReason::None;
-  SuspendedSlot savedSlot{};
-  bool hasSavedSlot = false;
 };
 
 // Most recent event that added this window's demands to the layout: admission
@@ -281,25 +282,23 @@ class Workspace {
 
   // --- Reading state ---------------------------------------------------------
 
-  TileLayout Layout() const { return layout_; }
-  double MasterRatio() const { return masterRatio_; }
+  TileLayout Layout() const { return state_.layout; }
+  double MasterRatio() const { return state_.masterRatio; }
   // Tiled windows in layout order; index 0 is the master in Master + Stack.
-  const std::vector<HWND>& TiledWindows() const { return windows_; }
+  std::vector<HWND> TiledWindows() const;
+  // Every slot in order: the tiled windows', with the suspended windows' among them.
+  const std::vector<LayoutSlot>& Slots() const { return state_.slots; }
   // Every known window (tiled, floating and suspended), keyed by HWND.
   const std::unordered_map<HWND, WindowRecord>& Records() const { return records_; }
-  const std::vector<double>& StackWeights() const { return stackWeights_; }
-  const std::vector<double>& GridWeights() const { return gridWeights_; }
-  // One saved ratio per active Dwindle split. (A dormant ratio for the last slot
-  // is kept internally so it survives that window being suspended.)
-  std::vector<double> DwindleRatios() const {
-    if (dwindleRatios_.empty()) return {};
-    return {dwindleRatios_.begin(), dwindleRatios_.end() - 1};
-  }
+  // The tiled windows' saved sizes, by the layout that keeps them; empty in others.
+  std::vector<double> StackWeights() const;
+  std::vector<double> GridWeights() const;
+  std::vector<double> DwindleRatios() const;  // One per split: none for the last window.
   // The BSP layout's split tree: one leaf per tiled or maximized window. Empty
   // in other layouts.
-  const BspTree& Bsp() const { return bspTree_; }
+  const BspTree& Bsp() const { return state_.bsp; }
   void SetBspSplitDirection(size_t node, std::optional<Layout::Axis> direction);
-  size_t ActiveCount() const { return windows_.size(); }
+  size_t ActiveCount() const;
   // Unpinned windows counted against the auto-tiling limit: tiled plus maximized-suspended.
   // Always 0 in the Floating layout.
   size_t VisibleWindowCount() const;
@@ -308,7 +307,7 @@ class Workspace {
   Workspace EmptyWithInheritedLayoutSettings() const;
   size_t RecordCount() const { return records_.size(); }
   // True when no window is tiled (floating/suspended records may still exist).
-  bool NoTiledWindows() const { return windows_.empty(); }
+  bool NoTiledWindows() const { return ActiveCount() == 0; }
 
   bool HasRecord(HWND hwnd) const;
   // The record for `hwnd`, or nullptr. See the pointer-lifetime note above.
@@ -316,8 +315,7 @@ class Workspace {
   bool IsTiled(HWND hwnd) const;
   // Position in TiledWindows(), or kNotFound.
   size_t TiledIndex(HWND hwnd) const;
-  // Position counting suspended windows' saved slots too, or kNotFound
-  // (floating windows have no logical position).
+  // Position in Slots(), or kNotFound (floating windows have no slot).
   size_t LogicalIndex(HWND hwnd) const;
   HWND LastFocusedWindow() const { return lastFocusedWindow_; }
   // Most recently focused window still tiled. An arriving BSP window is
@@ -326,7 +324,7 @@ class Workspace {
   bool HasSuspended() const;
   // True when a window is tiled, or suspended (maximized, say) and keeping its
   // tile: the workspace is tiling.
-  bool HasLayoutMembers() const { return !windows_.empty() || HasSuspended(); }
+  bool HasLayoutMembers() const { return !state_.slots.empty(); }
   // True when every tiled window appears in `snapshot`.
   bool AllTiledVisible(const std::vector<HWND>& snapshot) const;
 
@@ -357,7 +355,7 @@ class Workspace {
   // --- Layout and order ------------------------------------------------------
 
   // Switches layout. Remembered geometry for the new layout family is reused,
-  // fitted to windows that left or arrived since (RefitRememberedWeights). No-op
+  // fitted to windows that left or arrived since (RestoreRememberedSizes). No-op
   // if already active, except that it always ends PausedLayout: choosing the
   // Floating layout for a paused workspace makes it plain Floating. Leaving the
   // Floating layout drops the floating placements its members wait for.
@@ -368,7 +366,7 @@ class Workspace {
   bool Pause();
   // The layout a paused workspace (see the Vocabulary in CONTRIBUTING.md) tiles
   // in again. Only ever set in the Floating layout.
-  std::optional<TileLayout> PausedLayout() const { return pausedLayout_; }
+  std::optional<TileLayout> PausedLayout() const { return state_.pausedLayout; }
   // Moves to the layout after the current one in `cycle` (wrapping; the first
   // entry if the current layout is not listed). False if `cycle` is empty or
   // would not change the layout.
@@ -392,8 +390,8 @@ class Workspace {
   // the largest leaves in turn, each taking the second half of the one it
   // splits, so the order can change. False in other layouts.
   bool RebuildBspTree();
-  // Moves a settling window to another tiled index, shifting suspended slots so
-  // every window keeps a unique position.
+  // Moves a settling window's slot to another tiled index. Dwindle's ratios stay
+  // with their positions.
   bool MoveSettlingWindowToIndex(HWND hwnd, size_t targetIndex);
   // Marks a settling window as settled in its slot.
   bool MarkSettled(HWND hwnd);
@@ -419,9 +417,9 @@ class Workspace {
   // Same windows in the same participation states. Compares identity (PID and
   // tiling generation), not just the HWND values, which Windows can reuse.
   bool HasSameWindowMembershipAs(const Workspace& other) const;
-  // Same membership plus identical order, weights, ratios and saved slots.
+  // Same membership and the same layout state.
   bool HasSameLayoutStateAs(const Workspace& other) const;
-  // Copies order, weights and ratios back from `source`, keeping this object's
+  // Copies the layout state back from `source`, keeping this object's
   // live observations (constraints, floating frames, placement results).
   // Returns false, changing nothing, unless membership matches exactly.
   // True means "restored", not necessarily "something changed".
@@ -457,14 +455,14 @@ class Workspace {
   // reason == None it is tiled at the end; Minimized/Maximized admits it as
   // Suspended with a slot at the end. False for Hidden or a known window.
   bool AdmitInitial(WindowRecord record, SuspensionReason reason);
-  // AdmitInitial that places the window (or its saved slot) right after `anchor`
+  // AdmitInitial that puts the window's slot right after `anchor`
   // when `anchor` is tiled; otherwise identical to AdmitInitial.
   bool AdmitInitialAfter(
       WindowRecord record, SuspensionReason reason, HWND anchor);
-  // Takes a tiled window out of the layout and saves its slot. On an already
+  // Takes a tiled window out of the layout; it keeps its slot. On an already
   // suspended window, updates the reason (true if it differed).
   bool Suspend(HWND hwnd, SuspensionReason reason);
-  // Returns a suspended window to its saved slot with its saved weight, and marks
+  // Returns a suspended window to its slot, and marks
   // it as settling again (except in the Floating layout) so arrangement may move
   // it if that slot no longer fits. In the Floating layout it waits for its
   // remembered floating frame instead (AwaitFloatingPlacement).
@@ -488,11 +486,6 @@ class Workspace {
   // Never a pin: pins stay with their workspace (Reconcile::MigrateManagedWindow
   // refuses them), and one would arrive tiled, breaking the invariants.
   void AdmitMigrated(WindowRecord record, HWND anchor = nullptr);
-  // Forgets `invalidWindows` and recreates records for tiled windows that lost
-  // theirs. Used by arrangement to repair a workspace before placing it.
-  void RepairForArrangement(
-      const std::vector<HWND>& invalidWindows,
-      const std::vector<WindowRecord>& missingActiveRecords);
 
   // --- Learning from user resizes (defined in layout/resize_learning.h) ------
   //
@@ -566,62 +559,37 @@ class Workspace {
   // Merge observations without replacing participation/admission bookkeeping.
   WindowRecord& UpsertRecord(WindowRecord record);
   WindowRecord* FindMutable(HWND hwnd);
-  // Brings the current layout's saved state in step with membership: one weight
-  // or ratio per slot, and the other layouts' state cleared. In BSP the split
-  // tree owns the order: leaves of departed windows go, arrivals get leaves
-  // (SyncBspTree), and the tiled order becomes the leaves' order. On a workspace
-  // that already meets the invariants (Validate) it changes nothing, so tiled
-  // indices callers hold across it stay valid.
-  void SyncLayoutState();
-  void RemoveActiveAt(size_t index, SuspendedSlot* saved = nullptr);
-  size_t ActiveIndexToLogicalIndex(size_t activeIndex) const;
-  size_t LogicalIndexToActiveIndex(size_t logicalIndex, HWND restoringHwnd) const;
-  void CloseLogicalGapAfterRemoval(size_t removedLogicalIndex, HWND exceptHwnd = nullptr);
-  // Opens a gap at `logicalIndex`: every suspended slot at or after it moves one
-  // position later, so an insertion there keeps all logical positions unique.
-  void OpenLogicalGapAt(size_t logicalIndex);
-  size_t LogicalWindowCount() const;
-  SuspendedSlot MakeAppendedSuspendedSlot() const;
-  // `followFocus`: BSP only, see InsertBspLeaf. Windows found while a
-  // workspace is first created don't follow focus, so they lay out evenly.
-  void AppendTiledWithDefaultWeight(HWND hwnd, bool followFocus = true);
-  // The weight a new slot at `weightIndex` of the current layout's weights
-  // starts with: the one an overflow-created workspace inherited for that
-  // position, else 1.0 (an even 0.5 split in Dwindle).
-  double NewSlotWeight(size_t weightIndex) const;
-  // The weights the current layout keeps (stack weights, grid weights or Dwindle
-  // ratios), or nullptr for Monocle and Floating, which keep none.
-  std::vector<double>* CurrentLayoutWeights();
-  const std::vector<double>* CurrentLayoutWeights() const;
-  // How many weights the current layout keeps for its tiled windows.
-  size_t ExpectedWeightCount() const;
-  void ResetSuspendedLayoutHints();
-  void CopyLayoutGeometryFrom(const Workspace& source);
-  void RememberCurrentLayoutGeometry();
-  void RestoreRememberedLayoutGeometry();
+  // Adds a slot for `hwnd` at `index`, with a new slot's size.
+  void InsertSlot(size_t index, HWND hwnd);
+  // Removes `hwnd`'s slot, if it has one.
+  void EraseSlot(HWND hwnd);
+  // Adds a tiled window's slot at the end. `followFocus`: BSP only, see
+  // InsertBspLeaf. Windows found while a workspace is first created don't
+  // follow focus, so they lay out evenly.
+  void AppendTiledSlot(HWND hwnd, bool followFocus = true);
+  // Puts `windows`, the tiled windows in another order, in the tiled slots. The
+  // slots keep their sizes and suspended windows theirs.
+  void SetTiledOrder(const std::vector<HWND>& windows);
+  // The size a new slot at `index` starts with: the one an overflow-created
+  // workspace inherited for that position, else the layout's default.
+  double NewSlotSize(size_t index) const;
+  double DefaultSlotSize() const { return state_.layout == TileLayout::Dwindle ? 0.5 : 1.0; }
+  // The first slot of Master + Stack has no size of its own (LayoutSlot::size):
+  // a window that becomes it gives up its share of the stack.
+  void ClearMasterSlotSize();
+  // The sizes the current layout uses, in tiled order: none for the window in
+  // the master area, and none at all in layouts without sizes. Dwindle's
+  // include the last window's dormant ratio.
+  std::vector<double> TiledSizes() const;
+  void SetTiledSizes(const std::vector<double>& sizes);
+  // The size of the slot of the tiled window at `tiledIndex`.
+  double& TiledSize(size_t tiledIndex);
+  void RememberLayoutSizes();
+  // Gives every slot the size its window had when the current layout family was
+  // last left, or a new slot's if it wasn't tiled then. New slots' sizes for all
+  // when the windows tiled then and now have none in common, or were reordered.
+  void RestoreRememberedSizes();
   void DebugValidateMutation(const wchar_t* operation) const;
-  // Dwindle dividers a window-size step pushed, with the ratio each had before
-  // (layout/resize_steps.h). Ratios belong to slots, so a push is identified by
-  // its split index and the window that was the split's first side; it lapses
-  // (the push is kept) once that window leaves the slot.
-  struct DwindlePush {
-    size_t split = 0;
-    HWND owner = nullptr;
-    uint64_t ownerGeneration = 0;
-    double ratio = 0.5;
-  };
-  bool IsDwindlePushCurrent(const DwindlePush& push) const;
-  // Saved Dwindle ratios and pushes, so a resize that ends up changing nothing
-  // can put back what accepting the shown layout changed.
-  struct DwindleState {
-    std::vector<double> ratios;
-    std::vector<DwindlePush> pushes;
-  };
-  DwindleState SaveDwindleState() const { return {dwindleRatios_, dwindlePushes_}; }
-  void RestoreDwindleState(DwindleState state) {
-    dwindleRatios_ = std::move(state.ratios);
-    dwindlePushes_ = std::move(state.pushes);
-  }
   bool AcceptShownDwindleLayout(const RECT& workArea, LONG gap);
   bool AcceptShownBspLayout(const RECT& workArea, LONG gap);
   bool ApplyTiledStep(const RECT& workArea, LONG gap, size_t index, bool grow, LONG stepPercent);
@@ -634,10 +602,10 @@ class Workspace {
   std::optional<TiledStepTarget> ChooseBspStepTarget(
       const RECT& workArea, LONG gap, size_t index, const std::vector<WindowConstraints>& constraints) const;
   bool ResetBspSplit(const RECT& workArea, LONG gap, size_t index);
-  // BSP: keeps the tree in step with the records, then orders the tiled windows
-  // as their leaves are (SyncLayoutState calls it). Tiled and maximized windows
+  // Keeps BSP's tree in step with the records, then orders the tiled windows as
+  // their leaves are: the tree owns their order. Tiled and maximized windows
   // have leaves; any other window loses its own. One without a leaf gets one
-  // by InsertBspLeaf.
+  // by InsertBspLeaf. Nothing in other layouts, or when nothing is out of step.
   void SyncBspTree();
   // BSP: puts the tiled windows in their leaves' order, changing nothing else.
   void OrderTiledByBspLeaves();
@@ -650,8 +618,6 @@ class Workspace {
   // tiled leaf. Otherwise splits the largest tiled leaf or becomes the root.
   // Nothing when the window already has a leaf.
   void InsertBspLeaf(HWND hwnd, bool followFocus, bool allowAlternateDirection = false);
-  // BSP: true for a tiled window's leaf, the only leaves the layout shows.
-  bool IsBspLeafTiled(HWND window) const;
   // BSP: true when `record` keeps a leaf: tiled or maximized.
   static bool KeepsBspLeaf(const WindowRecord& record);
   // BSP tree invariant violations, for Validate: in other layouts, a tree that
@@ -661,51 +627,52 @@ class Workspace {
   void KeepDwindleDivider(size_t split);
   void RelaxDwindlePushes(const RECT& workArea, LONG gap, size_t afterSplit, size_t keepIndex);
 
-  TileLayout layout_ = TileLayout::MasterStack;
-  std::optional<TileLayout> pausedLayout_;
-  std::vector<HWND> windows_;
+  // Dwindle dividers a window-size step pushed, with the ratio each had before
+  // (layout/resize_steps.h). Ratios belong to slots, so a push is identified by
+  // its split index and the window that was the split's first side; it lapses
+  // (the push is kept) once that window leaves the slot.
+  struct DwindlePush {
+    size_t split = 0;
+    HWND owner = nullptr;
+    uint64_t ownerGeneration = 0;
+    double ratio = 0.5;
+    bool operator==(const DwindlePush&) const = default;
+  };
+  bool IsDwindlePushCurrent(const DwindlePush& push) const;
+
+  // How the workspace lays its windows out: everything a user's layout change
+  // can alter, and so what rolling one back restores. Which windows are tiled
+  // or suspended is the records' (WindowRecord::state); each has one slot.
+  struct LayoutState {
+    TileLayout layout = TileLayout::MasterStack;
+    std::optional<TileLayout> pausedLayout;
+    double masterRatio = 0.5;
+    std::vector<LayoutSlot> slots;
+    std::vector<DwindlePush> dwindlePushes;
+    BspTree bsp;  // Empty in other layouts.
+    // Sizes by position that an overflow-created workspace inherited.
+    std::vector<double> inheritedSizes;
+
+    // The tiled slots of each layout family when it was last left. This makes
+    // Monocle, the Floating layout and ordinary layout cycling presentation-like:
+    // switching away and back restores the sizes (RestoreRememberedSizes).
+    std::vector<LayoutSlot> rememberedMasterStack;
+    std::vector<LayoutSlot> rememberedGrid;
+    std::vector<LayoutSlot> rememberedDwindle;
+    // BSP's tree and the tiled order it had, kept on the same terms: SyncBspTree
+    // removes the leaves of windows that left and splits the largest leaf for
+    // each that arrived.
+    std::vector<HWND> rememberedBspOrder;
+    BspTree rememberedBsp;
+
+    bool operator==(const LayoutState&) const = default;
+  };
+  // Where the current layout family's sizes are remembered, or nullptr for the
+  // layouts without sizes.
+  std::vector<LayoutSlot>* RememberedSizesForCurrentLayout();
+
+  LayoutState state_;
   std::unordered_map<HWND, WindowRecord> records_;
-  double masterRatio_ = 0.5;
-  // Positional defaults inherited by an overflow-created workspace, without HWNDs.
-  std::vector<double> inheritedSlotWeights_;
-  std::vector<double> stackWeights_;
-  std::vector<double> gridWeights_;
-  // User preferences; native minimums adjust rendered geometry only.
-  std::vector<double> dwindleRatios_;
-  std::vector<DwindlePush> dwindlePushes_;
-  BspTree bspTree_;
-
-  // Active slot geometry is remembered per layout family. This makes Monocle,
-  // the Floating layout and ordinary layout cycling presentation-like with
-  // respect to the previous tiling geometry: switching away and back restores
-  // the weights/ratios. Windows that closed or arrived meanwhile are fitted in
-  // (RefitRememberedWeights); a reordering makes the snapshot ineligible, since
-  // the slots no longer belong to the same windows.
-  struct RememberedGeometry {
-    std::vector<HWND> order;
-    std::vector<double> weights;
-    bool operator==(const RememberedGeometry&) const = default;
-  };
-  // Where the current layout family's geometry is remembered, or nullptr for
-  // Monocle and Floating.
-  RememberedGeometry* RememberedGeometryForCurrentLayout();
-  // `remembered`'s weights fitted to the tiled windows: a window that left
-  // loses its slot's weight, as suspending it would, and one that arrived gets
-  // a new slot's weight where it now is. None when they have no window in
-  // common, or the windows they share were reordered.
-  std::optional<std::vector<double>> RefitRememberedWeights(const RememberedGeometry& remembered) const;
-  RememberedGeometry rememberedMasterStack_;
-  RememberedGeometry rememberedGrid_;
-  RememberedGeometry rememberedDwindle_;
-  // BSP's tree, kept on the same terms: SyncBspTree removes the leaves of
-  // windows that left and splits the largest leaf for each that arrived.
-  struct RememberedBsp {
-    std::vector<HWND> order;
-    BspTree tree;
-    bool operator==(const RememberedBsp&) const = default;
-  };
-  RememberedBsp rememberedBsp_;
-
   HWND lastFocusedWindow_ = nullptr;
 };
 
@@ -793,7 +760,7 @@ using Model::DesktopMonitorKey;
 using Model::ManageState;
 using Model::PlacementObservation;
 using Model::PlacementResult;
-using Model::SuspendedSlot;
+using Model::LayoutSlot;
 using Model::SuspensionReason;
 using Model::WindowConstraints;
 using Model::WindowRecord;

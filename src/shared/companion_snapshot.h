@@ -104,7 +104,7 @@ struct InactiveWorkspaceHint {
 
 enum class WindowTreatment : uint32_t {
   Unknown,  // Missing/ambiguous ownership: never infer new admission from it.
-  Tiled,    // Includes suspended tiled members keeping a saved slot.
+  Tiled,    // Includes suspended tiled members, which keep their slot.
   Floating,
   Ignored,
 };

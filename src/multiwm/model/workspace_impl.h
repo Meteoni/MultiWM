@@ -42,26 +42,17 @@ bool Workspace::Validate(
     valid = false;
   };
 
-  std::unordered_set<HWND> active;
-  for (HWND hwnd : windows_) {
-    if (!hwnd) fail(L"null HWND in active tiled order");
-    if (!active.insert(hwnd).second) fail(L"duplicate HWND in active tiled order", hwnd);
-
-    auto recordIt = records_.find(hwnd);
-    if (recordIt == records_.end()) {
-      fail(L"active tiled HWND has no WindowRecord", hwnd);
-    } else if (recordIt->second.state != ManageState::Tiled) {
-      fail(L"active tiled HWND does not have Tiled state", hwnd);
-    }
+  std::unordered_set<HWND> slotWindows;
+  for (const LayoutSlot& slot : state_.slots) {
+    if (!slot.window) fail(L"null HWND in a layout slot");
+    if (!slotWindows.insert(slot.window).second) fail(L"two layout slots for one HWND", slot.window);
+    const WindowRecord* record = Find(slot.window);
+    if (!record) fail(L"layout slot has no WindowRecord", slot.window);
+    else if (record->state == ManageState::Floating) fail(L"Floating record has a layout slot", slot.window);
+    if (!std::isfinite(slot.size)) fail(L"slot size is not finite", slot.window);
   }
 
-  size_t suspendedCount = 0;
-  std::unordered_set<size_t> suspendedLogicalSlots;
-  for (const auto& kv : records_) {
-    HWND hwnd = kv.first;
-    const WindowRecord& record = kv.second;
-    const bool isActive = active.find(hwnd) != active.end();
-
+  for (const auto& [hwnd, record] : records_) {
     if (record.hwnd && record.hwnd != hwnd) {
       fail(L"WindowRecord hwnd field disagrees with record-map key", hwnd);
     }
@@ -73,78 +64,27 @@ bool Workspace::Validate(
     if (record.alwaysFloating && record.state != ManageState::Floating) {
       fail(L"Always-floating record is not Floating", hwnd);
     }
-
-    switch (record.state) {
-      case ManageState::Tiled:
-        if (!isActive) fail(L"Tiled record is absent from active tiled order", hwnd);
-        if (record.hasSavedSlot) fail(L"Tiled record retains a suspended slot", hwnd);
-        break;
-
-      case ManageState::Suspended:
-        ++suspendedCount;
-        if (isActive) fail(L"Suspended record appears in active tiled order", hwnd);
-        if (!record.hasSavedSlot) {
-          fail(L"Suspended record has no saved logical slot", hwnd);
-        } else if (!suspendedLogicalSlots.insert(record.savedSlot.index).second) {
-          fail(L"two suspended records share the same logical slot", hwnd);
-        }
-        break;
-
-      case ManageState::Floating:
-        if (isActive) fail(L"non-tiled record appears in active tiled order", hwnd);
-        if (record.hasSavedSlot) fail(L"non-suspended record retains a saved slot", hwnd);
-        break;
+    if (record.state != ManageState::Floating && !slotWindows.count(hwnd)) {
+      fail(L"Tiled or Suspended record has no layout slot", hwnd);
     }
   }
 
-  const size_t logicalCount = windows_.size() + suspendedCount;
-  for (const auto& kv : records_) {
-    const WindowRecord& record = kv.second;
-    if (record.state == ManageState::Suspended && record.hasSavedSlot &&
-        record.savedSlot.index >= logicalCount) {
-      fail(L"suspended logical slot is outside workspace logical order", kv.first);
-    }
-  }
-
-  if (!std::isfinite(masterRatio_) || masterRatio_ < 0.1 || masterRatio_ > 0.9) {
+  if (!std::isfinite(state_.masterRatio) || state_.masterRatio < 0.1 || state_.masterRatio > 0.9) {
     fail(L"master ratio is outside the supported range");
   }
-  if (pausedLayout_ &&
-      (layout_ != TileLayout::Floating || *pausedLayout_ == TileLayout::Floating)) {
+  if (state_.pausedLayout &&
+      (state_.layout != TileLayout::Floating || *state_.pausedLayout == TileLayout::Floating)) {
     fail(L"a paused layout outside the Floating layout");
   }
 
-  if (IsGridLayout(layout_)) {
-    if (gridWeights_.size() != windows_.size()) {
-      fail(L"grid weight count does not match active tiled count");
+  const bool masterStack = IsMasterStackLayout(state_.layout);
+  for (size_t i = 0; i < state_.slots.size(); ++i) {
+    const double size = state_.slots[i].size;
+    if (state_.layout == TileLayout::Dwindle) {
+      if (size < 0.1 || size > 0.9) fail(L"Dwindle ratio is outside the supported range", state_.slots[i].window);
+    } else if ((masterStack ? i == 0 : !IsGridLayout(state_.layout)) && size != DefaultSlotSize()) {
+      fail(L"a slot the layout doesn't size keeps a size", state_.slots[i].window);
     }
-    if (!stackWeights_.empty()) fail(L"grid layout retains stack weights");
-    if (!dwindleRatios_.empty()) fail(L"grid layout retains Dwindle ratios");
-  } else if (IsMasterStackLayout(layout_)) {
-    const size_t expected = windows_.empty() ? 0 : windows_.size() - 1;
-    if (stackWeights_.size() != expected) {
-      fail(L"stack weight count does not match non-master tiled count");
-    }
-    if (!gridWeights_.empty()) fail(L"master/stack layout retains grid weights");
-    if (!dwindleRatios_.empty()) fail(L"master/stack layout retains Dwindle ratios");
-  } else if (layout_ == TileLayout::Dwindle) {
-    const size_t expected = windows_.size();
-    if (dwindleRatios_.size() != expected) {
-      fail(L"Dwindle outgoing ratio count does not match active slot count");
-    }
-    for (double ratio : dwindleRatios_) {
-      if (!std::isfinite(ratio) || ratio < 0.1 || ratio > 0.9) {
-        fail(L"Dwindle ratio is outside the supported range");
-        break;
-      }
-    }
-    if (!stackWeights_.empty() || !gridWeights_.empty()) {
-      fail(L"Dwindle layout retains unrelated layout weights");
-    }
-  } else if (!stackWeights_.empty() || !gridWeights_.empty() ||
-             !dwindleRatios_.empty()) {
-    fail(layout_ == TileLayout::Bsp ? L"BSP layout retains unrelated layout weights"
-                                    : L"weightless layout retains layout weights");
   }
   for (const wchar_t* problem : BspTreeProblems()) fail(problem);
 
@@ -257,27 +197,36 @@ bool Workspace::SetPinned(HWND hwnd, bool pinned) {
 
 bool Workspace::IsTiled(HWND hwnd) const {
   const WindowRecord* record = Find(hwnd);
-  return record && record->state == ManageState::Tiled &&
-         std::find(windows_.begin(), windows_.end(), hwnd) != windows_.end();
+  return record && record->state == ManageState::Tiled;
+}
+
+std::vector<HWND> Workspace::TiledWindows() const {
+  std::vector<HWND> tiled;
+  tiled.reserve(state_.slots.size());
+  for (const LayoutSlot& slot : state_.slots) {
+    if (IsTiled(slot.window)) tiled.push_back(slot.window);
+  }
+  return tiled;
+}
+
+size_t Workspace::ActiveCount() const {
+  return static_cast<size_t>(std::ranges::count_if(
+      state_.slots, [this](const LayoutSlot& slot) { return IsTiled(slot.window); }));
 }
 
 size_t Workspace::TiledIndex(HWND hwnd) const {
-  auto it = std::find(windows_.begin(), windows_.end(), hwnd);
-  return it == windows_.end() ? kNotFound
-                              : static_cast<size_t>(it - windows_.begin());
+  if (!IsTiled(hwnd)) return kNotFound;
+  size_t index = 0;
+  for (const LayoutSlot& slot : state_.slots) {
+    if (slot.window == hwnd) return index;
+    if (IsTiled(slot.window)) ++index;
+  }
+  return kNotFound;
 }
 
 size_t Workspace::LogicalIndex(HWND hwnd) const {
-  const WindowRecord* record = Find(hwnd);
-  if (!record) return kNotFound;
-  if (record->state == ManageState::Suspended && record->hasSavedSlot) {
-    return record->savedSlot.index;
-  }
-  if (record->state == ManageState::Tiled) {
-    const size_t activeIndex = TiledIndex(hwnd);
-    if (activeIndex != kNotFound) {
-      return ActiveIndexToLogicalIndex(activeIndex);
-    }
+  for (size_t i = 0; i < state_.slots.size(); ++i) {
+    if (state_.slots[i].window == hwnd) return i;
   }
   return kNotFound;
 }
@@ -285,7 +234,7 @@ size_t Workspace::LogicalIndex(HWND hwnd) const {
 HWND Workspace::LastFocusedTiledWindow(HWND excluded) const {
   HWND focused = nullptr;
   uint64_t latestSequence = 0;
-  for (HWND hwnd : windows_) {
+  for (HWND hwnd : TiledWindows()) {
     if (hwnd == excluded) continue;
     const WindowRecord* record = Find(hwnd);
     if (record && record->state == ManageState::Tiled && record->lastFocusSequence > latestSequence) {
@@ -352,12 +301,10 @@ bool Workspace::HasSuspended() const {
 }
 
 bool Workspace::AllTiledVisible(const std::vector<HWND>& snapshot) const {
-  return std::all_of(
-      windows_.begin(), windows_.end(),
-      [&](HWND hwnd) { return ContainsWindow(snapshot, hwnd); });
+  return std::ranges::all_of(TiledWindows(), [&](HWND hwnd) { return ContainsWindow(snapshot, hwnd); });
 }
 
-// Refresh observation-owned fields only. Participation, saved slots, admission
+// Refresh observation-owned fields only. Participation, admission
 // bookkeeping and previous placement outcomes belong to the model, not the probe.
 // Keep a valid cached constraint report and remembered floating frame when an
 // incoming observation cannot replace them.
@@ -392,32 +339,23 @@ bool Workspace::ActivateTiled(HWND hwnd) {
   WindowRecord* record = FindMutable(hwnd);
   if (!record || record->pinned || record->alwaysFloating) return false;
 
-  const ManageState previousState = record->state;
   bool changed = false;
   if (record->pendingFloatingPlacement) {
     record->pendingFloatingPlacement.reset();
     changed = true;
   }
-  if (record->state != ManageState::Tiled || record->hasSavedSlot ||
-      record->suspensionReason != SuspensionReason::None) {
-    record->state = ManageState::Tiled;
-    record->suspensionReason = SuspensionReason::None;
-    record->savedSlot = {};
-    record->hasSavedSlot = false;
-    if (previousState == ManageState::Floating) {
-      record->tilingGeneration = NextTilingGeneration();
-      record->settling = true;
-      // Explicitly re-tiling a floating window is a new placement attempt, but
-      // the app's last valid native minimum remains authoritative. If it changed
-      // while floating, a corrected placement will trigger a bounded re-probe.
-    } else if (!record->tilingGeneration) {
+  if (record->state != ManageState::Tiled || LogicalIndex(hwnd) == kNotFound) {
+    // Explicitly re-tiling a floating window is a new placement attempt, but
+    // the app's last valid native minimum remains authoritative. If it changed
+    // while floating, a corrected placement will trigger a bounded re-probe.
+    if (record->state == ManageState::Floating || !record->tilingGeneration) {
       record->tilingGeneration = NextTilingGeneration();
     }
-    changed = true;
-  }
-  if (!ContainsWindow(windows_, hwnd)) {
-    AppendTiledWithDefaultWeight(hwnd);
+    record->state = ManageState::Tiled;
+    record->suspensionReason = SuspensionReason::None;
     record->settling = true;
+    EraseSlot(hwnd);  // A suspended window returns at the end, not to its slot.
+    AppendTiledSlot(hwnd);
     changed = true;
   }
   if (changed) DebugValidateMutation(L"Workspace::ActivateTiled");
@@ -433,8 +371,6 @@ bool Workspace::AdmitFloating(WindowRecord record) {
   record.tilingGeneration = 0;
   record.settling = false;
   record.suspensionReason = SuspensionReason::None;
-  record.savedSlot = {};
-  record.hasSavedSlot = false;
   records_.emplace(hwnd, std::move(record));
   DebugValidateMutation(L"Workspace::AdmitFloating");
   return true;
@@ -454,7 +390,6 @@ bool Workspace::AdmitTiled(WindowRecord record) {
 }
 
 // Fresh Automatic admission can insert relative to the retained managed focus.
-// Shift suspended logical slots first so every member keeps a unique position.
 bool Workspace::AdmitTiledAfter(WindowRecord record, HWND anchor) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::AdmitTiledAfter");
   const HWND hwnd = record.hwnd;
@@ -462,47 +397,16 @@ bool Workspace::AdmitTiledAfter(WindowRecord record, HWND anchor) {
     return AdmitTiled(std::move(record));
   }
 
-  const size_t anchorActiveIndex = TiledIndex(anchor);
-  if (anchorActiveIndex == kNotFound) {
-    return AdmitTiled(std::move(record));
-  }
-
-  const size_t insertionLogicalIndex =
-      ActiveIndexToLogicalIndex(anchorActiveIndex) + 1;
-  OpenLogicalGapAt(insertionLogicalIndex);
-
-  SyncLayoutState();
-  const size_t insertionActiveIndex =
-      std::min(anchorActiveIndex + 1, windows_.size());
-  windows_.insert(windows_.begin() + insertionActiveIndex, hwnd);
-
-  if (IsGridLayout(layout_)) {
-    gridWeights_.insert(
-        gridWeights_.begin() + std::min(insertionActiveIndex, gridWeights_.size()),
-        NewSlotWeight(insertionActiveIndex));
-  } else if (IsMasterStackLayout(layout_) &&
-             insertionActiveIndex > 0) {
-    const size_t stackIndex =
-        std::min(insertionActiveIndex - 1, stackWeights_.size());
-    stackWeights_.insert(stackWeights_.begin() + stackIndex, NewSlotWeight(stackIndex));
-  } else if (layout_ == TileLayout::Dwindle) {
-    const size_t ratioIndex =
-        std::min(insertionActiveIndex, dwindleRatios_.size());
-    dwindleRatios_.insert(dwindleRatios_.begin() + ratioIndex, NewSlotWeight(ratioIndex));
-  } else if (layout_ == TileLayout::Bsp) {
-    bspTree_.SplitLeaf(anchor, hwnd, true);
-  }
-
   record.state = ManageState::Tiled;
   record.settling = true;
   record.suspensionReason = SuspensionReason::None;
-  record.savedSlot = {};
-  record.hasSavedSlot = false;
   if (!record.tilingGeneration) {
     record.tilingGeneration = NextTilingGeneration();
   }
   records_.emplace(hwnd, std::move(record));
-  SyncLayoutState();
+  InsertSlot(LogicalIndex(anchor) + 1, hwnd);
+  state_.bsp.SplitLeaf(anchor, hwnd, true);
+  SyncBspTree();
   DebugValidateMutation(L"Workspace::AdmitTiledAfter");
   return true;
 }
@@ -557,152 +461,140 @@ bool Workspace::RememberFloatingGeometry(HWND hwnd, const RECT& frame, UINT dpi)
   return true;
 }
 
-// Logical slots, suspension, layout changes and rollback.
-void Workspace::SyncLayoutState() {
-  if (layout_ != TileLayout::Bsp) bspTree_.Clear();
-  if (IsMasterStackLayout(layout_)) {
-    const size_t stackCount = windows_.empty() ? 0 : windows_.size() - 1;
-    if (stackWeights_.size() != stackCount) stackWeights_ = Layout::DefaultWeights(stackCount);
-    gridWeights_.clear();
-    dwindleRatios_.clear();
-  } else if (IsGridLayout(layout_)) {
-    if (gridWeights_.size() != windows_.size()) gridWeights_ = Layout::DefaultWeights(windows_.size());
-    stackWeights_.clear();
-    dwindleRatios_.clear();
-  } else if (layout_ == TileLayout::Bsp) {
-    stackWeights_.clear();
-    gridWeights_.clear();
-    dwindleRatios_.clear();
-    SyncBspTree();
-  } else if (layout_ == TileLayout::Dwindle) {
-    // Keep one outgoing ratio per active slot, including a dormant ratio on the
-    // final slot. The dormant value is what lets the predecessor's divider survive
-    // when its successor is suspended, then become active again on restoration.
-    dwindleRatios_.resize(windows_.size(), 0.5);
-    stackWeights_.clear();
-    gridWeights_.clear();
-  } else {
-    stackWeights_.clear();
-    gridWeights_.clear();
-    dwindleRatios_.clear();
+// Slots, suspension, layout changes and rollback.
+void Workspace::InsertSlot(size_t index, HWND hwnd) {
+  state_.slots.insert(state_.slots.begin() + index, {hwnd, NewSlotSize(index)});
+}
+
+void Workspace::EraseSlot(HWND hwnd) {
+  std::erase_if(state_.slots, [&](const LayoutSlot& slot) { return slot.window == hwnd; });
+  ClearMasterSlotSize();
+}
+
+void Workspace::AppendTiledSlot(HWND hwnd, bool followFocus) {
+  InsertSlot(state_.slots.size(), hwnd);
+  if (state_.layout != TileLayout::Bsp) return;
+  InsertBspLeaf(hwnd, followFocus, true);  // A maximized window keeps the leaf it has.
+  OrderTiledByBspLeaves();
+}
+
+void Workspace::SetTiledOrder(const std::vector<HWND>& windows) {
+  size_t next = 0;
+  for (LayoutSlot& slot : state_.slots) {
+    if (IsTiled(slot.window)) slot.window = windows[next++];
   }
 }
 
-void Workspace::RemoveActiveAt(size_t index, SuspendedSlot* saved) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::RemoveActiveAt");
-  if (index >= windows_.size()) return;
-
-  SuspendedSlot slot{};
-  slot.index = index;
-  if (IsGridLayout(layout_)) {
-    if (index < gridWeights_.size()) {
-      slot.weight = gridWeights_[index];
-      slot.hasWeight = true;
-      gridWeights_.erase(gridWeights_.begin() + index);
-    }
-  } else if (IsMasterStackLayout(layout_)) {
-    if (index == 0) {
-      slot.wasMaster = true;
-      if (!stackWeights_.empty()) {
-        slot.weight = stackWeights_.front();
-        slot.hasWeight = true;
-        stackWeights_.erase(stackWeights_.begin());
-      }
-    } else if (index - 1 < stackWeights_.size()) {
-      slot.weight = stackWeights_[index - 1];
-      slot.hasWeight = true;
-      stackWeights_.erase(stackWeights_.begin() + (index - 1));
-    }
-  } else if (layout_ == TileLayout::Dwindle && !dwindleRatios_.empty()) {
-    // Save the suspended logical slot's outgoing ratio. Because SyncLayoutState
-    // retains the final dormant ratio, removing the last active member does not
-    // accidentally consume the divider owned by its predecessor.
-    const size_t ratioIndex = index;
-    slot.weight = dwindleRatios_[ratioIndex];
-    slot.hasWeight = true;
-    dwindleRatios_.erase(dwindleRatios_.begin() + ratioIndex);
-  }
-
-  windows_.erase(windows_.begin() + index);
-  if (saved) *saved = slot;
-  SyncLayoutState();
+void Workspace::ClearMasterSlotSize() {
+  if (IsMasterStackLayout(state_.layout) && !state_.slots.empty()) state_.slots.front().size = DefaultSlotSize();
 }
 
-bool Workspace::IsBspLeafTiled(HWND window) const {
-  return ContainsWindow(windows_, window);
+double Workspace::NewSlotSize(size_t index) const {
+  const bool masterStack = IsMasterStackLayout(state_.layout);
+  if (masterStack && index == 0) return DefaultSlotSize();
+  const size_t position = masterStack ? index - 1 : index;
+  return position < state_.inheritedSizes.size() ? state_.inheritedSizes[position] : DefaultSlotSize();
+}
+
+std::vector<double> Workspace::TiledSizes() const {
+  std::vector<double> sizes;
+  if (!IsGridLayout(state_.layout) && !IsMasterStackLayout(state_.layout) && state_.layout != TileLayout::Dwindle) {
+    return sizes;
+  }
+  for (const LayoutSlot& slot : state_.slots) {
+    if (IsTiled(slot.window)) sizes.push_back(slot.size);
+  }
+  if (IsMasterStackLayout(state_.layout) && !sizes.empty()) sizes.erase(sizes.begin());
+  return sizes;
+}
+
+void Workspace::SetTiledSizes(const std::vector<double>& sizes) {
+  const size_t first = IsMasterStackLayout(state_.layout) ? 1 : 0;
+  for (size_t i = 0; i < sizes.size(); ++i) TiledSize(first + i) = sizes[i];
+}
+
+double& Workspace::TiledSize(size_t tiledIndex) {
+  auto slot = state_.slots.begin();
+  while (!IsTiled(slot->window) || tiledIndex-- > 0) ++slot;
+  return slot->size;
+}
+
+std::vector<double> Workspace::StackWeights() const {
+  return IsMasterStackLayout(state_.layout) ? TiledSizes() : std::vector<double>{};
+}
+
+std::vector<double> Workspace::GridWeights() const {
+  return IsGridLayout(state_.layout) ? TiledSizes() : std::vector<double>{};
+}
+
+std::vector<double> Workspace::DwindleRatios() const {
+  std::vector<double> ratios;
+  if (state_.layout == TileLayout::Dwindle) ratios = TiledSizes();
+  if (!ratios.empty()) ratios.pop_back();
+  return ratios;
 }
 
 bool Workspace::KeepsBspLeaf(const WindowRecord& record) {
-  // A tiled record outside windows_ is on its way to suspension, and is
-  // settled once its suspension reason is known.
   return record.state == ManageState::Tiled ||
-         (record.state == ManageState::Suspended && record.hasSavedSlot &&
-          record.suspensionReason == SuspensionReason::Maximized);
+         (record.state == ManageState::Suspended && record.suspensionReason == SuspensionReason::Maximized);
 }
 
 void Workspace::InsertBspLeaf(HWND hwnd, bool followFocus, bool allowAlternateDirection) {
-  if (bspTree_.Contains(hwnd)) return;
+  if (state_.bsp.Contains(hwnd)) return;
   // The model's one settings read: After focused is BSP's arrival rule itself,
   // for every admission path (AdmitTiled, Restore), not a caller's choice.
   if (followFocus && g_settings.automaticNewWindowPosition == AutomaticNewWindowPosition::AfterFocused) {
     const HWND anchor = LastFocusedTiledWindow(hwnd);
-    if (anchor && bspTree_.SplitLeaf(anchor, hwnd, allowAlternateDirection)) return;
+    if (anchor && state_.bsp.SplitLeaf(anchor, hwnd, allowAlternateDirection)) return;
   }
-  const HWND largest = bspTree_.LargestLeaf([this](HWND window) { return IsBspLeafTiled(window); });
-  if (largest && bspTree_.SplitLeaf(largest, hwnd, allowAlternateDirection)) return;
+  const HWND largest = state_.bsp.LargestLeaf([this](HWND window) { return IsTiled(window); });
+  if (largest && state_.bsp.SplitLeaf(largest, hwnd, allowAlternateDirection)) return;
   // Nothing tiled to split: beside a maximized window, or alone.
-  const std::vector<HWND> leaves = bspTree_.Leaves();
-  if (leaves.empty()) bspTree_.AddRoot(hwnd);
-  else bspTree_.SplitLeaf(leaves.front(), hwnd, allowAlternateDirection);
+  const std::vector<HWND> leaves = state_.bsp.Leaves();
+  if (leaves.empty()) state_.bsp.AddRoot(hwnd);
+  else state_.bsp.SplitLeaf(leaves.front(), hwnd, allowAlternateDirection);
 }
 
 void Workspace::SyncBspTree() {
-  for (HWND leaf : bspTree_.Leaves()) {
+  if (state_.layout != TileLayout::Bsp) return;
+  for (HWND leaf : state_.bsp.Leaves()) {
     const WindowRecord* record = Find(leaf);
-    if (!record || !KeepsBspLeaf(*record)) bspTree_.Remove(leaf);  // Its sibling takes its space.
+    if (!record || !KeepsBspLeaf(*record)) state_.bsp.Remove(leaf);  // Its sibling takes its space.
   }
-  // Windows that got here without an arrival (a repair, Tile Workspace's
-  // rebuild, a layout switch back to a remembered tree) fill the largest leaves
-  // in turn, which lays a fresh tree out evenly. A switch to a fresh tree has
-  // given them leaves already (LayOutFreshBspTreeInOrder).
-  for (HWND hwnd : windows_) InsertBspLeaf(hwnd, false);
-  std::vector<std::pair<size_t, HWND>> maximized;
-  for (const auto& [hwnd, record] : records_) {
-    if (record.state == ManageState::Suspended && KeepsBspLeaf(record) && !bspTree_.Contains(hwnd)) {
-      maximized.emplace_back(record.savedSlot.index, hwnd);
-    }
+  // Windows that got here without an arrival (a layout switch back to a
+  // remembered tree, a rebuilt one) fill the largest leaves in turn, which lays
+  // a fresh tree out evenly. A switch to a fresh tree has given them leaves
+  // already (LayOutFreshBspTreeInOrder).
+  for (HWND hwnd : TiledWindows()) InsertBspLeaf(hwnd, false);
+  for (const LayoutSlot& slot : state_.slots) {
+    if (KeepsBspLeaf(*Find(slot.window))) InsertBspLeaf(slot.window, false);  // The maximized windows.
   }
-  std::sort(maximized.begin(), maximized.end());
-  for (const auto& entry : maximized) InsertBspLeaf(entry.second, false);
   OrderTiledByBspLeaves();
 }
 
 void Workspace::LayOutFreshBspTreeInOrder() {
-  if (!bspTree_.Empty()) return;
-  for (HWND hwnd : windows_) InsertBspLeaf(hwnd, false);
-  bspTree_.AssignLeaves(windows_);
+  if (!state_.bsp.Empty()) return;
+  const std::vector<HWND> tiled = TiledWindows();
+  for (HWND hwnd : tiled) InsertBspLeaf(hwnd, false);
+  state_.bsp.AssignLeaves(tiled);
 }
 
 void Workspace::OrderTiledByBspLeaves() {
   std::vector<HWND> ordered;
-  ordered.reserve(windows_.size());
-  for (HWND leaf : bspTree_.Leaves()) {
-    if (IsBspLeafTiled(leaf)) ordered.push_back(leaf);
+  for (HWND leaf : state_.bsp.Leaves()) {
+    if (IsTiled(leaf)) ordered.push_back(leaf);
   }
-  // Every tiled window has a leaf by now; if one somehow doesn't, keep the
-  // order rather than drop it. An order that already matches is left alone,
-  // so callers' positions in it stay valid.
-  if (ordered.size() == windows_.size() && ordered != windows_) windows_ = std::move(ordered);
+  SetTiledOrder(ordered);
 }
 
 std::vector<const wchar_t*> Workspace::BspTreeProblems() const {
   std::vector<const wchar_t*> problems;
-  if (layout_ != TileLayout::Bsp) {
-    if (!bspTree_.Empty()) problems.push_back(L"non-BSP layout retains a BSP tree");
+  if (state_.layout != TileLayout::Bsp) {
+    if (!state_.bsp.Empty()) problems.push_back(L"non-BSP layout retains a BSP tree");
     return problems;
   }
-  const std::vector<BspNode>& nodes = bspTree_.Nodes();
-  if (!nodes.empty() && bspTree_.SubtreeEnd(0) != nodes.size()) problems.push_back(L"BSP tree is malformed");
+  const std::vector<BspNode>& nodes = state_.bsp.Nodes();
+  if (!nodes.empty() && state_.bsp.SubtreeEnd(0) != nodes.size()) problems.push_back(L"BSP tree is malformed");
   std::unordered_set<HWND> leaves;
   std::vector<HWND> tiledLeaves;
   for (const BspNode& node : nodes) {
@@ -715,9 +607,9 @@ std::vector<const wchar_t*> Workspace::BspTreeProblems() const {
     if (!leaves.insert(node.window).second) problems.push_back(L"BSP tree has two leaves for one window");
     const WindowRecord* record = Find(node.window);
     if (!record || !KeepsBspLeaf(*record)) problems.push_back(L"BSP leaf is neither tiled nor maximized");
-    if (IsBspLeafTiled(node.window)) tiledLeaves.push_back(node.window);
+    if (IsTiled(node.window)) tiledLeaves.push_back(node.window);
   }
-  if (tiledLeaves != windows_) problems.push_back(L"BSP leaves disagree with the tiled order");
+  if (tiledLeaves != TiledWindows()) problems.push_back(L"BSP leaves disagree with the tiled order");
   for (const auto& [hwnd, record] : records_) {
     if (KeepsBspLeaf(record) && !leaves.count(hwnd)) {
       problems.push_back(L"tiled or maximized BSP window has no leaf");
@@ -727,129 +619,44 @@ std::vector<const wchar_t*> Workspace::BspTreeProblems() const {
   return problems;
 }
 
-size_t Workspace::ActiveIndexToLogicalIndex(size_t activeIndex) const {
-  std::vector<size_t> suspendedIndices;
-  for (const auto& kv : records_) {
-    const WindowRecord& record = kv.second;
-    if (record.state == ManageState::Suspended && record.hasSavedSlot) {
-      suspendedIndices.push_back(record.savedSlot.index);
-    }
-  }
-  std::sort(suspendedIndices.begin(), suspendedIndices.end());
-
-  size_t logicalIndex = activeIndex;
-  for (size_t suspendedIndex : suspendedIndices) {
-    if (suspendedIndex <= logicalIndex) ++logicalIndex;
-    else break;
-  }
-  return logicalIndex;
-}
-
-size_t Workspace::LogicalIndexToActiveIndex(
-    size_t logicalIndex, HWND restoringHwnd) const {
-  size_t suspendedBefore = 0;
-  for (const auto& kv : records_) {
-    const WindowRecord& record = kv.second;
-    if (kv.first != restoringHwnd &&
-        record.state == ManageState::Suspended &&
-        record.hasSavedSlot &&
-        record.savedSlot.index < logicalIndex) {
-      ++suspendedBefore;
-    }
-  }
-  return logicalIndex >= suspendedBefore ? logicalIndex - suspendedBefore : 0;
-}
-
-void Workspace::CloseLogicalGapAfterRemoval(
-    size_t removedLogicalIndex, HWND exceptHwnd) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::CloseLogicalGapAfterRemoval");
-  for (auto& kv : records_) {
-    WindowRecord& record = kv.second;
-    if (kv.first != exceptHwnd &&
-        record.state == ManageState::Suspended &&
-        record.hasSavedSlot &&
-        record.savedSlot.index > removedLogicalIndex) {
-      --record.savedSlot.index;
-    }
-  }
-}
-
-void Workspace::OpenLogicalGapAt(size_t logicalIndex) {
-  for (auto& kv : records_) {
-    WindowRecord& existing = kv.second;
-    if (existing.state == ManageState::Suspended && existing.hasSavedSlot &&
-        existing.savedSlot.index >= logicalIndex) {
-      ++existing.savedSlot.index;
-    }
-  }
-}
-
 bool Workspace::Suspend(HWND hwnd, SuspensionReason reason) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Suspend");
-  WindowRecord* existing = FindMutable(hwnd);
-  if (existing && existing->state == ManageState::Suspended) {
-    if (existing->suspensionReason == reason) return false;
-    if (reason == SuspensionReason::Maximized &&
-        (existing->suspensionReason == SuspensionReason::Minimized ||
-         existing->suspensionReason == SuspensionReason::Hidden)) {
-      existing->tilingGeneration = NextTilingGeneration();
-    }
-    existing->suspensionReason = reason;
-    SyncLayoutState();  // BSP: a window minimized from maximized gives up its leaf.
-    DebugValidateMutation(L"Workspace::Suspend(reason update)");
-    return true;
-  }
-
-  auto it = std::find(windows_.begin(), windows_.end(), hwnd);
-  if (it == windows_.end()) return false;
-
   WindowRecord* record = FindMutable(hwnd);
-  if (!record) return false;
-  SuspendedSlot slot{};
-  const size_t activeIndex = static_cast<size_t>(it - windows_.begin());
-  const size_t logicalIndex = ActiveIndexToLogicalIndex(activeIndex);
-  RemoveActiveAt(activeIndex, &slot);
-  slot.index = logicalIndex;
-
+  if (!record || record->state == ManageState::Floating) return false;
+  if (record->state == ManageState::Suspended) {
+    if (record->suspensionReason == reason) return false;
+    if (reason == SuspensionReason::Maximized &&
+        (record->suspensionReason == SuspensionReason::Minimized ||
+         record->suspensionReason == SuspensionReason::Hidden)) {
+      record->tilingGeneration = NextTilingGeneration();
+    }
+  }
   record->state = ManageState::Suspended;
-  bspTree_.ClearPendingDirection(hwnd);
   record->suspensionReason = reason;
-  record->savedSlot = slot;
-  record->hasSavedSlot = true;
-  SyncLayoutState();  // BSP: only a maximized window keeps its leaf.
+  state_.bsp.ClearPendingDirection(hwnd);
+  SyncBspTree();  // Only a maximized window keeps its leaf.
   DebugValidateMutation(L"Workspace::Suspend");
   return true;
 }
 
-size_t Workspace::LogicalWindowCount() const {
-  size_t count = windows_.size();
-  for (const auto& kv : records_) {
-    if (kv.second.state == ManageState::Suspended && kv.second.hasSavedSlot) ++count;
-  }
-  return count;
-}
-
 size_t Workspace::VisibleWindowCount() const {
-  if (layout_ == TileLayout::Floating) return 0;
-  size_t count = windows_.size();
-  for (const auto& member : records_) {
+  if (state_.layout == TileLayout::Floating) return 0;
+  return static_cast<size_t>(std::ranges::count_if(records_, [](const auto& member) {
     const WindowRecord& record = member.second;
-    if (!record.pinned && record.state == ManageState::Suspended && record.hasSavedSlot &&
-        record.suspensionReason == SuspensionReason::Maximized) ++count;
-  }
-  return count;
+    return record.state == ManageState::Tiled ||
+           (!record.pinned && record.state == ManageState::Suspended &&
+            record.suspensionReason == SuspensionReason::Maximized);
+  }));
 }
 
 Workspace Workspace::EmptyWithInheritedLayoutSettings() const {
   Workspace empty;
-  empty.layout_ = layout_;
-  empty.masterRatio_ = masterRatio_;
-  if (const std::vector<double>* weights = CurrentLayoutWeights()) {
-    empty.inheritedSlotWeights_ = *weights;
-  }
-  if (empty.inheritedSlotWeights_.size() < inheritedSlotWeights_.size()) {
-    empty.inheritedSlotWeights_.insert(empty.inheritedSlotWeights_.end(),
-        inheritedSlotWeights_.begin() + empty.inheritedSlotWeights_.size(), inheritedSlotWeights_.end());
+  empty.state_.layout = state_.layout;
+  empty.state_.masterRatio = state_.masterRatio;
+  std::vector<double>& sizes = empty.state_.inheritedSizes;
+  sizes = TiledSizes();
+  if (sizes.size() < state_.inheritedSizes.size()) {
+    sizes.insert(sizes.end(), state_.inheritedSizes.begin() + sizes.size(), state_.inheritedSizes.end());
   }
   return empty;
 }
@@ -866,17 +673,12 @@ bool Workspace::AdmitInitial(
   record.state = reason == SuspensionReason::None
                      ? ManageState::Tiled
                      : ManageState::Suspended;
+  record.suspensionReason = reason;
   record.settling = true;
-  if (reason == SuspensionReason::None) {
-    AppendTiledWithDefaultWeight(hwnd, false);
-  } else {
-    record.suspensionReason = reason;
-    record.savedSlot = MakeAppendedSuspendedSlot();
-    record.hasSavedSlot = true;
-  }
-
   records_.emplace(hwnd, std::move(record));
-  SyncLayoutState();
+  if (reason == SuspensionReason::None) AppendTiledSlot(hwnd, false);
+  else InsertSlot(state_.slots.size(), hwnd);
+  SyncBspTree();
   DebugValidateMutation(L"Workspace::AdmitInitial");
   return true;
 }
@@ -894,35 +696,15 @@ bool Workspace::AdmitInitialAfter(
     return AdmitInitial(std::move(record), reason);
   }
 
-  const size_t anchorActiveIndex = TiledIndex(anchor);
-  if (anchorActiveIndex == kNotFound) {
-    return AdmitInitial(std::move(record), reason);
-  }
-
-  const size_t insertionLogicalIndex =
-      ActiveIndexToLogicalIndex(anchorActiveIndex) + 1;
-  OpenLogicalGapAt(insertionLogicalIndex);
-
   if (!record.tilingGeneration) {
     record.tilingGeneration = NextTilingGeneration();
   }
   record.state = ManageState::Suspended;
   record.settling = true;
   record.suspensionReason = reason;
-  record.savedSlot.index = insertionLogicalIndex;
-  if (IsGridLayout(layout_) || IsMasterStackLayout(layout_)) {
-    record.savedSlot.weight = 1.0;
-    record.savedSlot.hasWeight = true;
-  } else if (layout_ == TileLayout::Dwindle) {
-    record.savedSlot.weight = 0.5;
-    record.savedSlot.hasWeight = true;
-  } else if (layout_ == TileLayout::Bsp && reason == SuspensionReason::Maximized) {
-    bspTree_.SplitLeaf(anchor, hwnd);  // Only a maximized window keeps a leaf.
-  }
-  record.hasSavedSlot = true;
-
   records_.emplace(hwnd, std::move(record));
-  SyncLayoutState();
+  InsertSlot(LogicalIndex(anchor) + 1, hwnd);
+  if (reason == SuspensionReason::Maximized) state_.bsp.SplitLeaf(anchor, hwnd);  // Only it keeps a leaf.
   DebugValidateMutation(L"Workspace::AdmitInitialAfter");
   return true;
 }
@@ -930,92 +712,41 @@ bool Workspace::AdmitInitialAfter(
 bool Workspace::Restore(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Restore");
   WindowRecord* record = FindMutable(hwnd);
-  if (!record || record->pinned || record->state != ManageState::Suspended || !record->hasSavedSlot) {
-    return false;
-  }
+  if (!record || record->pinned || record->state != ManageState::Suspended) return false;
 
-  const SuspendedSlot slot = record->savedSlot;
   const bool returnedToVisibleSet = record->suspensionReason == SuspensionReason::Minimized ||
                                    record->suspensionReason == SuspensionReason::Hidden;
   if (returnedToVisibleSet || !record->tilingGeneration) {
     record->tilingGeneration = NextTilingGeneration();
   }
-  const size_t index = std::min(
-      LogicalIndexToActiveIndex(slot.index, hwnd), windows_.size());
-  windows_.insert(windows_.begin() + index, hwnd);
-
-  if (IsGridLayout(layout_)) {
-    if (gridWeights_.size() + 1 == windows_.size()) {
-      gridWeights_.insert(
-          gridWeights_.begin() + std::min(index, gridWeights_.size()),
-          slot.hasWeight ? slot.weight : 1.0);
-    }
-  } else if (IsMasterStackLayout(layout_)) {
-    if (slot.wasMaster) {
-      if (stackWeights_.size() + 1 == windows_.size() - 1) {
-        stackWeights_.insert(
-            stackWeights_.begin(), slot.hasWeight ? slot.weight : 1.0);
-      }
-    } else if (index > 0 && stackWeights_.size() + 1 == windows_.size() - 1) {
-      const size_t stackIndex = std::min(index - 1, stackWeights_.size());
-      stackWeights_.insert(
-          stackWeights_.begin() + stackIndex,
-          slot.hasWeight ? slot.weight : 1.0);
-    }
-  } else if (layout_ == TileLayout::Dwindle) {
-    // Reinsert the logical slot's outgoing ratio before SyncLayoutState. The vector
-    // deliberately includes the final dormant ratio, so a one-window intermediate
-    // restore cannot discard split state needed by a later restored successor.
-    const size_t ratioIndex = std::min(index, dwindleRatios_.size());
-    dwindleRatios_.insert(
-        dwindleRatios_.begin() + ratioIndex,
-        slot.hasWeight ? Layout::ClampSplitRatio(slot.weight) : 0.5);
-  } else if (layout_ == TileLayout::Bsp) {
-    // A maximized window returns to its leaf. Other restores arrive like a new window.
-    InsertBspLeaf(hwnd, true, true);
-  }
-
   record->state = ManageState::Tiled;
   // Keep the restored member settling so it can use settling recovery.
-  record->settling = layout_ != TileLayout::Floating;
+  record->settling = state_.layout != TileLayout::Floating;
   record->suspensionReason = SuspensionReason::None;
-  record->savedSlot = {};
-  record->hasSavedSlot = false;
   // It may have been suspended before this workspace entered the Floating
   // layout, so it missed that layout's restore of remembered frames.
-  if (layout_ == TileLayout::Floating && !record->pendingFloatingPlacement) {
+  if (state_.layout == TileLayout::Floating && !record->pendingFloatingPlacement) {
     record->pendingFloatingPlacement =
         Placement::FloatingPlacementHint{Placement::FloatingPlacementIntent::RestoreWorkspaceFrame};
   }
-  SyncLayoutState();
+  // A maximized window returns to its leaf. Other restores arrive like a new window.
+  if (state_.layout == TileLayout::Bsp) InsertBspLeaf(hwnd, true, true);
+  SyncBspTree();
   DebugValidateMutation(L"Workspace::Restore");
   return true;
 }
 
 bool Workspace::Float(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Float");
-  WindowRecord* existing = FindMutable(hwnd);
-  if (existing && (existing->pinned || existing->state == ManageState::Floating)) return false;
-
-  auto activeIt = std::find(windows_.begin(), windows_.end(), hwnd);
-  if (activeIt != windows_.end()) {
-    const size_t activeIndex = static_cast<size_t>(activeIt - windows_.begin());
-    const size_t logicalIndex = ActiveIndexToLogicalIndex(activeIndex);
-    RemoveActiveAt(activeIndex);
-    CloseLogicalGapAfterRemoval(logicalIndex);
-  } else if (existing && existing->state == ManageState::Suspended && existing->hasSavedSlot) {
-    CloseLogicalGapAfterRemoval(existing->savedSlot.index, hwnd);
-  }
-
   WindowRecord* record = FindMutable(hwnd);
-  if (!record) return false;
+  if (!record || record->pinned || record->state == ManageState::Floating) return false;
+
   record->state = ManageState::Floating;
   record->settling = false;
   record->pendingFloatingPlacement.reset();
   record->suspensionReason = SuspensionReason::None;
-  record->savedSlot = {};
-  record->hasSavedSlot = false;
-  SyncLayoutState();
+  EraseSlot(hwnd);
+  SyncBspTree();
   DebugValidateMutation(L"Workspace::Float");
   return true;
 }
@@ -1023,93 +754,18 @@ bool Workspace::Float(HWND hwnd) {
 bool Workspace::Forget(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Forget");
   if (lastFocusedWindow_ == hwnd) lastFocusedWindow_ = nullptr;
-  auto activeIt = std::find(windows_.begin(), windows_.end(), hwnd);
-  if (activeIt != windows_.end()) {
-    const size_t activeIndex = static_cast<size_t>(activeIt - windows_.begin());
-    const size_t logicalIndex = ActiveIndexToLogicalIndex(activeIndex);
-    RemoveActiveAt(activeIndex);
-    CloseLogicalGapAfterRemoval(logicalIndex);
-    records_.erase(hwnd);
-    SyncLayoutState();  // BSP: the record is gone, so its leaf goes too.
-    DebugValidateMutation(L"Workspace::Forget(active)");
-    return true;
-  }
-
-  auto recordIt = records_.find(hwnd);
-  if (recordIt == records_.end()) return false;
-  if (recordIt->second.state == ManageState::Suspended && recordIt->second.hasSavedSlot) {
-    const size_t logicalIndex = recordIt->second.savedSlot.index;
-    records_.erase(recordIt);
-    CloseLogicalGapAfterRemoval(logicalIndex);
-  } else {
-    records_.erase(recordIt);
-  }
-  SyncLayoutState();
+  if (!records_.erase(hwnd)) return false;
+  EraseSlot(hwnd);
+  SyncBspTree();
   DebugValidateMutation(L"Workspace::Forget");
   return true;
 }
 
-void Workspace::AppendTiledWithDefaultWeight(HWND hwnd, bool followFocus) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::AppendTiledWithDefaultWeight");
-  SyncLayoutState();
-  const size_t oldCount = windows_.size();
-  windows_.push_back(hwnd);
-  if (IsGridLayout(layout_)) {
-    gridWeights_.push_back(NewSlotWeight(oldCount));
-  } else if (IsMasterStackLayout(layout_) &&
-             oldCount > 0) {
-    stackWeights_.push_back(NewSlotWeight(oldCount - 1));
-  } else if (layout_ == TileLayout::Dwindle) {
-    dwindleRatios_.push_back(NewSlotWeight(oldCount));
-  } else if (layout_ == TileLayout::Bsp) {
-    InsertBspLeaf(hwnd, followFocus, true);  // A maximized window keeps the leaf it has.
-    OrderTiledByBspLeaves();  // The record may not be stored yet, so no full sync.
-  }
-}
-
-double Workspace::NewSlotWeight(size_t weightIndex) const {
-  if (weightIndex < inheritedSlotWeights_.size()) return inheritedSlotWeights_[weightIndex];
-  return layout_ == TileLayout::Dwindle ? 0.5 : 1.0;
-}
-
-const std::vector<double>* Workspace::CurrentLayoutWeights() const {
-  if (IsMasterStackLayout(layout_)) return &stackWeights_;
-  if (IsGridLayout(layout_)) return &gridWeights_;
-  if (layout_ == TileLayout::Dwindle) return &dwindleRatios_;
+std::vector<LayoutSlot>* Workspace::RememberedSizesForCurrentLayout() {
+  if (IsMasterStackLayout(state_.layout)) return &state_.rememberedMasterStack;
+  if (IsGridLayout(state_.layout)) return &state_.rememberedGrid;
+  if (state_.layout == TileLayout::Dwindle) return &state_.rememberedDwindle;
   return nullptr;
-}
-
-std::vector<double>* Workspace::CurrentLayoutWeights() {
-  return const_cast<std::vector<double>*>(std::as_const(*this).CurrentLayoutWeights());
-}
-
-size_t Workspace::ExpectedWeightCount() const {
-  if (IsMasterStackLayout(layout_)) return windows_.empty() ? 0 : windows_.size() - 1;
-  if (IsGridLayout(layout_) || layout_ == TileLayout::Dwindle) return windows_.size();
-  return 0;
-}
-
-Workspace::RememberedGeometry* Workspace::RememberedGeometryForCurrentLayout() {
-  if (IsMasterStackLayout(layout_)) return &rememberedMasterStack_;
-  if (IsGridLayout(layout_)) return &rememberedGrid_;
-  if (layout_ == TileLayout::Dwindle) return &rememberedDwindle_;
-  return nullptr;
-}
-
-SuspendedSlot Workspace::MakeAppendedSuspendedSlot() const {
-  SuspendedSlot slot{};
-  slot.index = LogicalWindowCount();
-  if (IsGridLayout(layout_) || layout_ == TileLayout::Dwindle) {
-    slot.weight = NewSlotWeight(slot.index);
-    slot.hasWeight = true;
-  } else if (IsMasterStackLayout(layout_)) {
-    if (slot.index == 0) slot.wasMaster = true;
-    else {
-      slot.weight = NewSlotWeight(slot.index - 1);
-      slot.hasWeight = true;
-    }
-  }
-  return slot;
 }
 
 bool Workspace::ExtractForMigration(HWND hwnd, WindowRecord* outRecord) {
@@ -1152,26 +808,24 @@ void Workspace::AdmitMigrated(WindowRecord record, HWND anchor) {
                                         ? record.suspensionReason : SuspensionReason::None;
     record.state = ManageState::Tiled;
     record.suspensionReason = SuspensionReason::None;
-    record.savedSlot = {};
-    record.hasSavedSlot = false;
     if (anchor && anchor != hwnd) AdmitTiledAfter(std::move(record), anchor);
     else AdmitTiled(std::move(record));
     if (reason != SuspensionReason::None) Suspend(hwnd, reason);
     return;
   }
   records_[hwnd] = std::move(record);
-  SyncLayoutState();
   DebugValidateMutation(L"Workspace::AdmitMigrated");
 }
 
-void Workspace::RememberCurrentLayoutGeometry() {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::RememberCurrentLayoutGeometry");
-  if (RememberedGeometry* remembered = RememberedGeometryForCurrentLayout()) {
-    *remembered = {windows_, *CurrentLayoutWeights()};
+void Workspace::RememberLayoutSizes() {
+  if (std::vector<LayoutSlot>* remembered = RememberedSizesForCurrentLayout()) {
+    *remembered = state_.slots;
+    std::erase_if(*remembered, [this](const LayoutSlot& slot) { return !IsTiled(slot.window); });
   }
-  if (layout_ == TileLayout::Bsp) {
-    rememberedBsp_ = {windows_, bspTree_};
-    rememberedBsp_.tree.ClearPendingDirection();
+  if (state_.layout == TileLayout::Bsp) {
+    state_.rememberedBspOrder = TiledWindows();
+    state_.rememberedBsp = state_.bsp;
+    state_.rememberedBsp.ClearPendingDirection();
   }
 }
 
@@ -1192,82 +846,43 @@ static bool KeepsSharedOrder(const std::vector<HWND>& remembered, const std::vec
   return next == shared.size();
 }
 
-std::optional<std::vector<double>> Workspace::RefitRememberedWeights(const RememberedGeometry& remembered) const {
-  if (!KeepsSharedOrder(remembered.order, windows_)) return std::nullopt;
-  const bool masterStack = IsMasterStackLayout(layout_);
-  std::vector<HWND> order = remembered.order;
-  std::vector<double> weights = remembered.weights;
-  // Windows that left, as RemoveActiveAt drops their slots. A departed master's
-  // successor gives up its stack weight to become master.
-  for (size_t i = order.size(); i-- > 0;) {
-    if (ContainsWindow(windows_, order[i])) continue;
-    const size_t weightIndex = masterStack && i > 0 ? i - 1 : i;
-    if (weightIndex < weights.size()) weights.erase(weights.begin() + weightIndex);
-    order.erase(order.begin() + i);
-  }
-  // `order` is now in the tiled order with gaps; each gap is a window that
-  // arrived. A new master pushes the old one into the stack at its front.
-  for (size_t i = 0; i < windows_.size(); ++i) {
-    if (i < order.size() && order[i] == windows_[i]) continue;
-    if (!(masterStack && order.empty())) {
-      const size_t weightIndex = masterStack && i > 0 ? i - 1 : i;
-      weights.insert(weights.begin() + std::min(weightIndex, weights.size()), NewSlotWeight(weightIndex));
-    }
-    order.insert(order.begin() + i, windows_[i]);
-  }
-  if (weights.size() != ExpectedWeightCount()) return std::nullopt;
-  return weights;
-}
-
-void Workspace::RestoreRememberedLayoutGeometry() {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::RestoreRememberedLayoutGeometry");
-  if (layout_ == TileLayout::Bsp) {
-    // SyncLayoutState then drops leaves of windows that left meanwhile and adds
-    // ones for windows that arrived.
-    bspTree_ = KeepsSharedOrder(rememberedBsp_.order, windows_) ? rememberedBsp_.tree : BspTree{};
-    LayOutFreshBspTreeInOrder();
-    return;
-  }
-  const RememberedGeometry* remembered = RememberedGeometryForCurrentLayout();
+void Workspace::RestoreRememberedSizes() {
+  for (LayoutSlot& slot : state_.slots) slot.size = DefaultSlotSize();
+  const std::vector<LayoutSlot>* remembered = RememberedSizesForCurrentLayout();
   if (!remembered) return;
-  std::vector<double>& weights = *CurrentLayoutWeights();
-  std::optional<std::vector<double>> refitted = RefitRememberedWeights(*remembered);
-  if (refitted) {
-    weights = std::move(*refitted);
-  } else {
-    weights.clear();
+  std::vector<HWND> order;
+  for (const LayoutSlot& slot : *remembered) order.push_back(slot.window);
+  if (!KeepsSharedOrder(order, TiledWindows())) return;
+  for (LayoutSlot& slot : state_.slots) {
+    const auto was = std::ranges::find(*remembered, slot.window, &LayoutSlot::window);
+    if (was != remembered->end()) slot.size = was->size;
   }
-}
-
-void Workspace::ResetSuspendedLayoutHints() {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::ResetSuspendedLayoutHints");
-  for (auto& kv : records_) {
-    WindowRecord& record = kv.second;
-    if (record.state == ManageState::Suspended && record.hasSavedSlot) {
-      record.savedSlot.weight = 1.0;
-      record.savedSlot.hasWeight = false;
-      record.savedSlot.wasMaster = false;
-    }
-  }
+  ClearMasterSlotSize();
 }
 
 void Workspace::SetLayout(TileLayout layout) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SetLayout");
-  pausedLayout_.reset();
-  if (layout_ == layout) return;
+  state_.pausedLayout.reset();
+  if (state_.layout == layout) return;
 
-  if (layout_ == TileLayout::Floating) {
+  if (state_.layout == TileLayout::Floating) {
     // Tiling places these windows afresh; per-window floats keep theirs.
     for (auto& [hwnd, record] : records_) {
       if (record.state != ManageState::Floating) record.pendingFloatingPlacement.reset();
     }
   }
-  RememberCurrentLayoutGeometry();
-  layout_ = layout;
-  inheritedSlotWeights_.clear();
-  ResetSuspendedLayoutHints();
-  RestoreRememberedLayoutGeometry();
-  SyncLayoutState();
+  RememberLayoutSizes();
+  state_.layout = layout;
+  state_.inheritedSizes.clear();
+  RestoreRememberedSizes();
+  state_.bsp.Clear();
+  if (layout == TileLayout::Bsp) {
+    // SyncBspTree then drops leaves of windows that left meanwhile and adds ones
+    // for windows that arrived.
+    if (KeepsSharedOrder(state_.rememberedBspOrder, TiledWindows())) state_.bsp = state_.rememberedBsp;
+    LayOutFreshBspTreeInOrder();
+    SyncBspTree();
+  }
   DebugValidateMutation(L"Workspace::SetLayout");
 }
 
@@ -1275,13 +890,13 @@ bool Workspace::CycleLayout(const std::vector<TileLayout>& cycle) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::CycleLayout");
   if (cycle.empty()) return false;
 
-  auto it = std::find(cycle.begin(), cycle.end(), layout_);
+  auto it = std::find(cycle.begin(), cycle.end(), state_.layout);
   TileLayout nextLayout = cycle.front();
   if (it != cycle.end()) {
     ++it;
     if (it != cycle.end()) nextLayout = *it;
   }
-  if (nextLayout == layout_) return false;
+  if (nextLayout == state_.layout) return false;
 
   SetLayout(nextLayout);
   return true;
@@ -1289,24 +904,21 @@ bool Workspace::CycleLayout(const std::vector<TileLayout>& cycle) {
 
 bool Workspace::Pause() {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Pause");
-  if (layout_ == TileLayout::Floating) return false;
-  const TileLayout tiled = layout_;
+  if (state_.layout == TileLayout::Floating) return false;
+  const TileLayout tiled = state_.layout;
   SetLayout(TileLayout::Floating);
-  pausedLayout_ = tiled;
+  state_.pausedLayout = tiled;
   return true;
 }
 
 void Workspace::SetMasterRatio(double ratio) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SetMasterRatio");
-  masterRatio_ = Layout::ClampSplitRatio(ratio);
+  state_.masterRatio = Layout::ClampSplitRatio(ratio);
   DebugValidateMutation(L"Workspace::SetMasterRatio");
 }
 
 bool Workspace::HasSameWindowMembershipAs(const Workspace& other) const {
-  if (windows_.size() != other.windows_.size() ||
-      records_.size() != other.records_.size()) {
-    return false;
-  }
+  if (records_.size() != other.records_.size()) return false;
   for (const auto& [hwnd, record] : records_) {
     auto otherIt = other.records_.find(hwnd);
     if (otherIt == other.records_.end() ||
@@ -1314,8 +926,7 @@ bool Workspace::HasSameWindowMembershipAs(const Workspace& other) const {
         record.tilingGeneration != otherIt->second.tilingGeneration ||
         record.state != otherIt->second.state ||
         record.alwaysFloating != otherIt->second.alwaysFloating ||
-        record.suspensionReason != otherIt->second.suspensionReason ||
-        record.hasSavedSlot != otherIt->second.hasSavedSlot) {
+        record.suspensionReason != otherIt->second.suspensionReason) {
       return false;
     }
   }
@@ -1323,63 +934,19 @@ bool Workspace::HasSameWindowMembershipAs(const Workspace& other) const {
 }
 
 bool Workspace::HasSameLayoutStateAs(const Workspace& other) const {
-  if (!HasSameWindowMembershipAs(other)) return false;
-  for (const auto& [hwnd, record] : records_) {
-    const auto& saved = other.records_.at(hwnd).savedSlot;
-    if (record.hasSavedSlot &&
-        (record.savedSlot.index != saved.index ||
-         record.savedSlot.weight != saved.weight ||
-         record.savedSlot.hasWeight != saved.hasWeight ||
-         record.savedSlot.wasMaster != saved.wasMaster)) return false;
-  }
-  return windows_ == other.windows_ &&
-      layout_ == other.layout_ && pausedLayout_ == other.pausedLayout_ &&
-      masterRatio_ == other.masterRatio_ &&
-      inheritedSlotWeights_ == other.inheritedSlotWeights_ &&
-      stackWeights_ == other.stackWeights_ &&
-      gridWeights_ == other.gridWeights_ &&
-      dwindleRatios_ == other.dwindleRatios_ &&
-      rememberedMasterStack_ == other.rememberedMasterStack_ &&
-      rememberedGrid_ == other.rememberedGrid_ &&
-      rememberedDwindle_ == other.rememberedDwindle_ &&
-      bspTree_ == other.bspTree_ && rememberedBsp_ == other.rememberedBsp_;
+  return HasSameWindowMembershipAs(other) && state_ == other.state_;
 }
 
-// Both rollback policies validate membership before copying geometry. Window
-// identity, constraints, placement outcomes and floating frames stay live.
-void Workspace::CopyLayoutGeometryFrom(const Workspace& source) {
-  windows_ = source.windows_;
-  layout_ = source.layout_;
-  pausedLayout_ = source.pausedLayout_;
-  masterRatio_ = source.masterRatio_;
-  inheritedSlotWeights_ = source.inheritedSlotWeights_;
-  stackWeights_ = source.stackWeights_;
-  gridWeights_ = source.gridWeights_;
-  dwindleRatios_ = source.dwindleRatios_;
-  rememberedMasterStack_ = source.rememberedMasterStack_;
-  rememberedGrid_ = source.rememberedGrid_;
-  rememberedDwindle_ = source.rememberedDwindle_;
-  dwindlePushes_ = source.dwindlePushes_;
-  bspTree_ = source.bspTree_;
-  rememberedBsp_ = source.rememberedBsp_;
-}
-
+// Both rollback policies validate membership before copying the layout state.
+// Window identity, constraints, placement outcomes and floating frames stay live.
 bool Workspace::RestoreLayoutStateFrom(const Workspace& source) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::RestoreLayoutStateFrom");
   if (!HasSameWindowMembershipAs(source)) return false;
-
-  CopyLayoutGeometryFrom(source);
-  for (auto& [hwnd, record] : records_) {
-    const WindowRecord& sourceRecord = source.records_.find(hwnd)->second;
-    if (record.state == ManageState::Suspended) {
-      record.savedSlot = sourceRecord.savedSlot;
-    }
-  }
+  state_ = source.state_;
   DebugValidateMutation(L"Workspace::RestoreLayoutStateFrom");
   return true;
 }
 
-// Restore only the active layout/order geometry from a compatible snapshot.
 // Unlike RestoreLayoutStateFrom, this intentionally tolerates extra/missing
 // inactive records. It is used when a settling window has already left active
 // participation: the established tiled membership must match, while the settling
@@ -1387,93 +954,72 @@ bool Workspace::RestoreLayoutStateFrom(const Workspace& source) {
 bool Workspace::RestoreCompatibleActiveLayoutStateFrom(
     const Workspace& source) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::RestoreCompatibleActiveLayoutStateFrom");
-  if (layout_ != source.layout_ || windows_.size() != source.windows_.size()) {
-    return false;
-  }
-
-  for (HWND hwnd : windows_) {
-    const WindowRecord* currentRecord = Find(hwnd);
+  const std::vector<HWND> tiled = TiledWindows();
+  if (state_.layout != source.state_.layout || tiled.size() != source.ActiveCount()) return false;
+  for (HWND hwnd : tiled) {
     const WindowRecord* sourceRecord = source.Find(hwnd);
-    if (!currentRecord || !sourceRecord ||
-        currentRecord->state != ManageState::Tiled ||
-        sourceRecord->state != ManageState::Tiled ||
-        currentRecord->pid != sourceRecord->pid ||
-        currentRecord->tilingGeneration != sourceRecord->tilingGeneration) {
+    if (!sourceRecord || sourceRecord->state != ManageState::Tiled || sourceRecord->pid != Find(hwnd)->pid ||
+        sourceRecord->tilingGeneration != Find(hwnd)->tilingGeneration) {
       return false;
     }
   }
-  for (HWND hwnd : source.windows_) {
-    if (!IsTiled(hwnd)) return false;
-  }
 
-  CopyLayoutGeometryFrom(source);
-
-  // Undo logical-index shifts caused by the provisional admission for suspended
-  // members that existed in both snapshots. Current-only inactive records are
-  // deliberately preserved.
-  for (auto& [hwnd, record] : records_) {
-    if (record.state != ManageState::Suspended) continue;
-    const WindowRecord* sourceRecord = source.Find(hwnd);
-    if (!sourceRecord || sourceRecord->state != ManageState::Suspended ||
-        !sourceRecord->hasSavedSlot) {
-      continue;
+  // Suspended windows return to their places in `source`. One it had no slot
+  // for keeps the place it has here.
+  LayoutState restored = source.state_;
+  std::erase_if(restored.slots, [this](const LayoutSlot& slot) { return LogicalIndex(slot.window) == kNotFound; });
+  for (size_t i = 0; i < state_.slots.size(); ++i) {
+    if (source.LogicalIndex(state_.slots[i].window) == kNotFound) {
+      restored.slots.insert(restored.slots.begin() + std::min(i, restored.slots.size()), state_.slots[i]);
     }
-    record.savedSlot = sourceRecord->savedSlot;
-    record.hasSavedSlot = true;
   }
-
-  SyncLayoutState();
+  state_ = std::move(restored);
+  ClearMasterSlotSize();
+  SyncBspTree();
   DebugValidateMutation(L"Workspace::RestoreCompatibleActiveLayoutStateFrom");
   return true;
 }
 
 bool Workspace::MakeMaster(HWND hwnd, HWND* oldMaster) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::MakeMaster");
-  if (layout_ == TileLayout::Floating || windows_.size() < 2) return false;
-  auto it = std::find(windows_.begin(), windows_.end(), hwnd);
-  if (it == windows_.end() || it == windows_.begin()) return false;
-  if (oldMaster) *oldMaster = windows_.front();
-  bspTree_.SwapWindows(windows_.front(), hwnd);  // BSP: the leaves trade windows too.
-  std::iter_swap(windows_.begin(), it);
-  DebugValidateMutation(L"Workspace::MakeMaster");
+  if (state_.layout == TileLayout::Floating || !IsTiled(hwnd)) return false;
+  const HWND master = TiledWindows().front();
+  if (!SwapTiled(master, hwnd)) return false;
+  if (oldMaster) *oldMaster = master;
   return true;
 }
 
 bool Workspace::SwapTiled(HWND first, HWND second) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SwapTiled");
-  auto firstIt = std::find(windows_.begin(), windows_.end(), first);
-  auto secondIt = std::find(windows_.begin(), windows_.end(), second);
-  if (firstIt == windows_.end() || secondIt == windows_.end() || firstIt == secondIt) {
-    return false;
-  }
-  bspTree_.SwapWindows(first, second);  // BSP: the leaves trade windows too.
-  std::iter_swap(firstIt, secondIt);
+  if (first == second || !IsTiled(first) || !IsTiled(second)) return false;
+  std::swap(state_.slots[LogicalIndex(first)].window, state_.slots[LogicalIndex(second)].window);
+  state_.bsp.SwapWindows(first, second);  // BSP: the leaves trade windows too.
   DebugValidateMutation(L"Workspace::SwapTiled");
   return true;
 }
 
 size_t Workspace::BspSiblingDivider(HWND first, HWND second) const {
-  if (layout_ != TileLayout::Bsp || first == second) return BspTree::kNotFound;
-  const size_t firstLeaf = bspTree_.FindLeaf(first);
-  const size_t secondLeaf = bspTree_.FindLeaf(second);
+  if (state_.layout != TileLayout::Bsp || first == second) return BspTree::kNotFound;
+  const size_t firstLeaf = state_.bsp.FindLeaf(first);
+  const size_t secondLeaf = state_.bsp.FindLeaf(second);
   if (firstLeaf == BspTree::kNotFound || secondLeaf == BspTree::kNotFound) return BspTree::kNotFound;
-  const size_t divider = bspTree_.Parent(firstLeaf);
-  return divider == bspTree_.Parent(secondLeaf) ? divider : BspTree::kNotFound;
+  const size_t divider = state_.bsp.Parent(firstLeaf);
+  return divider == state_.bsp.Parent(secondLeaf) ? divider : BspTree::kNotFound;
 }
 
 bool Workspace::SwapBspSiblingTiles(HWND first, HWND second) {
   const size_t divider = BspSiblingDivider(first, second);
   if (divider == BspTree::kNotFound || !SwapTiled(first, second)) return false;
 
-  double& ratio = bspTree_.SplitRatio(divider);
+  double& ratio = state_.bsp.SplitRatio(divider);
   ratio = Layout::ClampSplitRatio(1.0 - ratio);
   return true;
 }
 
 bool Workspace::SwapBspSplitSides(size_t split) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SwapBspSplitSides");
-  if (layout_ != TileLayout::Bsp || !bspTree_.SwapSides(split)) return false;
-  double& ratio = bspTree_.SplitRatio(split);
+  if (state_.layout != TileLayout::Bsp || !state_.bsp.SwapSides(split)) return false;
+  double& ratio = state_.bsp.SplitRatio(split);
   ratio = Layout::ClampSplitRatio(1.0 - ratio);
   OrderTiledByBspLeaves();
   DebugValidateMutation(L"Workspace::SwapBspSplitSides");
@@ -1482,22 +1028,22 @@ bool Workspace::SwapBspSplitSides(size_t split) {
 
 void Workspace::SetBspSplitDirection(size_t node, std::optional<Layout::Axis> direction) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::SetBspSplitDirection");
-  bspTree_.SetSplitDirection(node, direction);
+  state_.bsp.SetSplitDirection(node, direction);
 }
 
 bool Workspace::MoveBspLeaf(HWND source, HWND target, bool allowAlternateDirection) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::MoveBspLeaf");
-  if (layout_ != TileLayout::Bsp || source == target || !IsTiled(source) || !IsTiled(target)) return false;
-  const size_t sourceLeaf = bspTree_.FindLeaf(source);
-  const size_t targetLeaf = bspTree_.FindLeaf(target);
+  if (state_.layout != TileLayout::Bsp || source == target || !IsTiled(source) || !IsTiled(target)) return false;
+  const size_t sourceLeaf = state_.bsp.FindLeaf(source);
+  const size_t targetLeaf = state_.bsp.FindLeaf(target);
   if (sourceLeaf == BspTree::kNotFound || targetLeaf == BspTree::kNotFound ||
-      bspTree_.Parent(sourceLeaf) == bspTree_.Parent(targetLeaf)) {
+      state_.bsp.Parent(sourceLeaf) == state_.bsp.Parent(targetLeaf)) {
     return false;
   }
 
-  BspTree moved = bspTree_;
+  BspTree moved = state_.bsp;
   if (!moved.Remove(source) || !moved.SplitLeaf(target, source, allowAlternateDirection)) return false;
-  bspTree_ = std::move(moved);
+  state_.bsp = std::move(moved);
   OrderTiledByBspLeaves();
   DebugValidateMutation(L"Workspace::MoveBspLeaf");
   return true;
@@ -1505,8 +1051,8 @@ bool Workspace::MoveBspLeaf(HWND source, HWND target, bool allowAlternateDirecti
 
 bool Workspace::RebuildBspTree() {
   RuntimeLifecycle::AssertWmThread(L"Workspace::RebuildBspTree");
-  if (layout_ != TileLayout::Bsp) return false;
-  bspTree_.Clear();
+  if (state_.layout != TileLayout::Bsp) return false;
+  state_.bsp.Clear();
   SyncBspTree();
   DebugValidateMutation(L"Workspace::RebuildBspTree");
   return true;
@@ -1514,46 +1060,17 @@ bool Workspace::RebuildBspTree() {
 
 bool Workspace::MoveSettlingWindowToIndex(HWND hwnd, size_t targetIndex) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::MoveSettlingWindowToIndex");
-  if (layout_ == TileLayout::Bsp) return false;
-  auto current = std::find(windows_.begin(), windows_.end(), hwnd);
-  if (current == windows_.end()) return false;
-
-  WindowRecord* record = FindMutable(hwnd);
-  const size_t currentIndex =
-      static_cast<size_t>(std::distance(windows_.begin(), current));
-  if (!record || !record->settling ||
-      targetIndex >= windows_.size() || targetIndex == currentIndex) {
+  const WindowRecord* record = Find(hwnd);
+  if (state_.layout == TileLayout::Bsp || !IsTiled(hwnd) || !record->settling ||
+      targetIndex >= ActiveCount() || targetIndex == TiledIndex(hwnd)) {
     return false;
   }
 
-  SyncLayoutState();
-  const size_t oldCount = windows_.size();
-  const size_t oldLogicalIndex = ActiveIndexToLogicalIndex(currentIndex);
-  windows_.erase(current);
-
-  if (IsGridLayout(layout_) &&
-      gridWeights_.size() == oldCount) {
-    gridWeights_.erase(gridWeights_.begin() + currentIndex);
-  } else if (IsMasterStackLayout(layout_) &&
-             oldCount > 1 && stackWeights_.size() == oldCount - 1) {
-    const size_t stackIndex = currentIndex == 0 ? 0 : currentIndex - 1;
-    stackWeights_.erase(stackWeights_.begin() + stackIndex);
-  }
-  CloseLogicalGapAfterRemoval(oldLogicalIndex, hwnd);
-
-  const size_t insertionLogicalIndex = ActiveIndexToLogicalIndex(targetIndex);
-  OpenLogicalGapAt(insertionLogicalIndex);
-
-  windows_.insert(windows_.begin() + targetIndex, hwnd);
-  if (IsGridLayout(layout_)) {
-    gridWeights_.insert(gridWeights_.begin() + targetIndex, 1.0);
-  } else if (IsMasterStackLayout(layout_) &&
-             oldCount > 1) {
-    const size_t stackIndex = targetIndex == 0 ? 0 : targetIndex - 1;
-    stackWeights_.insert(stackWeights_.begin() + stackIndex, 1.0);
-  }
-
-  SyncLayoutState();
+  const std::vector<double> sizes = TiledSizes();
+  EraseSlot(hwnd);
+  const std::vector<HWND> others = TiledWindows();
+  InsertSlot(targetIndex < others.size() ? LogicalIndex(others[targetIndex]) : state_.slots.size(), hwnd);
+  if (state_.layout == TileLayout::Dwindle) SetTiledSizes(sizes);
   DebugValidateMutation(L"Workspace::MoveSettlingWindowToIndex");
   return true;
 }
@@ -1563,7 +1080,7 @@ bool Workspace::MarkSettled(HWND hwnd) {
   WindowRecord* record = FindMutable(hwnd);
   if (!record || !record->settling) return false;
   record->settling = false;
-  bspTree_.ClearPendingDirection(hwnd);
+  state_.bsp.ClearPendingDirection(hwnd);
   DebugValidateMutation(L"Workspace::MarkSettled");
   return true;
 }
@@ -1572,7 +1089,7 @@ bool Workspace::AwaitFloatingPlacement(HWND hwnd, const Placement::FloatingPlace
   RuntimeLifecycle::AssertWmThread(L"Workspace::AwaitFloatingPlacement");
   WindowRecord* record = FindMutable(hwnd);
   const bool suspendedPin = record && record->pinned && record->state == ManageState::Suspended;
-  if (!record || (record->state != ManageState::Floating && layout_ != TileLayout::Floating && !suspendedPin)) return false;
+  if (!record || (record->state != ManageState::Floating && state_.layout != TileLayout::Floating && !suspendedPin)) return false;
   record->pendingFloatingPlacement = hint;
   DebugValidateMutation(L"Workspace::AwaitFloatingPlacement");
   return true;
@@ -1593,7 +1110,7 @@ std::vector<HWND> Workspace::WindowsAwaitingFloatingPlacement() const {
     if (!record.pendingFloatingPlacement) continue;
     if (record.pinned ? record.state == ManageState::Suspended
                       : record.state == ManageState::Floating ||
-                            (record.state == ManageState::Tiled && layout_ == TileLayout::Floating)) {
+                            (record.state == ManageState::Tiled && state_.layout == TileLayout::Floating)) {
       waiting.push_back(hwnd);
     }
   }
@@ -1622,27 +1139,6 @@ bool Workspace::ClearAlwaysFloating(HWND hwnd) {
   record->alwaysFloating = false;
   DebugValidateMutation(L"Workspace::ClearAlwaysFloating");
   return true;
-}
-
-void Workspace::RepairForArrangement(
-    const std::vector<HWND>& invalidWindows,
-    const std::vector<WindowRecord>& missingActiveRecords) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::RepairForArrangement");
-  for (HWND hwnd : invalidWindows) Forget(hwnd);
-
-  for (WindowRecord record : missingActiveRecords) {
-    if (!record.hwnd || !ContainsWindow(windows_, record.hwnd)) continue;
-    if (!record.tilingGeneration) {
-      record.tilingGeneration = NextTilingGeneration();
-    }
-    record.state = ManageState::Tiled;
-    record.suspensionReason = SuspensionReason::None;
-    record.savedSlot = {};
-    record.hasSavedSlot = false;
-    UpsertRecord(std::move(record));
-  }
-  SyncLayoutState();
-  DebugValidateMutation(L"Workspace::RepairForArrangement");
 }
 
 } // namespace Model

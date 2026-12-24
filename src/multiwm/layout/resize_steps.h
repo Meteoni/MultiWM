@@ -171,26 +171,26 @@ static void FitDeeperDwindleRatios(
 // ratios alone reproduce what is on screen. Does nothing for other layouts.
 // True when a ratio changed.
 bool Workspace::AcceptShownDwindleLayout(const RECT& workArea, LONG gap) {
-  if (layout_ != TileLayout::Dwindle || windows_.size() < 2) return false;
+  if (state_.layout != TileLayout::Dwindle || ActiveCount() < 2) return false;
   std::vector<RECT> rects;
   std::vector<Layout::DwindleSplit> splits;
   if (!PlanDwindleCells(*this, workArea, gap, &rects, &splits)) return false;
   bool changed = false;
-  for (size_t k = 0; k < splits.size() && k < dwindleRatios_.size(); ++k) {
+  for (size_t k = 0; k < splits.size(); ++k) {
     const Layout::DwindleSplit& split = splits[k];
+    double& ratio = TiledSize(k);
     if (split.usableSpan < 2 ||
-        Layout::SplitLeadingSpan(split.usableSpan, Layout::ClampSplitRatio(dwindleRatios_[k])) == split.firstSpan) {
+        Layout::SplitLeadingSpan(split.usableSpan, Layout::ClampSplitRatio(ratio)) == split.firstSpan) {
       continue;
     }
-    dwindleRatios_[k] = static_cast<double>(split.firstSpan) / static_cast<double>(split.usableSpan);
+    ratio = static_cast<double>(split.firstSpan) / static_cast<double>(split.usableSpan);
     changed = true;
   }
   return changed;
 }
 
 bool Workspace::IsDwindlePushCurrent(const DwindlePush& push) const {
-  if (layout_ != TileLayout::Dwindle || push.split + 1 >= windows_.size() ||
-      windows_[push.split] != push.owner) {
+  if (state_.layout != TileLayout::Dwindle || push.split + 1 >= ActiveCount() || TiledIndex(push.owner) != push.split) {
     return false;
   }
   const WindowRecord* owner = Find(push.owner);
@@ -200,20 +200,21 @@ bool Workspace::IsDwindlePushCurrent(const DwindlePush& push) const {
 // Remembers the earlier ratio of every divider other than `ownSplit` that
 // differs from `before`. A divider pushed again keeps its first ratio.
 void Workspace::RecordDwindlePushes(const std::vector<double>& before, size_t ownSplit) {
-  std::erase_if(dwindlePushes_, [&](const DwindlePush& push) { return !IsDwindlePushCurrent(push); });
-  for (size_t k = 0; k + 1 < windows_.size() && k < before.size(); ++k) {
-    if (k == ownSplit || std::abs(dwindleRatios_[k] - before[k]) <= 1e-9) continue;
-    const bool known = std::any_of(dwindlePushes_.begin(), dwindlePushes_.end(),
+  std::erase_if(state_.dwindlePushes, [&](const DwindlePush& push) { return !IsDwindlePushCurrent(push); });
+  const std::vector<HWND> windows = TiledWindows();
+  const std::vector<double> ratios = TiledSizes();
+  for (size_t k = 0; k + 1 < windows.size() && k < before.size(); ++k) {
+    if (k == ownSplit || std::abs(ratios[k] - before[k]) <= 1e-9) continue;
+    const bool known = std::any_of(state_.dwindlePushes.begin(), state_.dwindlePushes.end(),
                                    [&](const DwindlePush& push) { return push.split == k; });
     if (known) continue;
-    const WindowRecord* owner = Find(windows_[k]);
-    dwindlePushes_.push_back({k, windows_[k], owner ? owner->tilingGeneration : 0, before[k]});
+    state_.dwindlePushes.push_back({k, windows[k], Find(windows[k])->tilingGeneration, before[k]});
   }
 }
 
 // The user placed this divider; it no longer springs back.
 void Workspace::KeepDwindleDivider(size_t split) {
-  std::erase_if(dwindlePushes_, [&](const DwindlePush& push) { return push.split == split; });
+  std::erase_if(state_.dwindlePushes, [&](const DwindlePush& push) { return push.split == split; });
 }
 
 // Lets dividers after split `afterSplit` that a step pushed move back toward
@@ -221,9 +222,9 @@ void Workspace::KeepDwindleDivider(size_t split) {
 // the window at `keepIndex` (the one the user is acting on) keeps its
 // rectangle. A divider that gets all the way back is forgotten.
 void Workspace::RelaxDwindlePushes(const RECT& workArea, LONG gap, size_t afterSplit, size_t keepIndex) {
-  std::erase_if(dwindlePushes_, [&](const DwindlePush& push) { return !IsDwindlePushCurrent(push); });
-  if (dwindlePushes_.empty() || keepIndex >= windows_.size()) return;
-  std::sort(dwindlePushes_.begin(), dwindlePushes_.end(),
+  std::erase_if(state_.dwindlePushes, [&](const DwindlePush& push) { return !IsDwindlePushCurrent(push); });
+  if (state_.dwindlePushes.empty() || keepIndex >= ActiveCount()) return;
+  std::sort(state_.dwindlePushes.begin(), state_.dwindlePushes.end(),
             [](const DwindlePush& a, const DwindlePush& b) { return a.split < b.split; });
   std::vector<RECT> rects;
   if (!PlanSavedCells(*this, workArea, gap, &rects)) return;
@@ -234,9 +235,9 @@ void Workspace::RelaxDwindlePushes(const RECT& workArea, LONG gap, size_t afterS
   };
 
   std::vector<size_t> restored;
-  for (const DwindlePush& push : dwindlePushes_) {
+  for (const DwindlePush& push : state_.dwindlePushes) {
     if (push.split <= afterSplit) continue;
-    double& ratio = dwindleRatios_[push.split];
+    double& ratio = TiledSize(push.split);
     MoveRatioToward(ratio, push.ratio, keepsWindow);
     if (std::abs(ratio - push.ratio) <= 1e-9) restored.push_back(push.split);
   }
@@ -246,16 +247,13 @@ void Workspace::RelaxDwindlePushes(const RECT& workArea, LONG gap, size_t afterS
 bool Workspace::StepTiledSize(
     const RECT& workArea, LONG gap, size_t index, bool grow, LONG stepPercent) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::StepTiledSize");
-  SyncLayoutState();
-  // A Dwindle step works on the layout as shown. A step that changes nothing
-  // puts back what accepting it changed.
-  DwindleState before = SaveDwindleState();
+  // A Dwindle or BSP step works on the layout as shown. A step that changes
+  // nothing puts back what accepting it changed.
+  const LayoutState before = state_;
   AcceptShownDwindleLayout(workArea, gap);
-  const BspTree bspBefore = bspTree_;
   AcceptShownBspLayout(workArea, gap);
   if (ApplyTiledStep(workArea, gap, index, grow, stepPercent)) return true;
-  RestoreDwindleState(std::move(before));
-  bspTree_ = bspBefore;
+  state_ = before;
   return false;
 }
 
@@ -284,11 +282,11 @@ struct Workspace::TiledStepTarget {
 std::optional<Workspace::TiledStepTarget> Workspace::ChooseTiledStepTarget(
     const RECT& workArea, LONG gap, size_t index, bool grow, const std::vector<RECT>& rects,
     const std::vector<Layout::DwindleSplit>& splits, const std::vector<WindowConstraints>& constraints) const {
-  const size_t count = windows_.size();
+  const size_t count = rects.size();
   TiledStepTarget target;
-  target.axis = Layout::LayoutAxis(layout_);
+  target.axis = Layout::LayoutAxis(state_.layout);
   // Bounds and a weight range for the window among peers [first, count).
-  auto usePeers = [&](const std::vector<double>& weights, size_t first) {
+  auto usePeers = [&](size_t first) {
     LONG available = 0;
     LONG othersMinimum = 0;
     for (size_t i = first; i < count; ++i) {
@@ -297,20 +295,19 @@ std::optional<Workspace::TiledStepTarget> Workspace::ChooseTiledStepTarget(
     }
     target.minimum = StepMinimum(constraints[index], target.axis);
     target.maximum = available - othersMinimum;
-    const double mean = MeanOfOtherWeights(weights, index - first).value_or(1.0);
+    const double mean = MeanOfOtherWeights(TiledSizes(), index - first).value_or(1.0);
     target.low = mean * 1e-3;
     target.high = mean * 1e3;
     target.geometric = true;
+    target.preference = [index](Workspace& w) -> double& { return w.TiledSize(index); };
   };
 
-  if (IsGridLayout(layout_)) {
-    usePeers(gridWeights_, 0);
-    target.preference = [index](Workspace& w) -> double& { return w.gridWeights_[index]; };
-  } else if (IsMasterStackLayout(layout_) && index > 0 && count > 2) {
+  if (IsGridLayout(state_.layout)) {
+    usePeers(0);
+  } else if (IsMasterStackLayout(state_.layout) && index > 0 && count > 2) {
     target.axis = target.axis == Layout::Axis::X ? Layout::Axis::Y : Layout::Axis::X;
-    usePeers(stackWeights_, 1);
-    target.preference = [index](Workspace& w) -> double& { return w.stackWeights_[index - 1]; };
-  } else if (IsMasterStackLayout(layout_)) {
+    usePeers(1);
+  } else if (IsMasterStackLayout(state_.layout)) {
     // The master divider sizes the master and a lone stack window alike.
     const LONG totalSpan = SpanAlong(workArea, target.axis);
     if (totalSpan < 2) return std::nullopt;
@@ -325,8 +322,8 @@ std::optional<Workspace::TiledStepTarget> Workspace::ChooseTiledStepTarget(
     target.maximum = usableSpan - (target.increasing ? stackMinimum : masterMinimum);
     target.visibleStart = Layout::ClampSplitRatio(
         static_cast<double>(SpanAlong(rects[0], target.axis)) / static_cast<double>(usableSpan));
-    target.preference = [](Workspace& w) -> double& { return w.masterRatio_; };
-  } else if (layout_ == TileLayout::Dwindle) {
+    target.preference = [](Workspace& w) -> double& { return w.state_.masterRatio; };
+  } else if (state_.layout == TileLayout::Dwindle) {
     // A window is the first side of its own split; the last one is the second
     // side of the split before it.
     target.increasing = index + 1 < count;
@@ -339,15 +336,17 @@ std::optional<Workspace::TiledStepTarget> Workspace::ChooseTiledStepTarget(
     // The other side may give way by pushing its own dividers, so the split's
     // whole span is the bound; the solver finds how far the layout still fits.
     target.maximum = split.usableSpan;
-    target.preference = [splitIndex](Workspace& w) -> double& { return w.dwindleRatios_[splitIndex]; };
+    target.preference = [splitIndex](Workspace& w) -> double& { return w.TiledSize(splitIndex); };
     // Only growing a first side squeezes the windows after it.
     if (target.increasing && grow) {
       target.fitDeeper = [splitIndex, constraints, flexible = FlexibleDwindleMinimums(constraints, gap, Layout::FirstSplitAxis(workArea)),
                           workArea, gap](Workspace& w) {
-        FitDeeperDwindleRatios(w.dwindleRatios_, splitIndex, constraints, flexible, workArea, gap);
+        std::vector<double> ratios = w.TiledSizes();
+        FitDeeperDwindleRatios(ratios, splitIndex, constraints, flexible, workArea, gap);
+        w.SetTiledSizes(ratios);
       };
     }
-  } else if (layout_ == TileLayout::Bsp) {
+  } else if (state_.layout == TileLayout::Bsp) {
     return ChooseBspStepTarget(workArea, gap, index, constraints);
   } else {
     return std::nullopt;  // Monocle.
@@ -359,7 +358,7 @@ std::optional<Workspace::TiledStepTarget> Workspace::ChooseTiledStepTarget(
 std::optional<Workspace::TiledStepTarget> Workspace::ChooseBspStepTarget(
     const RECT& workArea, LONG gap, size_t index, const std::vector<WindowConstraints>& constraints) const {
   const std::vector<BspSplitAround> around =
-      BspSplitsAround(bspTree_, bspTree_.FindLeaf(windows_[index]), PlanBspCells(*this, workArea, gap).splits);
+      BspSplitsAround(state_.bsp, state_.bsp.FindLeaf(TiledWindows()[index]), PlanBspCells(*this, workArea, gap).splits);
   if (around.empty() || around.front().split.usableSpan < 2) return std::nullopt;
   const Layout::BspSplit& split = around.front().split;
   TiledStepTarget target;
@@ -367,22 +366,22 @@ std::optional<Workspace::TiledStepTarget> Workspace::ChooseBspStepTarget(
   target.increasing = around.front().leafFirst;
   target.minimum = StepMinimum(constraints[index], target.axis);
   target.maximum = split.usableSpan;  // The solver finds how far the layout still fits.
-  target.preference = [node = split.node](Workspace& w) -> double& { return w.bspTree_.SplitRatio(node); };
+  target.preference = [node = split.node](Workspace& w) -> double& { return w.state_.bsp.SplitRatio(node); };
   return target;
 }
 
 // The step itself (see StepTiledSize). Changes nothing when it returns false.
 bool Workspace::ApplyTiledStep(
     const RECT& workArea, LONG gap, size_t index, bool grow, LONG stepPercent) {
-  const size_t count = windows_.size();
+  const size_t count = ActiveCount();
   if (count < 2 || index >= count || stepPercent <= 0) return false;
 
   // Visible cells of `workspace`, which has this layout and these windows.
   // Dwindle has no adaptive fitting here: its saved ratios are the layout.
   auto plan = [&](const Workspace& workspace, std::vector<RECT>* rects,
                   std::vector<Layout::DwindleSplit>* splits) {
-    if (IsGridLayout(layout_) || IsMasterStackLayout(layout_)) return PlanWeightedCells(workspace, workArea, gap, rects);
-    if (layout_ == TileLayout::Dwindle || layout_ == TileLayout::Bsp) return PlanSavedCells(workspace, workArea, gap, rects, splits);
+    if (IsGridLayout(state_.layout) || IsMasterStackLayout(state_.layout)) return PlanWeightedCells(workspace, workArea, gap, rects);
+    if (state_.layout == TileLayout::Dwindle || state_.layout == TileLayout::Bsp) return PlanSavedCells(workspace, workArea, gap, rects, splits);
     return false;
   };
   std::vector<RECT> rects;
@@ -402,10 +401,10 @@ bool Workspace::ApplyTiledStep(
   if (target == span) return false;
 
   Workspace probe = *this;
-  const std::vector<double> savedDwindleRatios = dwindleRatios_;
+  const std::vector<double> savedSizes = TiledSizes();
   // Sets the preference (and pushes deeper dividers) on `workspace`.
   auto apply = [&](Workspace& workspace, double value) {
-    if (fitDeeper) workspace.dwindleRatios_ = savedDwindleRatios;
+    if (fitDeeper) workspace.SetTiledSizes(savedSizes);
     preference(workspace) = value;
     if (fitDeeper) fitDeeper(workspace);
   };
@@ -433,7 +432,7 @@ bool Workspace::ApplyTiledStep(
     // pushed; shrinking frees room for pushed dividers after it.
     KeepDwindleDivider(*dwindleSplit);
     if (fitDeeper) {
-      RecordDwindlePushes(savedDwindleRatios, *dwindleSplit);
+      RecordDwindlePushes(savedSizes, *dwindleSplit);
     } else {
       RelaxDwindlePushes(workArea, gap, *dwindleSplit, index);
     }
@@ -444,24 +443,21 @@ bool Workspace::ApplyTiledStep(
 
 bool Workspace::ResetTiledSize(const RECT& workArea, LONG gap, size_t index, double defaultMasterRatio) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::ResetTiledSize");
-  SyncLayoutState();
-  const size_t count = windows_.size();
+  const size_t count = ActiveCount();
   if (count < 2 || index >= count) return false;
 
   bool changed = false;
-  if (IsGridLayout(layout_)) {
-    const auto mean = MeanOfOtherWeights(gridWeights_, index);
-    changed = mean && SetPreference(gridWeights_[index], *mean);
-  } else if (IsMasterStackLayout(layout_)) {
+  if (IsGridLayout(state_.layout)) {
+    changed = SetPreference(TiledSize(index), *MeanOfOtherWeights(TiledSizes(), index));
+  } else if (IsMasterStackLayout(state_.layout)) {
     if (index == 0 || count == 2) {
-      changed = SetPreference(masterRatio_, Layout::ClampSplitRatio(defaultMasterRatio));
+      changed = SetPreference(state_.masterRatio, Layout::ClampSplitRatio(defaultMasterRatio));
     } else {
-      const auto mean = MeanOfOtherWeights(stackWeights_, index - 1);
-      changed = mean && SetPreference(stackWeights_[index - 1], *mean);
+      changed = SetPreference(TiledSize(index), *MeanOfOtherWeights(TiledSizes(), index - 1));
     }
-  } else if (layout_ == TileLayout::Dwindle) {
+  } else if (state_.layout == TileLayout::Dwindle) {
     changed = ResetDwindleSplit(workArea, gap, index);
-  } else if (layout_ == TileLayout::Bsp) {
+  } else if (state_.layout == TileLayout::Bsp) {
     changed = ResetBspSplit(workArea, gap, index);
   }
 
@@ -472,12 +468,12 @@ bool Workspace::ResetTiledSize(const RECT& workArea, LONG gap, size_t index, dou
 // Evens the split that sizes the BSP window at `index` (see ChooseTiledStepTarget),
 // accepting the shown layout first as a step does. Changes nothing when it returns false.
 bool Workspace::ResetBspSplit(const RECT& workArea, LONG gap, size_t index) {
-  const BspTree before = bspTree_;
+  const LayoutState before = state_;
   AcceptShownBspLayout(workArea, gap);
   const std::vector<BspSplitAround> around =
-      BspSplitsAround(bspTree_, bspTree_.FindLeaf(windows_[index]), PlanBspCells(*this, workArea, gap).splits);
-  if (!around.empty() && SetPreference(bspTree_.SplitRatio(around.front().split.node), 0.5)) return true;
-  bspTree_ = before;
+      BspSplitsAround(state_.bsp, state_.bsp.FindLeaf(TiledWindows()[index]), PlanBspCells(*this, workArea, gap).splits);
+  if (!around.empty() && SetPreference(state_.bsp.SplitRatio(around.front().split.node), 0.5)) return true;
+  state_ = before;
   return false;
 }
 
@@ -486,19 +482,19 @@ bool Workspace::ResetBspSplit(const RECT& workArea, LONG gap, size_t index) {
 // far as that layout has room, so no other divider moves, and dividers it had
 // pushed may spring back. Changes nothing when it returns false.
 bool Workspace::ResetDwindleSplit(const RECT& workArea, LONG gap, size_t index) {
-  DwindleState before = SaveDwindleState();
+  const LayoutState before = state_;
   AcceptShownDwindleLayout(workArea, gap);
   std::vector<RECT> shown;
   if (!PlanSavedCells(*this, workArea, gap, &shown)) {
-    RestoreDwindleState(std::move(before));
+    state_ = before;
     return false;
   }
   auto fits = [&] {
     std::vector<RECT> rects;
     return PlanSavedCells(*this, workArea, gap, &rects);
   };
-  const size_t split = std::min(index, windows_.size() - 2);
-  MoveRatioToward(dwindleRatios_[split], 0.5, fits);
+  const size_t split = std::min(index, ActiveCount() - 2);
+  MoveRatioToward(TiledSize(split), 0.5, fits);
   KeepDwindleDivider(split);
   RelaxDwindlePushes(workArea, gap, split, index);
 
@@ -507,7 +503,7 @@ bool Workspace::ResetDwindleSplit(const RECT& workArea, LONG gap, size_t index) 
   const bool changed = PlanSavedCells(*this, workArea, gap, &reset) &&
                        !std::equal(shown.begin(), shown.end(), reset.begin(), reset.end(),
                                    [](const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; });
-  if (!changed) RestoreDwindleState(std::move(before));
+  if (!changed) state_ = before;
   return changed;
 }
 

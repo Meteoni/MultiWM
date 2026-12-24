@@ -22,22 +22,13 @@ static bool IsWorkspaceOnActiveDesktop(const DesktopMonitorKey& key) {
   return RuntimeLifecycle::GetActiveDesktopId(&activeDesktop) && IsEqualGUID(activeDesktop, key.desktopId);
 }
 
-// Repairs only model-local arrangement preconditions. OS lifecycle/ownership
-// reconciliation belongs elsewhere; this function handles missed destruction and
-// legacy states whose active-order record marker drifted.
-static void ObserveAndRepairWorkspaceForArrangement(Workspace& workspace) {
-  std::vector<HWND> invalidWindows;
-  std::vector<WindowRecord> missingActiveRecords;
-
-  for (const auto& kv : workspace.Records()) {
-    if (!IsWindow(kv.first)) invalidWindows.push_back(kv.first);
+// Forgets windows destroyed without MultiWM seeing it.
+static void ForgetDestroyedWindows(Workspace& workspace) {
+  std::vector<HWND> destroyed;
+  for (const auto& [hwnd, record] : workspace.Records()) {
+    if (!IsWindow(hwnd)) destroyed.push_back(hwnd);
   }
-  for (HWND hwnd : workspace.TiledWindows()) {
-    if (!workspace.HasRecord(hwnd) && IsWindow(hwnd)) {
-      missingActiveRecords.push_back(Platform::Windows::MakeWindowRecord(hwnd, ManageState::Tiled));
-    }
-  }
-  workspace.RepairForArrangement(invalidWindows, missingActiveRecords);
+  for (HWND hwnd : destroyed) workspace.Forget(hwnd);
 }
 
 static bool RefreshWorkspaceGhostSizes(Workspace& workspace) {
@@ -388,7 +379,7 @@ static std::vector<LimitOccupant> CollectAutomaticLimitOccupants(
     const WindowRecord& record = member.second;
     if (record.pinned) continue;
     if (record.state == ManageState::Tiled ||
-        (record.state == ManageState::Suspended && record.hasSavedSlot &&
+        (record.state == ManageState::Suspended &&
          record.suspensionReason == SuspensionReason::Maximized)) {
       const SuspensionReason physicalReason = Platform::Windows::GetPhysicalSuspensionReason(record.hwnd);
       if (physicalReason == SuspensionReason::Minimized ||
@@ -991,7 +982,7 @@ static void ArrangeWorkspace(
   const RECT& workArea = metrics.workArea;
   const LONG gap = metrics.gap;
 
-  ObserveAndRepairWorkspaceForArrangement(workspace);
+  ForgetDestroyedWindows(workspace);
   ArrangementContext context{key, monitor, metrics, preferredTiledWindow};
   context.mayRebuildBspTree = mayRebuildBspTree;
   EnforceAutomaticWindowLimit(key, workspace, monitor, context.localFloats);

@@ -499,7 +499,7 @@ static bool CompleteSlotMatching(
 }
 
 // Applies an already-decided active-slot permutation without changing membership.
-// Suspended logical slots remain anchored; swapping active leaves changes only which
+// Suspended slots remain anchored; swapping active windows changes only which
 // active window occupies each currently available logical position.
 static bool ApplyTiledWindowOrder(
     Workspace& workspace, const std::vector<HWND>& desiredOrder) {

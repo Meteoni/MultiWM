@@ -117,7 +117,7 @@ static std::optional<CompanionAbi::BspArrivalTile> MeasureBspArrivalTile(
 // True when every tiled window but kPredictedWindow holds its tile: none can
 // still have its new split turned to make room (PlanOrTurnNewBspSplit).
 static bool BspArrivalsSettled(const Workspace& workspace) {
-  return std::none_of(workspace.TiledWindows().begin(), workspace.TiledWindows().end(), [&](HWND hwnd) {
+  return std::ranges::none_of(workspace.TiledWindows(), [&](HWND hwnd) {
     const WindowRecord* record = workspace.Find(hwnd);
     return hwnd != kPredictedWindow && record && record->settling;
   });

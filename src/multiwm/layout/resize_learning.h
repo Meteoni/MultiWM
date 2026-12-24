@@ -16,8 +16,7 @@ static bool IsMeaningfulResizeDelta(LONG delta) {
 // preferred allocation, or the constrained one when native minimums displace
 // it. Resizes start from these, so a step or drag begins where the user sees the
 // divider. `outWeightPerPixel` (optional) receives the constrained allocation's
-// weight scale, or 0 when the preferred allocation fits. Weights must already be
-// sized for the active windows.
+// weight scale, or 0 when the preferred allocation fits.
 
 // Grid and Master + Stack. Keeps the preferred cells when no constrained
 // allocation fits, so a resize can still start from what is shown.
@@ -147,9 +146,8 @@ bool Workspace::LearnMasterStackResize(
     const RECT& workArea, LONG gap, size_t resizedIndex,
     const MoveSizeGesture& gesture) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::LearnMasterStackResize");
-  SyncLayoutState();
   // Callers dispatch here only for Master + Stack layouts.
-  const auto axis = layout_ == TileLayout::MasterStackH ? Layout::Axis::Y : Layout::Axis::X;
+  const auto axis = state_.layout == TileLayout::MasterStackH ? Layout::Axis::Y : Layout::Axis::X;
   const bool alongY = axis == Layout::Axis::Y;
   const std::vector<WindowConstraints> constraints =
       Layout::ActiveWindowConstraints(*this);
@@ -169,7 +167,7 @@ bool Workspace::LearnMasterStackResize(
       : (resizedIndex == 0 ? gesture.end.right - gesture.start.right
                            : gesture.end.left - gesture.start.left);
 
-  if (windows_.size() > 1 && IsMeaningfulResizeDelta(mainDelta)) {
+  if (expectedRects.size() > 1 && IsMeaningfulResizeDelta(mainDelta)) {
     const LONG totalSize = alongY ? workArea.bottom - workArea.top
                                       : workArea.right - workArea.left;
     const LONG usableSize = totalSize - gap;
@@ -180,15 +178,16 @@ bool Workspace::LearnMasterStackResize(
       const LONG newMasterSpan = std::clamp<LONG>(
           oldMasterSpan + mainDelta, 1, usableSize - 1);
       const double newRatio = Layout::ClampSplitRatio(static_cast<double>(newMasterSpan) / static_cast<double>(usableSize));
-      if (std::abs(newRatio - masterRatio_) > 1e-9) {
-        masterRatio_ = newRatio;
+      if (std::abs(newRatio - state_.masterRatio) > 1e-9) {
+        state_.masterRatio = newRatio;
         changed = true;
       }
     }
   }
 
   // Stack-axis dividers.
-  if (resizedIndex > 0 && stackWeights_.size() + 1 == windows_.size()) {
+  if (resizedIndex > 0) {
+    std::vector<double> weights = TiledSizes();
     const auto stackAxis = alongY ? Layout::Axis::X : Layout::Axis::Y;
     const size_t stackIndex = resizedIndex - 1;
     const LONG leadingDelta = alongY
@@ -200,18 +199,19 @@ bool Workspace::LearnMasterStackResize(
 
     if (stackIndex > 0) {
       changed |= TransferPairResizeDelta(
-          stackWeights_, stackIndex - 1,
+          weights, stackIndex - 1,
           expectedRects[resizedIndex - 1], expectedRects[resizedIndex],
           constraints[resizedIndex - 1], constraints[resizedIndex],
           stackAxis, leadingDelta, constrainedWeightPerPixel);
     }
-    if (stackIndex + 1 < stackWeights_.size()) {
+    if (stackIndex + 1 < weights.size()) {
       changed |= TransferPairResizeDelta(
-          stackWeights_, stackIndex,
+          weights, stackIndex,
           expectedRects[resizedIndex], expectedRects[resizedIndex + 1],
           constraints[resizedIndex], constraints[resizedIndex + 1],
           stackAxis, trailingDelta, constrainedWeightPerPixel);
     }
+    SetTiledSizes(weights);
   }
 
   if (changed) DebugValidateMutation(L"Workspace::LearnMasterStackResize");
@@ -222,8 +222,7 @@ bool Workspace::LearnGridResize(
     const RECT& workArea, LONG gap, size_t resizedIndex,
     const MoveSizeGesture& gesture) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::LearnGridResize");
-  SyncLayoutState();
-  const auto axis = layout_ == TileLayout::Rows ? Layout::Axis::Y : Layout::Axis::X;
+  const auto axis = state_.layout == TileLayout::Rows ? Layout::Axis::Y : Layout::Axis::X;
   const bool alongY = axis == Layout::Axis::Y;
   const std::vector<WindowConstraints> constraints =
       Layout::ActiveWindowConstraints(*this);
@@ -235,6 +234,7 @@ bool Workspace::LearnGridResize(
   }
 
   bool changed = false;
+  std::vector<double> weights = TiledSizes();
   const LONG leadingDelta = alongY
       ? gesture.end.top - gesture.start.top
       : gesture.end.left - gesture.start.left;
@@ -244,61 +244,64 @@ bool Workspace::LearnGridResize(
 
   if (resizedIndex > 0) {
     changed |= TransferPairResizeDelta(
-        gridWeights_, resizedIndex - 1,
+        weights, resizedIndex - 1,
         expectedRects[resizedIndex - 1], expectedRects[resizedIndex],
         constraints[resizedIndex - 1], constraints[resizedIndex],
         axis, leadingDelta, constrainedWeightPerPixel);
   }
-  if (resizedIndex + 1 < windows_.size()) {
+  if (resizedIndex + 1 < weights.size()) {
     changed |= TransferPairResizeDelta(
-        gridWeights_, resizedIndex,
+        weights, resizedIndex,
         expectedRects[resizedIndex], expectedRects[resizedIndex + 1],
         constraints[resizedIndex], constraints[resizedIndex + 1],
         axis, trailingDelta, constrainedWeightPerPixel);
   }
+  SetTiledSizes(weights);
   if (changed) DebugValidateMutation(L"Workspace::LearnGridResize");
   return changed;
 }
 
 void Workspace::LearnTiledFrames(const RECT& workArea, LONG gap, const std::vector<RECT>& frames) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::LearnTiledFrames");
-  const bool masterStack = IsMasterStackLayout(layout_);
-  if ((!masterStack && !IsGridLayout(layout_)) || frames.empty() || frames.size() != windows_.size()) return;
-  SyncLayoutState();
+  const bool masterStack = IsMasterStackLayout(state_.layout);
+  std::vector<HWND> order = TiledWindows();
+  if ((!masterStack && !IsGridLayout(state_.layout)) || frames.empty() || frames.size() != order.size()) return;
 
   // Columns and the horizontal stack run left to right, the others top to bottom.
-  const bool alongX = layout_ == TileLayout::Columns || layout_ == TileLayout::MasterStackH;
-  struct Slot {
+  const bool alongX = state_.layout == TileLayout::Columns || state_.layout == TileLayout::MasterStackH;
+  struct Tile {
     HWND hwnd;
     LONG start;
     LONG size;
   };
-  std::vector<Slot> slots;
-  for (size_t i = masterStack ? 1 : 0; i < windows_.size(); ++i) {
+  std::vector<Tile> tiles;
+  for (size_t i = masterStack ? 1 : 0; i < order.size(); ++i) {
     const RECT& frame = frames[i];
-    slots.push_back({windows_[i], alongX ? frame.left : frame.top,
+    tiles.push_back({order[i], alongX ? frame.left : frame.top,
                      std::max<LONG>(1, alongX ? SharedGeometry::Width(frame) : SharedGeometry::Height(frame))});
   }
-  if (slots.empty()) return;  // A lone master fills the work area, whatever its share.
-  std::stable_sort(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) { return a.start < b.start; });
+  if (tiles.empty()) return;  // A lone master fills the work area, whatever its share.
+  std::stable_sort(tiles.begin(), tiles.end(), [](const Tile& a, const Tile& b) { return a.start < b.start; });
 
   // The weights keep their sum, as in a drag, so a new slot's weight still
   // means the same share.
-  std::vector<double>& weights = *CurrentLayoutWeights();
+  std::vector<double> weights = TiledSizes();
   double weightSum = 0.0, sizeSum = 0.0;
   for (double weight : weights) weightSum += weight;
-  for (const Slot& slot : slots) sizeSum += slot.size;
-  windows_.resize(masterStack ? 1 : 0);
+  for (const Tile& tile : tiles) sizeSum += tile.size;
+  order.resize(masterStack ? 1 : 0);
   weights.clear();
-  for (const Slot& slot : slots) {
-    windows_.push_back(slot.hwnd);
-    weights.push_back(slot.size * weightSum / sizeSum);
+  for (const Tile& tile : tiles) {
+    order.push_back(tile.hwnd);
+    weights.push_back(tile.size * weightSum / sizeSum);
   }
+  SetTiledOrder(order);
+  SetTiledSizes(weights);
 
   if (masterStack) {
     const LONG span = (alongX ? SharedGeometry::Height(workArea) : SharedGeometry::Width(workArea)) - gap;
     const LONG master = alongX ? SharedGeometry::Height(frames.front()) : SharedGeometry::Width(frames.front());
-    if (span > 1) masterRatio_ = Layout::ClampSplitRatio(static_cast<double>(std::max<LONG>(1, master)) / span);
+    if (span > 1) state_.masterRatio = Layout::ClampSplitRatio(static_cast<double>(std::max<LONG>(1, master)) / span);
   }
   DebugValidateMutation(L"Workspace::LearnTiledFrames");
 }
@@ -330,21 +333,21 @@ bool Workspace::LearnDwindleResize(
     const RECT& workArea, LONG gap, size_t resizedIndex,
     const MoveSizeGesture& gesture) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::LearnDwindleResize");
-  SyncLayoutState();
-  if (layout_ != TileLayout::Dwindle || windows_.size() < 2 ||
-      resizedIndex >= windows_.size()) {
+  const std::vector<HWND> windows = TiledWindows();
+  if (state_.layout != TileLayout::Dwindle || windows.size() < 2 ||
+      resizedIndex >= windows.size()) {
     return false;
   }
 
   // A drag that changes a divider accepts the shown layout, as size commands
   // do (layout/resize_steps.h). A gesture that changes nothing saves nothing.
-  DwindleState before = SaveDwindleState();
+  const LayoutState before = state_;
   AcceptShownDwindleLayout(workArea, gap);
 
   std::vector<RECT> expectedRects;
   std::vector<Layout::DwindleSplit> splits;
   if (!PlanDwindleCells(*this, workArea, gap, &expectedRects, &splits)) {
-    RestoreDwindleState(std::move(before));
+    state_ = before;
     return false;
   }
 
@@ -392,7 +395,7 @@ bool Workspace::LearnDwindleResize(
         split.firstSpan + firstSpanDelta,
         minimumSpan, split.usableSpan - minimumSpan);
     const double newRatio = Layout::ClampSplitRatio(static_cast<double>(newFirstSpan) / static_cast<double>(split.usableSpan));
-    double& ratio = dwindleRatios_[splitIndex];
+    double& ratio = TiledSize(splitIndex);
     const double shownRatio = ratio;
     MoveRatioToward(ratio, newRatio, fits);
     if (Layout::SplitLeadingSpan(split.usableSpan, Layout::ClampSplitRatio(ratio)) == split.firstSpan) {
@@ -407,12 +410,12 @@ bool Workspace::LearnDwindleResize(
         splitIndex, ratio);
     Diagnostics::RecordEvent(
         L"dwindle divider updated hwnd=%p slot=%zu ratio=%.6f",
-        windows_[resizedIndex], splitIndex, ratio);
+        windows[resizedIndex], splitIndex, ratio);
   };
   applySelectedDivider(selectedVerticalSplit, selectedVerticalDelta);
   applySelectedDivider(selectedHorizontalSplit, selectedHorizontalDelta);
   if (!changed) {
-    RestoreDwindleState(std::move(before));
+    state_ = before;
     return false;
   }
 
@@ -439,10 +442,10 @@ static Layout::BspLayoutResult PlanBspCells(const Workspace& workspace, const RE
 // Accepts the BSP layout as shown, as AcceptShownDwindleLayout does: every
 // divider adaptive fitting holds away from its ratio is saved where it shows.
 bool Workspace::AcceptShownBspLayout(const RECT& workArea, LONG gap) {
-  if (layout_ != TileLayout::Bsp) return false;
+  if (state_.layout != TileLayout::Bsp) return false;
   bool changed = false;
   for (const Layout::BspSplit& split : PlanBspCells(*this, workArea, gap).splits) {
-    double& ratio = bspTree_.SplitRatio(split.node);
+    double& ratio = state_.bsp.SplitRatio(split.node);
     if (split.usableSpan < 2 || Layout::SplitLeadingSpan(split.usableSpan, Layout::ClampSplitRatio(ratio)) == split.firstSpan) {
       continue;
     }
@@ -477,15 +480,15 @@ static std::vector<BspSplitAround> BspSplitsAround(
 bool Workspace::LearnBspResize(
     const RECT& workArea, LONG gap, size_t resizedIndex, const MoveSizeGesture& gesture) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::LearnBspResize");
-  SyncLayoutState();
-  if (layout_ != TileLayout::Bsp || windows_.size() < 2 || resizedIndex >= windows_.size()) return false;
+  const std::vector<HWND> windows = TiledWindows();
+  if (state_.layout != TileLayout::Bsp || windows.size() < 2 || resizedIndex >= windows.size()) return false;
 
   // A drag that changes a divider accepts the shown layout, as in Dwindle.
-  const BspTree before = bspTree_;
+  const LayoutState before = state_;
   AcceptShownBspLayout(workArea, gap);
   const Layout::BspLayoutResult shown = PlanBspCells(*this, workArea, gap);
   const std::vector<BspSplitAround> around =
-      BspSplitsAround(bspTree_, bspTree_.FindLeaf(windows_[resizedIndex]), shown.splits);
+      BspSplitsAround(state_.bsp, state_.bsp.FindLeaf(windows[resizedIndex]), shown.splits);
 
   struct Edge {
     Layout::Axis axis;
@@ -517,7 +520,7 @@ bool Workspace::LearnBspResize(
     const LONG minimumSpan = std::min<LONG>(kMinLearnedResizeSpan, std::max<LONG>(1, (split.usableSpan - 1) / 2));
     // Either edge moving by `delta` grows the first side by it.
     const LONG newFirstSpan = std::clamp<LONG>(split.firstSpan + edge.delta, minimumSpan, split.usableSpan - minimumSpan);
-    double& ratio = bspTree_.SplitRatio(split.node);
+    double& ratio = state_.bsp.SplitRatio(split.node);
     const double saved = ratio;
     MoveRatioToward(ratio, Layout::ClampSplitRatio(static_cast<double>(newFirstSpan) / split.usableSpan), fits);
     if (Layout::SplitLeadingSpan(split.usableSpan, Layout::ClampSplitRatio(ratio)) == split.firstSpan) {
@@ -526,10 +529,10 @@ bool Workspace::LearnBspResize(
     }
     changed = true;
     Diagnostics::RecordEvent(L"bsp divider updated hwnd=%p node=%zu ratio=%.6f",
-                             windows_[resizedIndex], split.node, ratio);
+                             windows[resizedIndex], split.node, ratio);
   }
   if (!changed) {
-    bspTree_ = before;
+    state_ = before;
     return false;
   }
   DebugValidateMutation(L"Workspace::LearnBspResize");

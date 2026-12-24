@@ -153,7 +153,7 @@ static CompanionAbi::TrackedWindowHint MakeTrackedWindowHint(
   }
   hint.desktopId = desktop;
   hint.monitorRect = monitorRect;
-  if (record.state == ManageState::Tiled || (record.state == ManageState::Suspended && record.hasSavedSlot)) {
+  if (record.state == ManageState::Tiled || record.state == ManageState::Suspended) {
     hint.treatment = WindowTreatment::Tiled;
   } else if (record.state == ManageState::Floating) hint.treatment = WindowTreatment::Floating;
   const auto measured = g_publisher.frameMargins.find(record.hwnd);
@@ -257,7 +257,7 @@ static void AppendRestoreHints(const Workspace& workspace, uint32_t workspaceInd
   std::vector<const WindowRecord*> placed;
   for (const auto& member : workspace.Records()) {
     const WindowRecord& record = member.second;
-    if (!record.pinned && ((record.state == ManageState::Suspended && record.hasSavedSlot) ||
+    if (!record.pinned && (record.state == ManageState::Suspended ||
                            (record.state == ManageState::Floating && record.pendingFloatingPlacement))) {
       placed.push_back(&record);
     }

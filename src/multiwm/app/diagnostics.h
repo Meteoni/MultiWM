@@ -550,14 +550,7 @@ static DiagnosticRecordAudit DiagnosticDumpWindowRecord(
                 record.pendingFloatingPlacement->anchor.x, record.pendingFloatingPlacement->anchor.y);
   }
 
-  if (record.hasSavedSlot) {
-    report.Line(
-        L"      savedSlot: index=%zu weight=%.9g hasWeight=%d wasMaster=%d",
-        record.savedSlot.index, record.savedSlot.weight,
-        record.savedSlot.hasWeight ? 1 : 0, record.savedSlot.wasMaster ? 1 : 0);
-  } else {
-    report.Line(L"      savedSlot: none");
-  }
+  if (hasLogicalIndex) report.Line(L"      slot: size=%.9g", state.Slots()[logicalIndex].size);
   return audit;
 }
 

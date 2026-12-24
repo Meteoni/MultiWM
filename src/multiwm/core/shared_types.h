@@ -78,16 +78,15 @@
 // Model invariants
 // ----------------
 // 1. Workspace::records is the authoritative set of logically known HWNDs.
-// 2. Workspace::windows contains only active Tiled records, exactly once each,
-//    in logical layout order.
-// 3. Floating records exist in records but never consume a slot in windows.
-// 4. Suspended records exist in records, do not appear in windows, and preserve
-//    a saved logical slot/weight until restored or explicitly floated/forgotten.
-// 5. Columns/Rows keep one grid weight per active tiled window.
-//    MasterStack/MasterStackH keep one stack weight per non-master active window.
-//    Dwindle keeps one outgoing ratio per active slot. The final slot's ratio
-//    is dormant until another leaf follows it, and survives suspension.
-//    BSP keeps a split tree with one leaf per tiled or maximized window; the
+// 2. Each Tiled or Suspended record has exactly one slot, in layout order; a
+//    Floating record has none.
+// 3. Suspending a window leaves its slot, with its size, where it is; the
+//    layout skips it until the window is restored, floated or forgotten.
+// 4. A slot's size is a weight in Columns, Rows and the stack of Master + Stack,
+//    and the ratio of the split after it in Dwindle (the last one's is dormant
+//    until another window follows). Slots the layout doesn't size, the first of
+//    Master + Stack included, keep the default.
+// 5. BSP keeps a split tree with one leaf per tiled or maximized window; the
 //    tiled order is the order of its active leaves, left to right.
 // 6. A managed HWND has exactly one desktop+monitor workspace owner.
 // 7. Visibility/cloak events are dirty signals; ownership comes from explicit
@@ -96,8 +95,8 @@
 //    Automatic admits unknown HWNDs and migrates managed HWNDs between workspaces;
 //    Manual admits only through explicit commands, forgets minimized members, and
 //    releases membership when a managed HWND moves to another virtual desktop.
-//    Maximized/fullscreen tiled members are suspended and restore to their saved
-//    logical slot when they return to a normal window state.
+//    Maximized/fullscreen tiled members are suspended and restore to their
+//    slot when they return to a normal window state.
 // 9. Floating geometry is remembered independently of tiled geometry. Tiling and
 //    geometry adoption never overwrite the last meaningful floating rectangle.
 //

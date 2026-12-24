@@ -1015,9 +1015,8 @@ static void RunPinnedWindowTests() {
   Workspace suspended = fixture.Load();
   const WindowRecord* record = suspended.Find(hwnd);
   check(record && record->pinned && record->state == ManageState::Suspended &&
-            record->suspensionReason == SuspensionReason::Pinned && record->hasSavedSlot &&
-            record->savedSlot.index == 1 && record->savedSlot.hasWeight &&
-            record->savedSlot.weight == home.GridWeights()[1], "pinning suspends the tile and saves its index and weight");
+            record->suspensionReason == SuspensionReason::Pinned && suspended.LogicalIndex(hwnd) == 1 &&
+            suspended.Slots() == home.Slots(), "pinning suspends the tile and saves its index and weight");
   check(suspended.TiledWindows() == std::vector<HWND>{neighbor} &&
             Layout::RectWidth(FloatingWindowFixture::Frame(neighbor)) > Layout::RectWidth(narrowFrame),
         "the remaining tile closes the gap");
@@ -1049,7 +1048,7 @@ static void RunPinnedWindowTests() {
   Commands::ResizeFocusedWindowDirectly(hwnd, 1, L"Grow window", std::nullopt);
   const RECT afterGrow = FloatingWindowFixture::Frame(hwnd);
   check(afterGrow.right - afterGrow.left > beforeGrow.right - beforeGrow.left &&
-            fixture.Load().Find(hwnd)->hasSavedSlot,
+            fixture.Load().Slots() == home.Slots(),
         "grow changes a pinned window's native frame and preserves its saved tile");
   const RECT movedFrame = FloatingWindowFixture::Frame(hwnd);
   const auto placements = Diagnostics::g_runtime.counters.placementChecks;
@@ -1115,7 +1114,7 @@ static void RunPinnedWindowTests() {
   settle({hwnd});
   floating = fixture.Load();
   check(floating.Find(hwnd) && floating.Find(hwnd)->pinned &&
-            floating.Find(hwnd)->state == ManageState::Floating && !floating.Find(hwnd)->hasSavedSlot,
+            floating.Find(hwnd)->state == ManageState::Floating && floating.LogicalIndex(hwnd) == Workspace::kNotFound,
         "a floating pin stays floating without a saved slot");
   fixture.SetWindowDesktop(fixture.key.desktopId, hwnd);
   settle({hwnd});
@@ -2601,8 +2600,8 @@ static void RunFloatAndTileWindowTests() {
     check(record && EqualRect(&record->floatingRect, &spot),
           "tiling a minimized floating window keeps its floating frame");
     check(record && record->state == ManageState::Suspended &&
-              record->suspensionReason == SuspensionReason::Minimized && record->hasSavedSlot &&
-              !tiled.IsTiled(second),
+              record->suspensionReason == SuspensionReason::Minimized &&
+              tiled.LogicalIndex(second) != Workspace::kNotFound && !tiled.IsTiled(second),
           "and it joins minimized, with its slot kept and no tile planned until it is restored");
   }
   ShowWindow(second, SW_SHOWNOACTIVATE);
@@ -3782,9 +3781,10 @@ static void RunGhostWindowTests() {
   f.Seed(TileLayout::Columns);
   std::vector<DesktopMonitorKey> changed;
   Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Participation, &changed, hung);
-  const WindowRecord* record = f.Load().Find(hung);
+  const Workspace afterMinimize = f.Load();
+  const WindowRecord* record = afterMinimize.Find(hung);
   check(record && record->state == ManageState::Suspended && record->suspensionReason == SuspensionReason::Minimized &&
-            record->hasSavedSlot,
+            afterMinimize.LogicalIndex(hung) != Workspace::kNotFound,
         "a hung window minimized through its ghost is suspended and keeps its slot");
   ShowWindow(ghost, SW_RESTORE);
   Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Participation, &changed, hung);
@@ -7054,7 +7054,7 @@ static void RunDiagnosticReportShapeTest() {
   // recent events of the test before it (RunConformanceLocationTests), and
   // the border colors line ("off" here), and the auto-hidden taskbar line ("off").
   // Intentional report format changes must update this value.
-  if (digest != 0x97fdf7fc93adf2f0ull) {
+  if (digest != 0x06ab31bc5625a502ull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }

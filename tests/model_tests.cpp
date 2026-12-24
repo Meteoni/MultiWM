@@ -29,9 +29,9 @@ struct WorkspaceInspector {
       add(windows.size());
       for (HWND hwnd : windows) add(hwnd);
     };
-    auto addDoubles = [&](const std::vector<double>& values) {
-      add(values.size());
-      for (double value : values) add(value);
+    auto addSlots = [&](const std::vector<LayoutSlot>& slots) {
+      add(slots.size());
+      for (const LayoutSlot& slot : slots) add(slot.window), add(slot.size);
     };
     auto addTree = [&](const BspTree& tree) {
       add(tree.Nodes().size());
@@ -49,34 +49,29 @@ struct WorkspaceInspector {
       generations.push_back(record.minimumGrowthGeneration);
       focus.push_back(record.lastFocusSequence);
     }
-    for (const auto& push : workspace.dwindlePushes_) generations.push_back(push.ownerGeneration);
+    for (const auto& push : workspace.state_.dwindlePushes) generations.push_back(push.ownerGeneration);
     auto rank = [](std::vector<uint64_t> values, uint64_t value) {
       std::sort(values.begin(), values.end());
       values.erase(std::unique(values.begin(), values.end()), values.end());
       return static_cast<size_t>(std::lower_bound(values.begin(), values.end(), value) - values.begin());
     };
 
-    add(workspace.layout_);
-    add(workspace.pausedLayout_.has_value());
-    if (workspace.pausedLayout_) add(*workspace.pausedLayout_);
-    addWindows(workspace.windows_);
-    add(workspace.masterRatio_);
-    addDoubles(workspace.inheritedSlotWeights_);
-    addDoubles(workspace.stackWeights_);
-    addDoubles(workspace.gridWeights_);
-    addDoubles(workspace.dwindleRatios_);
-    add(workspace.dwindlePushes_.size());
-    for (const auto& push : workspace.dwindlePushes_) {
+    const auto& state = workspace.state_;
+    add(state.layout);
+    add(state.pausedLayout.has_value());
+    if (state.pausedLayout) add(*state.pausedLayout);
+    add(state.masterRatio);
+    addSlots(state.slots);
+    add(state.inheritedSizes.size());
+    for (double size : state.inheritedSizes) add(size);
+    add(state.dwindlePushes.size());
+    for (const auto& push : state.dwindlePushes) {
       add(push.split), add(push.owner), add(rank(generations, push.ownerGeneration)), add(push.ratio);
     }
-    addTree(workspace.bspTree_);
-    for (const auto* remembered :
-         {&workspace.rememberedMasterStack_, &workspace.rememberedGrid_, &workspace.rememberedDwindle_}) {
-      addWindows(remembered->order);
-      addDoubles(remembered->weights);
-    }
-    addWindows(workspace.rememberedBsp_.order);
-    addTree(workspace.rememberedBsp_.tree);
+    addTree(state.bsp);
+    addSlots(state.rememberedMasterStack), addSlots(state.rememberedGrid), addSlots(state.rememberedDwindle);
+    addWindows(state.rememberedBspOrder);
+    addTree(state.rememberedBsp);
     add(workspace.lastFocusedWindow_);
 
     std::vector<HWND> known;
@@ -98,15 +93,13 @@ struct WorkspaceInspector {
       add(r.ghostSize.cx), add(r.ghostSize.cy), add(r.lastPlacementResult);
       addRect(r.lastRequestedRect), addRect(r.lastObservedRect), add(r.sizeOrigin), add(r.appFrame.has_value());
       addRect(r.floatingRect), add(r.floatingDpi), add(r.hasFloatingRect);
-      add(r.suspensionReason), add(r.hasSavedSlot);
-      add(r.savedSlot.index), add(r.savedSlot.weight), add(r.savedSlot.hasWeight), add(r.savedSlot.wasMaster);
+      add(r.suspensionReason);
     }
     return out;
   }
   // Whether a switch to BSP now brings BSP's remembered tree back.
   static bool ReturnsToRememberedBsp(const Workspace& workspace) {
-    return !workspace.rememberedBsp_.tree.Empty() &&
-           KeepsSharedOrder(workspace.rememberedBsp_.order, workspace.windows_);
+    return KeepsSharedOrder(workspace.state_.rememberedBspOrder, workspace.TiledWindows());
   }
 };
 }  // namespace Model
@@ -393,7 +386,7 @@ void CheckState(const Workspace& ws, Verdict& verdict) {
     verdict.Require(false, message);
     return;
   }
-  const std::vector<HWND>& tiled = ws.TiledWindows();
+  const std::vector<HWND> tiled = ws.TiledWindows();
   const bool constrained = std::ranges::any_of(tiled, [&](HWND hwnd) { return ws.Find(hwnd)->constraints.valid; });
   const std::vector<Plan> plans = PlanAll(ws);
   if (ws.Layout() != TileLayout::Floating && !tiled.empty()) {

@@ -1131,8 +1131,6 @@ static void RunAdmissionPredictionTests() {
               returning.hwnd = incoming;
               returning.state = reason == SuspensionReason::None ? ManageState::Tiled : ManageState::Suspended;
               returning.suspensionReason = reason;
-              returning.hasSavedSlot = reason != SuspensionReason::None;
-              returning.savedSlot = {99, 0.8, true, true};  // Source slot must not leak into the destination.
               const HWND anchor = position == AutomaticNewWindowPosition::AfterFocused
                                       ? migrated.LastFocusedTiledWindow() : nullptr;
               migrated.AdmitMigrated(returning, anchor);
@@ -2534,6 +2532,13 @@ static void RunRememberedGeometryTests() {
   check(awayAndBack(master, TileLayout::Monocle, [&](Workspace& w) { w.AdmitTiled({.hwnd = e, .pid = 1}); })
                 .StackWeights() == std::vector<double>{stack[0], stack[1], stack[2], 1.0},
         "an opened window joins the stack with a new weight");
+
+  Workspace masterHidden = master;
+  check(masterHidden.Suspend(a, SuspensionReason::Minimized), "minimize the master");
+  masterHidden = awayAndBack(masterHidden, TileLayout::Monocle, [](Workspace&) {});
+  check(masterHidden.Restore(a) && masterHidden.TiledWindows() == master.TiledWindows() &&
+            masterHidden.StackWeights() == stack,
+        "a master minimized over a layout change returns as master; the stack keeps its weights");
 
   Workspace dwindle = make(TileLayout::Dwindle, {a, b, c});
   check(dwindle.StepTiledSize(area, 0, 0, true, 10), "move the first Dwindle divider");
