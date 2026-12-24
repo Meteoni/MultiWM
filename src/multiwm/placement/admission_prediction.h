@@ -27,15 +27,14 @@ static bool AdmitPredictedWindow(Workspace& trial, bool insertAfterFocused) {
   WindowRecord record;
   record.hwnd = kPredictedWindow;
   record.state = ManageState::Tiled;
-  const HWND anchor = insertAfterFocused ? trial.LastFocusedTiledWindow() : nullptr;
-  return anchor ? trial.AdmitTiledAfter(std::move(record), anchor) : trial.AdmitTiled(std::move(record));
+  return trial.AdmitTiled(std::move(record), insertAfterFocused ? trial.LastFocusedTiledWindow() : nullptr);
 }
 
 // Where Automatic discovery would place an unknown, resizable window that has no
 // reported minimum size and matches no window rule, if it were admitted into
 // `workspace` now.
 //
-// - Tiled layouts run the real admission (AdmitTiled, or AdmitTiledAfter the
+// - Tiled layouts run the real admission (AdmitTiled, after the
 //   retained focus when `insertAfterFocused`) on a copy and plan it with
 //   the same planner as arrangement, including alternate BSP tiles. No tiled
 //   frame when `windowLimitReached` (the caller asks

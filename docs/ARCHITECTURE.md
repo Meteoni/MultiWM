@@ -196,9 +196,9 @@ returning to their workspace, and arrival for tiled owners elsewhere. Borders
 belong to the tracked entry, so inactive-desktop owners retain measurements too.
 PID mismatch and retained floating treatment pass through.
 
-Tiled migration uses the same AdmitTiled/AdmitTiledAfter insertion as fresh
-admission. Suspended arrivals reserve that position with Suspend; hidden members
-therefore honour After focused rather than silently appending. Once restored,
+Tiled migration uses the same `AdmitTiled` insertion as fresh admission.
+Suspended arrivals reserve that position; hidden members therefore honour After
+focused rather than silently appending. Once restored,
 they share the destination's published admission tile, without an additional
 layout plan for each inactive window or destination. Arrival prediction keeps the
 record's treatment and does not rerun opening rules. On a Floating-layout

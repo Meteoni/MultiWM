@@ -304,34 +304,14 @@ bool Workspace::AllTiledVisible(const std::vector<HWND>& snapshot) const {
   return std::ranges::all_of(TiledWindows(), [&](HWND hwnd) { return ContainsWindow(snapshot, hwnd); });
 }
 
-// Refresh observation-owned fields only. Participation, admission
-// bookkeeping and previous placement outcomes belong to the model, not the probe.
-// Keep a valid cached constraint report and remembered floating frame when an
-// incoming observation cannot replace them.
-WindowRecord& Workspace::UpsertRecord(WindowRecord record) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::UpsertRecord");
-  auto [it, inserted] = records_.emplace(record.hwnd, record);
-  if (inserted) return it->second;
-
-  WindowRecord& existing = it->second;
-  existing.hwnd = record.hwnd;
-  if (record.pid) existing.pid = record.pid;
-  existing.canMove = record.canMove;
-  existing.canResize = record.canResize;
-  existing.topmost = record.topmost;
-  existing.automaticOverflowMonitorFixed = record.automaticOverflowMonitorFixed;
-  if (record.constraints.valid || !existing.constraints.valid) {
-    if (IsSameDpiMinimumGrowth(existing.constraints, record.constraints)) {
-      existing.minimumGrowthGeneration = NextTilingGeneration();
-    }
-    existing.constraints = record.constraints;
-  }
-  if (!existing.hasFloatingRect) {
-    existing.floatingRect = record.floatingRect;
-    existing.floatingDpi = record.floatingDpi;
-    existing.hasFloatingRect = record.hasFloatingRect;
-  }
-  return existing;
+void Workspace::UpdateWindowTraits(const WindowRecord& live) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::UpdateWindowTraits");
+  WindowRecord* record = FindMutable(live.hwnd);
+  if (!record) return;
+  record->pid = live.pid;
+  record->canMove = live.canMove;
+  record->canResize = live.canResize;
+  record->topmost = live.topmost;
 }
 
 bool Workspace::ActivateTiled(HWND hwnd) {
@@ -355,7 +335,11 @@ bool Workspace::ActivateTiled(HWND hwnd) {
     record->suspensionReason = SuspensionReason::None;
     record->settling = true;
     EraseSlot(hwnd);  // A suspended window returns at the end, not to its slot.
-    AppendTiledSlot(hwnd);
+    InsertSlot(state_.slots.size(), hwnd);
+    if (state_.layout == TileLayout::Bsp) {
+      InsertBspLeaf(hwnd, true, true);  // A maximized window keeps the leaf it has.
+      OrderTiledByBspLeaves();
+    }
     changed = true;
   }
   if (changed) DebugValidateMutation(L"Workspace::ActivateTiled");
@@ -376,38 +360,27 @@ bool Workspace::AdmitFloating(WindowRecord record) {
   return true;
 }
 
-bool Workspace::AdmitTiled(WindowRecord record) {
+bool Workspace::AdmitTiled(WindowRecord record, HWND anchor, SuspensionReason suspended) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::AdmitTiled");
-  if (!record.hwnd) return false;
   const HWND hwnd = record.hwnd;
-  const bool existed = HasRecord(hwnd);
-  if (!existed && !record.tilingGeneration) {
-    record.tilingGeneration = NextTilingGeneration();
-  }
-  UpsertRecord(std::move(record));
-  const bool activated = ActivateTiled(hwnd);
-  return !existed || activated;
-}
+  if (!hwnd || HasRecord(hwnd)) return false;
 
-// Fresh Automatic admission can insert relative to the retained managed focus.
-bool Workspace::AdmitTiledAfter(WindowRecord record, HWND anchor) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::AdmitTiledAfter");
-  const HWND hwnd = record.hwnd;
-  if (!hwnd || HasRecord(hwnd) || !IsTiled(anchor)) {
-    return AdmitTiled(std::move(record));
-  }
-
-  record.state = ManageState::Tiled;
+  if (!record.tilingGeneration) record.tilingGeneration = NextTilingGeneration();
+  record.state = suspended == SuspensionReason::None ? ManageState::Tiled : ManageState::Suspended;
+  record.suspensionReason = suspended;
   record.settling = true;
-  record.suspensionReason = SuspensionReason::None;
-  if (!record.tilingGeneration) {
-    record.tilingGeneration = NextTilingGeneration();
-  }
+  record.pendingFloatingPlacement.reset();
+  const bool keepsBspLeaf = KeepsBspLeaf(record);
   records_.emplace(hwnd, std::move(record));
-  InsertSlot(LogicalIndex(anchor) + 1, hwnd);
-  state_.bsp.SplitLeaf(anchor, hwnd, true);
-  SyncBspTree();
-  DebugValidateMutation(L"Workspace::AdmitTiledAfter");
+
+  const bool afterAnchor = IsTiled(anchor);
+  InsertSlot(afterAnchor ? LogicalIndex(anchor) + 1 : state_.slots.size(), hwnd);
+  if (state_.layout == TileLayout::Bsp && keepsBspLeaf) {
+    if (!afterAnchor || !state_.bsp.SplitLeaf(anchor, hwnd, true)) InsertBspLeaf(hwnd, true, true);
+    if (suspended != SuspensionReason::None) state_.bsp.ClearPendingDirection(hwnd);
+    OrderTiledByBspLeaves();
+  }
+  DebugValidateMutation(L"Workspace::AdmitTiled");
   return true;
 }
 
@@ -471,12 +444,6 @@ void Workspace::EraseSlot(HWND hwnd) {
   ClearMasterSlotSize();
 }
 
-void Workspace::AppendTiledSlot(HWND hwnd, bool followFocus) {
-  InsertSlot(state_.slots.size(), hwnd);
-  if (state_.layout != TileLayout::Bsp) return;
-  InsertBspLeaf(hwnd, followFocus, true);  // A maximized window keeps the leaf it has.
-  OrderTiledByBspLeaves();
-}
 
 void Workspace::SetTiledOrder(const std::vector<HWND>& windows) {
   size_t next = 0;
@@ -661,53 +628,6 @@ Workspace Workspace::EmptyWithInheritedLayoutSettings() const {
   return empty;
 }
 
-bool Workspace::AdmitInitial(
-    WindowRecord record, SuspensionReason reason) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::AdmitInitial");
-  const HWND hwnd = record.hwnd;
-  if (!hwnd || HasRecord(hwnd) || reason == SuspensionReason::Hidden) return false;
-  if (!record.tilingGeneration) {
-    record.tilingGeneration = NextTilingGeneration();
-  }
-
-  record.state = reason == SuspensionReason::None
-                     ? ManageState::Tiled
-                     : ManageState::Suspended;
-  record.suspensionReason = reason;
-  record.settling = true;
-  records_.emplace(hwnd, std::move(record));
-  if (reason == SuspensionReason::None) AppendTiledSlot(hwnd, false);
-  else InsertSlot(state_.slots.size(), hwnd);
-  SyncBspTree();
-  DebugValidateMutation(L"Workspace::AdmitInitial");
-  return true;
-}
-
-bool Workspace::AdmitInitialAfter(
-    WindowRecord record, SuspensionReason reason, HWND anchor) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::AdmitInitialAfter");
-  if (reason == SuspensionReason::None) {
-    return AdmitTiledAfter(std::move(record), anchor);
-  }
-
-  const HWND hwnd = record.hwnd;
-  if (!hwnd || HasRecord(hwnd) || reason == SuspensionReason::Hidden ||
-      !IsTiled(anchor)) {
-    return AdmitInitial(std::move(record), reason);
-  }
-
-  if (!record.tilingGeneration) {
-    record.tilingGeneration = NextTilingGeneration();
-  }
-  record.state = ManageState::Suspended;
-  record.settling = true;
-  record.suspensionReason = reason;
-  records_.emplace(hwnd, std::move(record));
-  InsertSlot(LogicalIndex(anchor) + 1, hwnd);
-  if (reason == SuspensionReason::Maximized) state_.bsp.SplitLeaf(anchor, hwnd);  // Only it keeps a leaf.
-  DebugValidateMutation(L"Workspace::AdmitInitialAfter");
-  return true;
-}
 
 bool Workspace::Restore(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::Restore");
@@ -768,13 +688,6 @@ std::vector<LayoutSlot>* Workspace::RememberedSizesForCurrentLayout() {
   return nullptr;
 }
 
-bool Workspace::ExtractForMigration(HWND hwnd, WindowRecord* outRecord) {
-  RuntimeLifecycle::AssertWmThread(L"Workspace::ExtractForMigration");
-  const WindowRecord* record = Find(hwnd);
-  if (!record) return false;
-  if (outRecord) *outRecord = *record;
-  return Forget(hwnd);
-}
 
 void Workspace::AdmitMigrated(WindowRecord record, HWND anchor) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::AdmitMigrated");
@@ -793,26 +706,15 @@ void Workspace::AdmitMigrated(WindowRecord record, HWND anchor) {
     // A destination workspace admission is newer than its existing members and
     // receives the first opportunity to find a viable destination slot.
     record.tilingGeneration = NextTilingGeneration();
-    record.settling = true;
-    // A floating placement it waited for belonged to the source's Floating
-    // layout; the destination decides its frame afresh.
-    record.pendingFloatingPlacement.reset();
-  }
-  Forget(hwnd);
-
-  // Every tiled arrival uses the same insertion operation as fresh admission.
-  // A suspended arrival reserves that position by suspending the inserted copy;
-  // this includes hidden members, which used to silently append instead.
-  if (record.state == ManageState::Tiled || record.state == ManageState::Suspended) {
-    const SuspensionReason reason = record.state == ManageState::Suspended
-                                        ? record.suspensionReason : SuspensionReason::None;
-    record.state = ManageState::Tiled;
-    record.suspensionReason = SuspensionReason::None;
-    if (anchor && anchor != hwnd) AdmitTiledAfter(std::move(record), anchor);
-    else AdmitTiled(std::move(record));
-    if (reason != SuspensionReason::None) Suspend(hwnd, reason);
+    // AdmitTiled drops a floating placement it waited for, which belonged to
+    // the source's Floating layout: the destination decides its frame afresh.
+    const SuspensionReason suspended =
+        record.state == ManageState::Suspended ? record.suspensionReason : SuspensionReason::None;
+    Forget(hwnd);
+    AdmitTiled(std::move(record), anchor, suspended);
     return;
   }
+  Forget(hwnd);
   records_[hwnd] = std::move(record);
   DebugValidateMutation(L"Workspace::AdmitMigrated");
 }

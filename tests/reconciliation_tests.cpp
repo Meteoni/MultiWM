@@ -1395,7 +1395,7 @@ static void RunFloatingLeaseTests() {
   {
     Workspace suspended;
     suspended.SetLayout(TileLayout::Columns);
-    check(suspended.AdmitInitial(FloatingWindowFixture::Record(hwnd), SuspensionReason::Minimized),
+    check(suspended.AdmitTiled(FloatingWindowFixture::Record(hwnd), nullptr, SuspensionReason::Minimized),
           "hold the window suspended");
     g_workspaces.Save(f.key, suspended);
   }
@@ -2391,7 +2391,7 @@ static void RunPauseWorkspaceTests() {
   const RECT lateArrivalFrame = FloatingWindowFixture::Frame(lateArrival);
   Commands::SetCurrentWorkspaceLayout(TileLayout::Columns, monitor);
   g_wm.managementMode = ManagementMode::Automatic;
-  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {lateArrival}, nullptr, true);
+  Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {lateArrival}, {}, true);
   const Workspace joined = f.Load();
   check(joined.IsTiled(lateArrival) && joined.Find(lateArrival)->hasFloatingRect &&
             EqualRect(&joined.Find(lateArrival)->floatingRect, &lateArrivalFrame),
@@ -2632,6 +2632,65 @@ static void RunFloatAndTileWindowTests() {
 // A window taken off its tile gets a floating spot, also when the overflow move
 // that took it off fails and the window is returned to its desktop: it isn't
 // left at its old tile, over the windows that close the gap.
+// One pass over a snapshot admits each window as it is: tiled, or suspended
+// with its slot reserved. After focused keeps the suspended ones' order.
+static void RunSnapshotAdmissionTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND last = f.CreateTestWindow(nullptr);
+  const HWND minimized = f.CreateTestWindow(nullptr);
+  const HWND alsoMinimized = f.CreateTestWindow(nullptr);
+  const HWND arrival = f.CreateTestWindow(nullptr);
+  const HWND hidden = f.CreateTestWindow(nullptr);
+  ShowWindow(minimized, SW_SHOWMINNOACTIVE);
+  f.Cloak(hidden, true);
+  // Fixture windows are tool windows, which no snapshot lists. For a moment, the
+  // styles of an app window; put back before an installed MultiWM can look.
+  auto listed = [](HWND hwnd, Platform::Windows::SnapshotWindows which) {
+    const LONG_PTR style = SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_SIZEBOX);
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle & ~static_cast<LONG_PTR>(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE));
+    const bool result = Platform::Windows::IsSnapshotWindow(hwnd, which);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    return result;
+  };
+  using Platform::Windows::SnapshotWindows;
+  check(listed(minimized, SnapshotWindows::Visible) && !listed(minimized, SnapshotWindows::ActiveOrCloaked) &&
+            listed(arrival, SnapshotWindows::Active) && !listed(hidden, SnapshotWindows::Active),
+        "only a snapshot of every visible window lists a minimized one");
+  const auto position = g_settings.automaticNewWindowPosition;
+  for (const TileLayout layout : {TileLayout::Columns, TileLayout::Bsp}) {
+    for (const bool afterFocused : {true, false}) {
+      g_settings.automaticNewWindowPosition =
+          afterFocused ? AutomaticNewWindowPosition::AfterFocused : AutomaticNewWindowPosition::LastSlot;
+      Workspace workspace;
+      workspace.SetLayout(layout);
+      for (HWND window : {f.hwnd, last}) workspace.AdmitTiled(FloatingWindowFixture::Record(window));
+      workspace.RememberFocusedWindow(f.hwnd);
+      const auto admitted =
+          Reconcile::AdmitSnapshot(workspace, {minimized, f.hwnd, hidden, arrival}, true);
+      check(admitted.size() == 2 && !workspace.HasRecord(hidden) && workspace.IsTiled(arrival) &&
+                workspace.Find(minimized)->suspensionReason == SuspensionReason::Minimized,
+            "a snapshot admits unknown windows as they are, and no cloaked one");
+      check(!afterFocused || (workspace.LogicalIndex(minimized) == 1 && workspace.TiledIndex(arrival) == 1),
+            "After focused puts both kinds of arrival right after the focused tile");
+      check(workspace.Validate(f.key), "the admitted workspace is valid");
+    }
+  }
+  g_settings.automaticNewWindowPosition = AutomaticNewWindowPosition::AfterFocused;
+  Workspace burst;
+  burst.SetLayout(TileLayout::Columns);
+  for (HWND window : {f.hwnd, last}) burst.AdmitTiled(FloatingWindowFixture::Record(window));
+  burst.RememberFocusedWindow(f.hwnd);
+  ShowWindow(alsoMinimized, SW_SHOWMINNOACTIVE);
+  Reconcile::AdmitSnapshot(burst, {minimized, alsoMinimized}, true);
+  check(burst.LogicalIndex(minimized) == 1 && burst.LogicalIndex(alsoMinimized) == 2 && burst.LogicalIndex(last) == 3,
+        "suspended arrivals keep the snapshot's order after the focused tile");
+  g_settings.automaticNewWindowPosition = position;
+  std::printf("Passed snapshot admission checks.\n");
+}
+
 static void RunOverflowRollbackSpotTests() {
   CheckCounter check;
   FloatingWindowFixture f(check);
@@ -2896,12 +2955,12 @@ static void RunBspDragTests() {
     vertical.SetLayout(TileLayout::Bsp);
     if (accepted == Zone::Top) {
       vertical.AdmitTiled(FloatingWindowFixture::Record(target));
-      vertical.AdmitTiledAfter(FloatingWindowFixture::Record(source), target);
-      vertical.AdmitTiledAfter(FloatingWindowFixture::Record(sibling), target);
+      vertical.AdmitTiled(FloatingWindowFixture::Record(source), target);
+      vertical.AdmitTiled(FloatingWindowFixture::Record(sibling), target);
     } else {
       vertical.AdmitTiled(FloatingWindowFixture::Record(source));
-      vertical.AdmitTiledAfter(FloatingWindowFixture::Record(sibling), source);
-      vertical.AdmitTiledAfter(FloatingWindowFixture::Record(target), sibling);
+      vertical.AdmitTiled(FloatingWindowFixture::Record(sibling), source);
+      vertical.AdmitTiled(FloatingWindowFixture::Record(target), sibling);
     }
     vertical.SetBspSplitDirection(vertical.Bsp().Parent(vertical.Bsp().FindLeaf(target)), Layout::Axis::Y);
     const Zone rejected = accepted == Zone::Top ? Zone::Bottom : Zone::Top;
@@ -2914,8 +2973,8 @@ static void RunBspDragTests() {
   Workspace adaptiveDrop;
   adaptiveDrop.SetLayout(TileLayout::Bsp);
   adaptiveDrop.AdmitTiled(FloatingWindowFixture::Record(sibling));
-  adaptiveDrop.AdmitTiledAfter(FloatingWindowFixture::Record(target), sibling);
-  adaptiveDrop.AdmitTiledAfter(FloatingWindowFixture::Record(source), sibling);
+  adaptiveDrop.AdmitTiled(FloatingWindowFixture::Record(target), sibling);
+  adaptiveDrop.AdmitTiled(FloatingWindowFixture::Record(source), sibling);
   adaptiveDrop.UpdateConstraints(sibling, {802, 542, 192, true});
   adaptiveDrop.UpdateConstraints(source, {778, 989, 192, true});
   adaptiveDrop.UpdateConstraints(target, {1178, 1190, 192, true});
@@ -2938,8 +2997,8 @@ static void RunBspDragTests() {
   Workspace offEdge;
   offEdge.SetLayout(TileLayout::Bsp);
   offEdge.AdmitTiled(FloatingWindowFixture::Record(source));
-  offEdge.AdmitTiledAfter(FloatingWindowFixture::Record(target), source);
-  offEdge.AdmitTiledAfter(FloatingWindowFixture::Record(sibling), target);
+  offEdge.AdmitTiled(FloatingWindowFixture::Record(target), source);
+  offEdge.AdmitTiled(FloatingWindowFixture::Record(sibling), target);
   offEdge.SetBspSplitDirection(offEdge.Bsp().Parent(offEdge.Bsp().FindLeaf(target)), Layout::Axis::X);
   const Platform::Monitors::WorkspaceMetrics offEdgeMetrics{{0, 0, 1000, 600}, 96, 0};
   check(offEdge.StepTiledSize(offEdgeMetrics.workArea, 0, offEdge.TiledIndex(source), false, 20),
@@ -5601,8 +5660,8 @@ static void RunFloatingArrivalTests() {
   bspKey.desktopId.Data1 = 0xB5B;
 
   Workspace floating = f.Load();
-  WindowRecord record;
-  check(floating.ExtractForMigration(hwnd, &record), "take it out of the Floating workspace");
+  const WindowRecord record = *floating.Find(hwnd);
+  check(floating.Forget(hwnd), "take it out of the Floating workspace");
   g_workspaces.Save(floatingKey, floating);
 
   auto ownerState = [&](const DesktopMonitorKey& key) {
@@ -6792,7 +6851,7 @@ static void RunSettledWindowRecoveryTests() {
       if (splitFocused) g_settings.automaticNewWindowPosition = AutomaticNewWindowPosition::AfterFocused;
 
       Workspace suspended = established;
-      check(suspended.AdmitInitial(newcomer, SuspensionReason::Minimized), "reserve a BSP restore");
+      check(suspended.AdmitTiled(newcomer, nullptr, SuspensionReason::Minimized), "reserve a BSP restore");
       const auto restoreHint = Placement::PredictRestoredFrame(suspended, d, metrics);
 
       Workspace workspace = established;
@@ -6801,9 +6860,7 @@ static void RunSettledWindowRecoveryTests() {
       } else {
         Workspace away = makeWorkspace(TileLayout::Bsp, {{d, 1}});
         away.UpdateConstraints(d, newcomer.constraints);
-        WindowRecord returning;
-        check(away.ExtractForMigration(d, &returning), "extract a tiled window returning from another workspace");
-        workspace.AdmitMigrated(std::move(returning));
+        workspace.AdmitMigrated(*away.Find(d));
       }
       std::vector<RECT> rects;
       check(Layout::PlanOrTurnNewBspSplit(workspace, metrics.workArea, metrics.gap, &rects) ==
@@ -8021,7 +8078,7 @@ static void RunOverflowFloatPredictionTests() {
     const auto prediction = Placement::PredictAutomaticAdmission(workspace, metrics, false, false);
 
     Workspace admitted = workspace;
-    if (!Reconcile::AdmitUntrackedSnapshot(admitted, {incoming}, true, true)) std::exit(1);
+    if (Reconcile::AdmitSnapshot(admitted, {incoming}, true).empty()) std::exit(1);
     const bool largerMinimum = random(2) == 0;
     if (largerMinimum) {
       admitted.UpdateConstraints(incoming, {1 + static_cast<LONG>(random(1000)), 1 + static_cast<LONG>(random(600)),
@@ -8299,6 +8356,7 @@ int main() {
   RunTileWorkspaceToggleTests();
   RunPauseWorkspaceTests();
   RunFloatAndTileWindowTests();
+  RunSnapshotAdmissionTests();
   RunOverflowRollbackSpotTests();
   RunDepartureProofTests();
   RunDraggedWindowPlacementTests();

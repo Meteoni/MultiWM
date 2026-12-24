@@ -338,6 +338,9 @@ class Workspace {
   // had none, even when it returns false.
   bool UpdateConstraints(HWND hwnd, const WindowConstraints& constraints);
   bool UpdateGhostSize(HWND hwnd, SIZE size);
+  // Takes over from `live`, a fresh observation of its window, what the window
+  // is and allows: its process, whether it moves, resizes and stays on top.
+  void UpdateWindowTraits(const WindowRecord& live);
   // Stores the floating frame (physical pixels, captured at `dpi`) to restore
   // when floated again. Returns false for an empty frame or an unchanged value.
   bool RememberFloatingGeometry(HWND hwnd, const RECT& frame, UINT dpi);
@@ -441,24 +444,12 @@ class Workspace {
   bool ActivateTiled(HWND hwnd);
   // Adds an unknown window as Floating. False if `record.hwnd` is null or known.
   bool AdmitFloating(WindowRecord record);
-  // Adds `record` as Tiled at the end; in BSP, by splitting the shallowest
-  // tiled leaf. If the window is already known, refreshes its observations and
-  // re-tiles it (a suspended one returns to its BSP leaf). True when added or re-tiled.
-  // Exception to the convention: for a known window that is already tiled this
-  // returns false but still refreshes its observed fields from `record`.
-  bool AdmitTiled(WindowRecord record);
-  // Like AdmitTiled, but inserts right after `anchor` when `anchor` is tiled and
-  // the window is new (in BSP, by splitting `anchor`'s leaf). Otherwise behaves
-  // exactly like AdmitTiled.
-  bool AdmitTiledAfter(WindowRecord record, HWND anchor);
-  // Adds a window found while the workspace is first created. With
-  // reason == None it is tiled at the end; Minimized/Maximized admits it as
-  // Suspended with a slot at the end. False for Hidden or a known window.
-  bool AdmitInitial(WindowRecord record, SuspensionReason reason);
-  // AdmitInitial that puts the window's slot right after `anchor`
-  // when `anchor` is tiled; otherwise identical to AdmitInitial.
-  bool AdmitInitialAfter(
-      WindowRecord record, SuspensionReason reason, HWND anchor);
+  // Adds an unknown window to the layout, settling: its slot right after
+  // `anchor` when that is tiled, else at the end. In BSP it splits `anchor`'s
+  // leaf, else the one InsertBspLeaf chooses. With a `suspended` reason it is
+  // Suspended and only reserves that slot (in BSP a maximized one also its leaf).
+  // False if `record.hwnd` is null or known.
+  bool AdmitTiled(WindowRecord record, HWND anchor = nullptr, SuspensionReason suspended = SuspensionReason::None);
   // Takes a tiled window out of the layout; it keeps its slot. On an already
   // suspended window, updates the reason (true if it differed).
   bool Suspend(HWND hwnd, SuspensionReason reason);
@@ -478,10 +469,8 @@ class Workspace {
   // Migration carries the record, not its old weights: the destination decides
   // order and weights according to its own layout.
 
-  // Copies the record into `outRecord` (optional), then Forget()s it here.
-  bool ExtractForMigration(HWND hwnd, WindowRecord* outRecord);
-  // Tiled arrivals use the same insertion as admission: after a tiled `anchor`
-  // or at the end. Suspended arrivals reserve that slot; floating stays floating.
+  // Adds a record Forget() took from another workspace. Tiled and suspended
+  // arrivals are admitted as AdmitTiled does; floating stays floating.
   // A tiled or suspended arrival drops any floating placement it was waiting for.
   // Never a pin: pins stay with their workspace (Reconcile::MigrateManagedWindow
   // refuses them), and one would arrive tiled, breaking the invariants.
@@ -556,17 +545,11 @@ class Workspace {
  private:
   // tests/model_tests.cpp reads the whole state, to tell visited states apart.
   friend struct WorkspaceInspector;
-  // Merge observations without replacing participation/admission bookkeeping.
-  WindowRecord& UpsertRecord(WindowRecord record);
   WindowRecord* FindMutable(HWND hwnd);
   // Adds a slot for `hwnd` at `index`, with a new slot's size.
   void InsertSlot(size_t index, HWND hwnd);
   // Removes `hwnd`'s slot, if it has one.
   void EraseSlot(HWND hwnd);
-  // Adds a tiled window's slot at the end. `followFocus`: BSP only, see
-  // InsertBspLeaf. Windows found while a workspace is first created don't
-  // follow focus, so they lay out evenly.
-  void AppendTiledSlot(HWND hwnd, bool followFocus = true);
   // Puts `windows`, the tiled windows in another order, in the tiled slots. The
   // slots keep their sizes and suspended windows theirs.
   void SetTiledOrder(const std::vector<HWND>& windows);

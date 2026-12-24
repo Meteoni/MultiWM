@@ -196,30 +196,44 @@ static bool InsertsAfterFocusedWindow(bool useAutomaticAdmissionPolicy) {
       g_settings.automaticNewWindowPosition == AutomaticNewWindowPosition::AfterFocused;
 }
 
-// Admits one window found while creating a brand-new workspace. Hidden windows are
-// skipped; minimized/maximized windows are admitted as Suspended.
-static bool AdmitInitialObservedWindow(
-    Workspace& workspace, HWND hwnd, bool useAutomaticAdmissionPolicy) {
-  if (!hwnd || !IsWindow(hwnd) || !IsAdmissionCandidate(workspace, hwnd, useAutomaticAdmissionPolicy)) {
-    return false;
-  }
-  const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(hwnd);
-  if (reason == SuspensionReason::Hidden) return false;
-  if (auto floating = MakeFloatingAdmissionRecord(hwnd, useAutomaticAdmissionPolicy)) {
-    return workspace.AdmitFloating(std::move(*floating));
-  }
-  return workspace.AdmitInitial(MakeTiledAdmissionRecord(hwnd), reason);
-}
+// Admits the windows of `snapshot` that no workspace knows, each as it is now:
+// floating when a rule says so, suspended with its slot reserved when minimized
+// or maximized, else tiled. Hidden ones are left out. New slots go to the end or
+// after the focused tile (InsertsAfterFocusedWindow). Returns the windows it
+// admitted.
+static std::vector<HWND> AdmitSnapshot(
+    Workspace& workspace, const std::vector<HWND>& snapshot, bool useAutomaticAdmissionPolicy) {
+  std::vector<HWND> admitted;
+  const bool afterFocused = InsertsAfterFocusedWindow(useAutomaticAdmissionPolicy);
+  const HWND focused = afterFocused ? workspace.LastFocusedTiledWindow() : nullptr;
+  HWND anchor = focused;
 
-static bool SeedInitialSnapshot(
-    Workspace& workspace, const std::vector<HWND>& initialSnapshot,
-    bool useAutomaticAdmissionPolicy) {
-  bool changed = false;
-  for (HWND hwnd : initialSnapshot) {
-    changed |= AdmitInitialObservedWindow(
-        workspace, hwnd, useAutomaticAdmissionPolicy);
+  auto admit = [&](HWND hwnd, HWND after, SuspensionReason reason) {
+    auto floating = MakeFloatingAdmissionRecord(hwnd, useAutomaticAdmissionPolicy);
+    if (floating ? workspace.AdmitFloating(std::move(*floating))
+                 : workspace.AdmitTiled(MakeTiledAdmissionRecord(hwnd), after, reason)) {
+      admitted.push_back(hwnd);
+    }
+  };
+
+  std::vector<std::pair<HWND, SuspensionReason>> suspended;
+  for (HWND hwnd : snapshot) {
+    if (!IsAdmissionCandidate(workspace, hwnd, useAutomaticAdmissionPolicy)) continue;
+    const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(hwnd);
+    if (reason == SuspensionReason::Hidden) continue;
+    if (focused && reason != SuspensionReason::None) {
+      suspended.emplace_back(hwnd, reason);
+      continue;
+    }
+    admit(hwnd, anchor, reason);
+    if (afterFocused && workspace.IsTiled(hwnd) && LayoutPolicyOf(workspace.Layout()).burstChainsArrivals) {
+      anchor = hwnd;
+    }
   }
-  return changed;
+  // These all go right after the focused tile, so the last goes in first to
+  // keep the snapshot's order.
+  for (auto it = suspended.rbegin(); it != suspended.rend(); ++it) admit(it->first, focused, it->second);
+  return admitted;
 }
 
 static bool RestoreSuspendedSnapshot(
@@ -274,79 +288,6 @@ static void RememberFramesBeforeTiling(
   }
 }
 
-static bool AdmitUntrackedSnapshot(
-    Workspace& workspace, const std::vector<HWND>& snapshot, bool allowAdmission,
-    bool useAutomaticAdmissionPolicy = false,
-    std::vector<HWND>* admittedWindows = nullptr) {
-  if (!allowAdmission) return false;
-
-  const bool afterFocused = InsertsAfterFocusedWindow(useAutomaticAdmissionPolicy);
-  HWND anchor = afterFocused ? workspace.LastFocusedTiledWindow() : nullptr;
-
-  bool changed = false;
-  for (HWND hwnd : snapshot) {
-    if (!IsAdmissionCandidate(workspace, hwnd, useAutomaticAdmissionPolicy)) continue;
-
-    if (auto floating = MakeFloatingAdmissionRecord(hwnd, useAutomaticAdmissionPolicy)) {
-      if (workspace.AdmitFloating(std::move(*floating))) {
-        changed = true;
-        if (admittedWindows) admittedWindows->push_back(hwnd);
-      }
-      continue;
-    }
-
-    WindowRecord record = MakeTiledAdmissionRecord(hwnd);
-    const bool admitted = anchor ? workspace.AdmitTiledAfter(std::move(record), anchor)
-                                 : workspace.AdmitTiled(std::move(record));
-    if (!admitted) continue;
-    changed = true;
-    if (admittedWindows) admittedWindows->push_back(hwnd);
-
-    if (afterFocused && LayoutPolicyOf(workspace.Layout()).burstChainsArrivals) anchor = hwnd;
-  }
-  return changed;
-}
-
-// Automatic discovery can observe a new window while Windows still reports it as
-// minimized, maximized, or fullscreen. Such HWNDs belong to the workspace
-// logically but must not enter the active tiling set until restored.
-static bool AdmitUntrackedSuspendedSnapshot(
-    Workspace& workspace, const std::vector<HWND>& snapshot, bool allowAdmission,
-    bool useAutomaticAdmissionPolicy = false) {
-  if (!allowAdmission) return false;
-
-  const HWND anchor = InsertsAfterFocusedWindow(useAutomaticAdmissionPolicy)
-      ? workspace.LastFocusedTiledWindow() : nullptr;
-
-  auto admitOne = [&](HWND hwnd) {
-    if (!IsAdmissionCandidate(workspace, hwnd, useAutomaticAdmissionPolicy)) return false;
-
-    const SuspensionReason reason = Platform::Windows::GetPhysicalSuspensionReason(hwnd);
-    if (reason != SuspensionReason::Minimized && reason != SuspensionReason::Maximized) {
-      return false;
-    }
-
-    if (auto floating = MakeFloatingAdmissionRecord(hwnd, useAutomaticAdmissionPolicy)) {
-      return workspace.AdmitFloating(std::move(*floating));
-    }
-    WindowRecord record = MakeTiledAdmissionRecord(hwnd);
-    return anchor ? workspace.AdmitInitialAfter(std::move(record), reason, anchor)
-                  : workspace.AdmitInitial(std::move(record), reason);
-  };
-
-  bool changed = false;
-  if (anchor) {
-    // Each suspended member targets the same logical point after the anchor.
-    // Reverse traversal preserves the snapshot's original order.
-    for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it) {
-      changed |= admitOne(*it);
-    }
-  } else {
-    for (HWND hwnd : snapshot) changed |= admitOne(hwnd);
-  }
-  return changed;
-}
-
 // Tile Workspace: learns the order and weights of Master + Stack and the grid
 // layouts from where their windows are. Other layouts keep their model: the
 // geometry can't express a BSP tree or Dwindle's ratios, and rebuilding them
@@ -365,13 +306,7 @@ static bool AdoptSnapshotGeometryIfEligible(
   std::vector<RECT> frames;
   for (HWND hwnd : tiled) {
     // What the window allows may have changed since it was admitted.
-    const WindowRecord live = Platform::Windows::MakeWindowRecord(hwnd);
-    WindowRecord record = *workspace.Find(hwnd);
-    record.pid = live.pid;
-    record.canMove = live.canMove;
-    record.canResize = live.canResize;
-    record.topmost = live.topmost;
-    workspace.AdmitTiled(std::move(record));
+    workspace.UpdateWindowTraits(Platform::Windows::MakeWindowRecord(hwnd));
     workspace.ImportAppFrame(hwnd);
 
     RECT frame{};
@@ -394,12 +329,14 @@ static bool EnsureWorkspaceFromSnapshot(HMONITOR monitor, bool adoptCurrentGeome
   Platform::Monitors::WorkspaceMetrics metrics;
   if (!Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) return false;
 
-  const std::vector<HWND> snapshot = Platform::Windows::CollectTileWindows(monitor, key.desktopId);
+  using Platform::Windows::SnapshotWindows;
+  const std::vector<HWND> snapshot =
+      Platform::Windows::CollectWindowsOnMonitor(monitor, key.desktopId, SnapshotWindows::Active);
   Workspace workspace;
   const bool workspaceExisted = g_workspaces.Load(key, &workspace);
   const std::vector<HWND> initialSnapshot = workspaceExisted
       ? std::vector<HWND>{}
-      : Platform::Windows::CollectWorkspaceWindowsForInitialization(monitor, key.desktopId);
+      : Platform::Windows::CollectWindowsOnMonitor(monitor, key.desktopId, SnapshotWindows::Visible);
 
   if (!ValidateSnapshotDesktop(key.desktopId)) return false;
   ReconcileTrackedSnapshotOwnership(key, workspaceExisted ? snapshot : initialSnapshot);
@@ -408,9 +345,7 @@ static bool EnsureWorkspaceFromSnapshot(HMONITOR monitor, bool adoptCurrentGeome
   std::unordered_set<HWND> known;
   for (const auto& [hwnd, record] : workspace.Records()) known.insert(hwnd);
   if (!workspaceExisted) {
-    SeedInitialSnapshot(
-        workspace, initialSnapshot,
-        RuntimeLifecycle::IsAutomaticMode() && !adoptCurrentGeometry);
+    AdmitSnapshot(workspace, initialSnapshot, RuntimeLifecycle::IsAutomaticMode() && !adoptCurrentGeometry);
   }
 
   // Tile Workspace may readopt current geometry, but it never bypasses native
@@ -419,7 +354,7 @@ static bool EnsureWorkspaceFromSnapshot(HMONITOR monitor, bool adoptCurrentGeome
 
   RestoreSuspendedSnapshot(workspace, snapshot);
   if (adoptCurrentGeometry) ReadoptFloatingSnapshot(workspace, snapshot, metrics.dpi);
-  AdmitUntrackedSnapshot(workspace, snapshot, true, false);
+  AdmitSnapshot(workspace, snapshot, false);
   if (adoptCurrentGeometry && RuntimeLifecycle::IsManualMode()) {
     RememberFramesBeforeTiling(workspace, known, metrics.dpi);
   }
@@ -480,8 +415,10 @@ static bool MigrateManagedWindow(HWND hwnd, const DesktopMonitorKey& targetKey) 
   const TileLayout sourceLayout = source.Layout();
   const bool wasFocused = source.LastFocusedWindow() == hwnd;
 
-  WindowRecord record;
-  if (!source.ExtractForMigration(hwnd, &record)) return false;
+  const WindowRecord* owned = source.Find(hwnd);
+  if (!owned) return false;
+  WindowRecord record = *owned;
+  source.Forget(hwnd);
   const bool needsFloatingFrame = ArrivalNeedsFloatingFrame(sourceLayout, record);
 
   HWND insertionAnchor = nullptr;
@@ -774,8 +711,8 @@ static std::vector<std::vector<HWND>> CollectDirtySuspendedWindowsForMonitors(
   }
 
   for (HWND hwnd : dirtyWindows) {
-    if (!hwnd || !IsWindow(hwnd) || Platform::Windows::IsWindowTrackedInAnyState(hwnd)) continue;
-    if (!IsWindowVisible(hwnd) || !Platform::Windows::WindowCanBeManaged(hwnd) || !IsWindowEnabled(hwnd)) {
+    if (!hwnd || !IsWindow(hwnd) || Platform::Windows::IsWindowTrackedInAnyState(hwnd) ||
+        !Platform::Windows::IsSnapshotWindow(hwnd, Platform::Windows::SnapshotWindows::Visible)) {
       continue;
     }
 
@@ -814,12 +751,14 @@ struct WorkspaceDiscovery {
 // may query native windows and save ownership repairs, which mark the workspaces
 // they change to be arranged; nothing is placed here (arrangement places new
 // floating windows). Saved means the requested workspace itself was saved. Input
-// snapshots are never retained. With `rememberArrivalFrames` (as a pause ends),
-// each window it newly tiles keeps its current frame, where it was before it was
-// tiled, for the next pause to return it to (RememberFramesBeforeTiling).
+// snapshots are never retained. `suspendedSnapshot` lists minimized and maximized
+// windows to admit too: otherwise only a new workspace takes those in. With
+// `rememberArrivalFrames` (as a pause ends), each window it newly tiles keeps its
+// current frame, where it was before it was tiled, for the next pause to return
+// it to (RememberFramesBeforeTiling).
 static WorkspaceDiscovery DiscoverWorkspaceWindows(
     HMONITOR monitor, const GUID& desktopId, const std::vector<HWND>& snapshot,
-    const std::vector<HWND>* suspendedSnapshot = nullptr, bool rememberArrivalFrames = false) {
+    const std::vector<HWND>& suspendedSnapshot = {}, bool rememberArrivalFrames = false) {
   WorkspaceDiscovery result;
   if (!Platform::Monitors::IsLiveMonitorHandle(monitor)) return result;
 
@@ -829,7 +768,7 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
   const bool admitUntracked = RuntimeLifecycle::IsAutomaticMode();
   const bool initializing = admitUntracked && !g_workspaces.Contains(key);
   const std::vector<HWND> initialSnapshot = initializing
-      ? Platform::Windows::CollectWorkspaceWindowsForInitialization(monitor, desktopId)
+      ? Platform::Windows::CollectWindowsOnMonitor(monitor, desktopId, Platform::Windows::SnapshotWindows::Visible)
       : std::vector<HWND>{};
 
   if (!ValidateSnapshotDesktop(desktopId)) {
@@ -847,23 +786,19 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
     for (const auto& [hwnd, record] : workspace.Records()) known.insert(hwnd);
   }
 
-  if (initializing &&
-      SeedInitialSnapshot(workspace, initialSnapshot, true)) {
+  if (initializing && !AdmitSnapshot(workspace, initialSnapshot, true).empty()) {
     hasState = true;
     changed = true;
   }
   changed |= RestoreSuspendedSnapshot(workspace, snapshot);
 
   std::vector<HWND> newlyAdmittedWindows;
-  if (AdmitUntrackedSnapshot(
-          workspace, snapshot, admitUntracked, true,
-          &newlyAdmittedWindows)) {
-    hasState = true;
-    changed = true;
+  if (admitUntracked) {
+    std::vector<HWND> arrivals = snapshot;
+    arrivals.insert(arrivals.end(), suspendedSnapshot.begin(), suspendedSnapshot.end());
+    newlyAdmittedWindows = AdmitSnapshot(workspace, arrivals, true);
   }
-  if (suspendedSnapshot &&
-      AdmitUntrackedSuspendedSnapshot(
-          workspace, *suspendedSnapshot, admitUntracked, true)) {
+  if (!newlyAdmittedWindows.empty()) {
     hasState = true;
     changed = true;
   }
@@ -912,10 +847,11 @@ static void DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArr
 
   std::vector<HMONITOR> monitors{monitor};
   RouteNewWindows(monitors);
-  const auto snapshots = Platform::Windows::CollectTileWindowsForMonitors(monitors, currentDesktop);
+  const auto snapshots = Platform::Windows::CollectWindowsByMonitor(
+      monitors, currentDesktop, Platform::Windows::SnapshotWindows::Active);
   for (size_t i = 0; i < monitors.size(); ++i) {
     const auto discovery =
-        DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i], nullptr, rememberArrivalFrames);
+        DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i], {}, rememberArrivalFrames);
     // An unchanged workspace may still need its layout applied again.
     if (g_workspaces.Contains(discovery.key)) Placement::MarkArrangeDue(discovery.key);
     // Before arranging, as in DiscoverAndArrangeMonitors: Make master places a
@@ -936,51 +872,6 @@ static void EnumerateCurrentMonitors(std::vector<HMONITOR>& monitors) {
         return TRUE;
       },
       reinterpret_cast<LPARAM>(&monitors));
-}
-
-// During a virtual-desktop switch, DWM cloaks and uncloaks windows one at a time.
-// Snapshot otherwise eligible windows by desktop GUID while deliberately ignoring
-// that transient cloak bit. Known membership therefore survives the transition;
-// the admission boundary defers unknown cloaked HWNDs to the settled pass.
-static std::vector<HWND> GetTileWindowsAfterDesktopSwitch(
-    HMONITOR monitor, const GUID& desktopId) {
-  std::vector<HWND> windows;
-  if (!monitor) return windows;
-
-  struct EnumContext {
-    HMONITOR targetMonitor;
-    GUID desktopId;
-    std::vector<HWND>* windowList;
-  } context = {monitor, desktopId, &windows};
-
-  ++Diagnostics::g_runtime.counters.enumWindowsPasses;
-  EnumWindows(
-      [](HWND hwnd, LPARAM lParam) WINAPI -> BOOL {
-        ++Diagnostics::g_runtime.counters.enumWindowsVisited;
-        auto* ctx = reinterpret_cast<EnumContext*>(lParam);
-
-        if (Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) return TRUE;
-        if (!Platform::Windows::WindowCanBeManaged(hwnd)) return TRUE;
-        if (!Platform::Windows::IsWindowTrackedInAnyState(hwnd) && !IsWindowEnabled(hwnd)) return TRUE;
-
-        // Monitor first: it is a local read, while the desktop query is a
-        // synchronous call into the shell. Each window is on one monitor, so a
-        // per-monitor scan asks the shell about it once, not once per monitor.
-        if (Platform::Windows::GetWindowPhysicalMonitor(hwnd) != ctx->targetMonitor) return TRUE;
-
-        GUID windowDesktop{};
-        if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &windowDesktop) ||
-            !IsEqualGUID(windowDesktop, ctx->desktopId)) {
-          return TRUE;
-        }
-
-        ctx->windowList->push_back(hwnd);
-        ++Diagnostics::g_runtime.counters.tileCandidatesCollected;
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&context));
-
-  return windows;
 }
 
 // Native CurrentVirtualDesktopChanged is the authoritative workspace transition
@@ -1022,8 +913,13 @@ static void HandleVirtualDesktopChanged() {
 
   std::vector<HMONITOR> monitors;
   EnumerateCurrentMonitors(monitors);
-  for (HMONITOR monitor : monitors) {
-    DiscoverWorkspaceWindows(monitor, currentDesktop, GetTileWindowsAfterDesktopSwitch(monitor, currentDesktop));
+  // DWM cloaks and uncloaks windows one at a time during a switch, so known
+  // windows count whether cloaked or not. Admission leaves unknown cloaked ones
+  // to the settled pass.
+  const auto snapshots = Platform::Windows::CollectWindowsByMonitor(
+      monitors, currentDesktop, Platform::Windows::SnapshotWindows::ActiveOrCloaked);
+  for (size_t i = 0; i < monitors.size(); ++i) {
+    DiscoverWorkspaceWindows(monitors[i], currentDesktop, snapshots[i]);
   }
 
   // Coalesce the remaining shell burst for discovery/fallback and the unconditional
@@ -1203,7 +1099,7 @@ static void DiscoverAndArrangeMonitors(
     const std::vector<std::vector<HWND>>& suspendedSnapshots) {
   for (size_t monitorIndex = 0; monitorIndex < monitors.size(); ++monitorIndex) {
     const auto discovery = DiscoverWorkspaceWindows(
-        monitors[monitorIndex], currentDesktop, snapshots[monitorIndex], &suspendedSnapshots[monitorIndex]);
+        monitors[monitorIndex], currentDesktop, snapshots[monitorIndex], suspendedSnapshots[monitorIndex]);
     const bool saved = discovery.status == WorkspaceDiscoveryStatus::Saved;
     if (saved || (g_wm.lifecycle.rearrangeDesktop && g_workspaces.Contains(discovery.key))) {
       Placement::MarkArrangeDue(discovery.key);
@@ -1316,7 +1212,7 @@ static void ReconcileDeferredLifecycle() {
       CollectMonitorsForPass(currentDesktop, missedDesktopSwitch, dirtyWindows);
   RouteNewWindows(monitors);
   const std::vector<std::vector<HWND>> snapshots =
-      Platform::Windows::CollectTileWindowsForMonitors(monitors, currentDesktop);
+      Platform::Windows::CollectWindowsByMonitor(monitors, currentDesktop, Platform::Windows::SnapshotWindows::Active);
   const std::vector<std::vector<HWND>> suspendedSnapshots =
       CollectDirtySuspendedWindowsForMonitors(dirtyWindows, monitors, currentDesktop);
 

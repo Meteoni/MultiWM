@@ -24,7 +24,6 @@ static bool HasOutstandingConformanceLease(const Workspace& workspace);
 namespace Platform::Windows {
 // Defined in platform/native_windows.h.
 static HWND ReadForegroundWindow();
-static HMONITOR GetCurrentManagedWindowMonitor(HWND hwnd, const GUID* expectedDesktop = nullptr);
 static HMONITOR GetWindowPhysicalMonitor(HWND hwnd);
 static bool IsWindowTrackedInAnyState(HWND hwnd);
 static bool WindowCanBeManaged(HWND hwnd, bool allowFixedSize = false);

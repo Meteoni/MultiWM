@@ -312,49 +312,6 @@ static bool IsSuspendedOrCloaked(HWND hwnd) {
   return IsZoomed(hwnd) || CoversItsMonitor(hwnd);
 }
 
-// Workspace initialization needs a broader physical snapshot than normal layout
-// participation. A visible top-level window can already belong to this workspace
-// while minimized, maximized, or fullscreen, even though active collection
-// correctly excludes it from placement.
-static std::vector<HWND> CollectWorkspaceWindowsForInitialization(
-    HMONITOR monitor, const GUID& desktopId) {
-  std::vector<HWND> windows;
-  if (!monitor) return windows;
-
-  struct EnumContext {
-    HMONITOR targetMonitor;
-    GUID desktopId;
-    std::vector<HWND>* windowList;
-  } context = {monitor, desktopId, &windows};
-
-  ++Diagnostics::g_runtime.counters.enumWindowsPasses;
-  EnumWindows(
-      [](HWND hwnd, LPARAM lParam) WINAPI -> BOOL {
-        ++Diagnostics::g_runtime.counters.enumWindowsVisited;
-        auto* ctx = reinterpret_cast<EnumContext*>(lParam);
-        if (!IsWindowVisible(hwnd)) return TRUE;
-        if (!WindowCanBeManaged(hwnd)) return TRUE;
-        if (!IsWindowTrackedInAnyState(hwnd) && !IsWindowEnabled(hwnd)) return TRUE;
-
-        // Monitor first: a local read, unlike the shell desktop query.
-        if (GetWindowPhysicalMonitor(hwnd) != ctx->targetMonitor) {
-          return TRUE;
-        }
-
-        GUID windowDesktop{};
-        if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(hwnd, &windowDesktop) ||
-            !IsEqualGUID(windowDesktop, ctx->desktopId)) {
-          return TRUE;
-        }
-
-        ctx->windowList->push_back(hwnd);
-        ++Diagnostics::g_runtime.counters.tileCandidatesCollected;
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&context));
-
-  return windows;
-}
 
 static WindowRecord MakeWindowRecord(HWND hwnd, ManageState state = ManageState::Tiled) {
   WindowRecord record;
@@ -407,47 +364,6 @@ HWND ResolveToTiledWindow(HWND hwnd, const std::vector<HWND>& candidates) {
   return nullptr;
 }
 
-// Deferred reconciliation often needs snapshots for several monitors at once.
-// Enumerate top-level HWNDs once and bucket each eligible window by monitor instead
-// of repeating EnumWindows (and its DWM/VD checks) once per monitor.
-static std::vector<std::vector<HWND>> CollectTileWindowsForMonitors(
-    const std::vector<HMONITOR>& monitors, const GUID& desktopId) {
-  std::vector<std::vector<HWND>> snapshots(monitors.size());
-  if (monitors.empty()) return snapshots;
-
-  struct EnumContext {
-    const std::vector<HMONITOR>* monitors;
-    GUID desktopId;
-    std::vector<std::vector<HWND>>* snapshots;
-  } context = {&monitors, desktopId, &snapshots};
-
-  ++Diagnostics::g_runtime.counters.enumWindowsPasses;
-  EnumWindows(
-      [](HWND hwnd, LPARAM lParam) WINAPI -> BOOL {
-        ++Diagnostics::g_runtime.counters.enumWindowsVisited;
-        auto* ctx = reinterpret_cast<EnumContext*>(lParam);
-        const HMONITOR monitor =
-            GetCurrentManagedWindowMonitor(hwnd, &ctx->desktopId);
-        if (!monitor) return TRUE;
-
-        auto it = std::find(ctx->monitors->begin(), ctx->monitors->end(), monitor);
-        if (it == ctx->monitors->end()) return TRUE;
-
-        const size_t index = static_cast<size_t>(it - ctx->monitors->begin());
-        (*ctx->snapshots)[index].push_back(hwnd);
-        ++Diagnostics::g_runtime.counters.tileCandidatesCollected;
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&context));
-
-  return snapshots;
-}
-
-// CollectTileWindowsForMonitors for one monitor.
-static std::vector<HWND> CollectTileWindows(HMONITOR monitor, const GUID& desktopId) {
-  if (!monitor) return {};
-  return std::move(CollectTileWindowsForMonitors({monitor}, desktopId).front());
-}
 
 bool IsWindowCloaked(HWND hwnd) {
   DWORD cloaked = 0;
@@ -639,32 +555,78 @@ static bool WindowCanBeManaged(HWND hwnd, bool allowFixedSize) {
   return !FindMatchingWindowRule(facts, WindowRuleTreatment::Exclude);
 }
 
-// Returns the monitor on which an HWND can actively participate right now.
-// A null result means the window is not currently tile-eligible.
-static HMONITOR GetCurrentManagedWindowMonitor(
-    HWND hwnd, const GUID* expectedDesktop) {
+// Which windows of a workspace a snapshot lists.
+enum class SnapshotWindows {
+  Active,           // Restored and not cloaked: a layout can place them now.
+  ActiveOrCloaked,  // Restored ones, cloaked or not.
+  Visible,          // Also minimized, maximized and fullscreen ones.
+};
+
+// True when `hwnd`, wherever it is, belongs in a snapshot of `which` windows.
+static bool IsSnapshotWindow(HWND hwnd, SnapshotWindows which) {
   // window might become temporarily disabled
   // (example: VSCode unstaged commit dialog)
-  if (!IsWindowTrackedInAnyState(hwnd) && !IsWindowEnabled(hwnd)) return nullptr;
-
-  // Minimized, hidden, maximized, and fullscreen windows are not active layout
-  // participants. Their logical records retain enough state to restore in place.
-  if (GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) return nullptr;
-  if (!WindowCanBeManaged(hwnd)) return nullptr;
-  if (IsWindowCloaked(hwnd)) return nullptr;
-
-  // Virtual desktop filter: other desktops' windows may not yet be cloaked
-  // at the moment we enumerate (race between uncloak/cloak during switch).
-  // Fail closed when the desktop predicate is temporarily unavailable; the
-  // centralized runtime-maintenance path will recover the COM service and retry.
-  // A pin is visible on the current desktop but has no desktop of its own.
-  GUID currentDesktop{};
-  if (!expectedDesktop) {
-    if (!Platform::VirtualDesktop::GetCurrentDesktopId(&currentDesktop)) return nullptr;
-    expectedDesktop = &currentDesktop;
+  if (!IsWindowTrackedInAnyState(hwnd) && !IsWindowEnabled(hwnd)) return false;
+  if (which == SnapshotWindows::Visible ? !IsWindowVisible(hwnd)
+                                        : GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None) {
+    return false;
   }
-  if (!Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, *expectedDesktop)) return nullptr;
+  return WindowCanBeManaged(hwnd) && (which != SnapshotWindows::Active || !IsWindowCloaked(hwnd));
+}
 
+// The `which` windows on `desktopId` for each of `monitors`, from one top-level
+// enumeration. Other desktops' windows may not be cloaked yet during a switch,
+// so the desktop is always asked. A failed query leaves the window out; the
+// runtime-maintenance path recovers the COM service and retries.
+static std::vector<std::vector<HWND>> CollectWindowsByMonitor(
+    const std::vector<HMONITOR>& monitors, const GUID& desktopId, SnapshotWindows which) {
+  std::vector<std::vector<HWND>> snapshots(monitors.size());
+  if (monitors.empty()) return snapshots;
+
+  struct EnumContext {
+    const std::vector<HMONITOR>& monitors;
+    const GUID& desktopId;
+    SnapshotWindows which;
+    std::vector<std::vector<HWND>>& snapshots;
+  } context = {monitors, desktopId, which, snapshots};
+
+  ++Diagnostics::g_runtime.counters.enumWindowsPasses;
+  EnumWindows(
+      [](HWND hwnd, LPARAM lParam) WINAPI -> BOOL {
+        ++Diagnostics::g_runtime.counters.enumWindowsVisited;
+        auto& context = *reinterpret_cast<EnumContext*>(lParam);
+        if (!IsSnapshotWindow(hwnd, context.which)) return TRUE;
+        // Monitor first: a local read, while the desktop query is a synchronous
+        // call into the shell.
+        const HMONITOR monitor = GetWindowPhysicalMonitor(hwnd);
+        const auto it = std::ranges::find(context.monitors, monitor);
+        if (!monitor || it == context.monitors.end() ||
+            !Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, context.desktopId)) {
+          return TRUE;
+        }
+        context.snapshots[static_cast<size_t>(it - context.monitors.begin())].push_back(hwnd);
+        ++Diagnostics::g_runtime.counters.tileCandidatesCollected;
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&context));
+
+  return snapshots;
+}
+
+// CollectWindowsByMonitor for one monitor.
+static std::vector<HWND> CollectWindowsOnMonitor(HMONITOR monitor, const GUID& desktopId, SnapshotWindows which) {
+  return std::move(CollectWindowsByMonitor({monitor}, desktopId, which).front());
+}
+
+// The monitor `hwnd` is on, or nullptr when a layout couldn't place it now: it
+// isn't an Active window of the current desktop (a pin is on none).
+static HMONITOR GetCurrentManagedWindowMonitor(HWND hwnd) {
+  GUID currentDesktop{};
+  if (!IsSnapshotWindow(hwnd, SnapshotWindows::Active) ||
+      !Platform::VirtualDesktop::GetCurrentDesktopId(&currentDesktop) ||
+      !Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, currentDesktop)) {
+    return nullptr;
+  }
   return GetWindowPhysicalMonitor(hwnd);
 }
 

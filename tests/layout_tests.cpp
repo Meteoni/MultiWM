@@ -1067,7 +1067,7 @@ static void RunRuleFieldParserTests() {
 
 // The companion's next-slot hint is only useful if it is exactly where MultiWM
 // puts the window. Compare the prediction with what discovery's own admission
-// (Reconcile::AdmitUntrackedSnapshot) plus the planner produce for the same
+// (Reconcile::AdmitSnapshot) plus the planner produce for the same
 // workspace, across layouts, insertion positions and constrained neighbours.
 static void RunAdmissionPredictionTests() {
   g_settings = SettingsState{};
@@ -1114,7 +1114,7 @@ static void RunAdmissionPredictionTests() {
                   "a tiled slot and an overflow float never coexist");
 
             Workspace admitted = workspace;
-            check(Reconcile::AdmitUntrackedSnapshot(admitted, {incoming}, true, true),
+            check(Reconcile::AdmitSnapshot(admitted, {incoming}, true).size() == 1,
                   "discovery admits the incoming window");
             std::vector<RECT> rects;
             const bool planned = Layout::BuildWorkspaceLayoutPlan(admitted, metrics.workArea, metrics.gap,
@@ -1182,7 +1182,7 @@ static void RunAdmissionPredictionTests() {
           "managed floating focus leaves the tiled anchor available");
 
     const auto prediction = Placement::PredictAutomaticAdmission(workspace, metrics, false, true);
-    check(Reconcile::AdmitUntrackedSnapshot(workspace, {incoming}, true, true) &&
+    check(Reconcile::AdmitSnapshot(workspace, {incoming}, true).size() == 1 &&
               workspace.TiledIndex(incoming) == workspace.TiledIndex(previous) + 1,
           "admission uses the surviving focused tile");
     std::vector<RECT> rects;
@@ -1922,7 +1922,7 @@ static void RunRestorePublicationTests() {
     newcomer.hwnd = windows[3];
     newcomer.pid = 7;
     std::vector<RECT> frames;
-    check(expected.AdmitTiledAfter(newcomer, windows[splitFocused ? 1 : 0]) &&
+    check(expected.AdmitTiled(newcomer, windows[splitFocused ? 1 : 0]) &&
               Layout::BuildWorkspaceLayoutPlan(expected, metrics.workArea, metrics.gap, &frames) ==
                   Layout::LayoutPlanStatus::Success &&
               EqualRect(&arrival.tiledFrame, &frames[expected.TiledIndex(newcomer.hwnd)]),
@@ -2654,7 +2654,7 @@ static void RunBspLayoutTests() {
   WindowRecord added;
   added.hwnd = f;
   added.pid = 1;
-  check(focused.AdmitTiledAfter(added, b), "admit after the focused window");
+  check(focused.AdmitTiled(added, b), "admit after the focused window");
   check(same(frames(focused, {b, f, d}), {{800, 0, 1200, 450}, {1200, 0, 1600, 450}, {800, 450, 1600, 900}}),
         "a window inserted after the focused one splits only that window");
 
@@ -2769,7 +2769,7 @@ static void RunBspLayoutTests() {
     minimizedRecord.hwnd = f;
     minimizedRecord.pid = 1;
     minimizedRecord.constraints = minimum;
-    check(returning.AdmitInitial(minimizedRecord, SuspensionReason::Minimized), "reserve a minimized BSP arrival");
+    check(returning.AdmitTiled(minimizedRecord, nullptr, SuspensionReason::Minimized), "reserve a minimized BSP arrival");
     const Platform::Monitors::WorkspaceMetrics fallbackMetrics{area, 96, 0};
     const auto restoreHint = Placement::PredictRestoredFrame(returning, f, fallbackMetrics);
     admit(arriving, f, minimum);
@@ -2919,7 +2919,7 @@ static void RunBspPropertyTests() {
           WindowRecord record;
           record.hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x9000 + 4 * nextId++));
           record.pid = 1;
-          if (anyTiled && pick(0, 1)) workspace.AdmitTiledAfter(record, anyTiled);
+          if (anyTiled && pick(0, 1)) workspace.AdmitTiled(record, anyTiled);
           else workspace.AdmitTiled(record);
           break;
         }
@@ -3034,7 +3034,7 @@ static void RunExhaustiveBspTests() {
         for (size_t j = 0; j < windows.size(); ++j) {
           if (!workspace.IsTiled(windows[j])) continue;
           follow("admit " + number + " after " + std::to_string(j + 1),
-                 [&](Workspace& next) { return next.AdmitTiledAfter({.hwnd = window}, windows[j]); });
+                 [&](Workspace& next) { return next.AdmitTiled({.hwnd = window}, windows[j]); });
         }
       } else {
         follow("close " + number, [&](Workspace& next) { return next.Forget(window); });
@@ -3065,7 +3065,7 @@ static std::optional<RECT> ArrangeBspArrival(Workspace workspace, const Platform
                                              HWND arrival, HWND anchor, LONG minWidth, LONG minHeight) {
   WindowRecord record{.hwnd = arrival};
   record.constraints = {minWidth, minHeight, metrics.dpi, true};
-  if (!(anchor ? workspace.AdmitTiledAfter(record, anchor) : workspace.AdmitTiled(record))) return std::nullopt;
+  if (!workspace.AdmitTiled(record, anchor)) return std::nullopt;
   std::vector<RECT> rects;
   if (Layout::PlanOrTurnNewBspSplit(workspace, metrics.workArea, metrics.gap, &rects) !=
       Layout::LayoutPlanStatus::Success) {

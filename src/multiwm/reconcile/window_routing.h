@@ -547,8 +547,8 @@ static bool RefreshOverflowTrialMembers(const DesktopMonitorKey& key, HMONITOR m
 
 // Adds to a destination trial the manageable windows on `monitor` and the
 // destination desktop that no workspace knows yet, admitted by discovery's own
-// Automatic admission (AdmitUntrackedSnapshot, AdmitUntrackedSuspendedSnapshot):
-// the trial is saved as the destination, so these become their real records.
+// Automatic admission (AdmitSnapshot): the trial is saved as the destination, so
+// these become their real records.
 // Skips `incoming`. False, with the trial unchanged, when a window can't be
 // judged: a failed cloak or desktop query, or a window another workspace still
 // claims or a Move action will move.
@@ -559,8 +559,8 @@ static bool ImportUntrackedDestinationWindows(
     HMONITOR monitor;
     const Workspace* trial;
     HWND incoming;
-    std::vector<HWND> active;     // Restored: discovery's active snapshot.
-    std::vector<HWND> suspended;  // Minimized or maximized: its suspended one.
+    std::vector<HWND> active;     // Restored.
+    std::vector<HWND> suspended;  // Minimized or maximized: admitted after those, as discovery does.
     bool complete = true;
   } context{&key, monitor, &trial, incoming, {}, {}};
   const BOOL enumerated = EnumWindows([](HWND candidate, LPARAM parameter) WINAPI -> BOOL {
@@ -597,8 +597,8 @@ static bool ImportUntrackedDestinationWindows(
     return TRUE;
   }, reinterpret_cast<LPARAM>(&context));
   if (!enumerated || !context.complete) return false;
-  AdmitUntrackedSnapshot(trial, context.active, true, true);
-  AdmitUntrackedSuspendedSnapshot(trial, context.suspended, true, true);
+  context.active.insert(context.active.end(), context.suspended.begin(), context.suspended.end());
+  AdmitSnapshot(trial, context.active, true);
   return true;
 }
 
@@ -637,8 +637,7 @@ static std::optional<OverflowDestination> PlanOverflowDestination(
   // Predict monitor-DPI constraints, then probe again after a physical move.
   record.constraints = Model::RescaleConstraintsToDpi(record.constraints, metrics.dpi);
   const HWND anchor = InsertsAfterFocusedWindow(true) ? trial.LastFocusedTiledWindow() : nullptr;
-  if (anchor) trial.AdmitTiledAfter(std::move(record), anchor);
-  else trial.AdmitTiled(std::move(record));
+  trial.AdmitTiled(std::move(record), anchor);
   // Members' size limits, by the rule arrangement uses: the cached report,
   // unless there is none, it was taken at another DPI, or the window is still
   // settling into its slot. Windows imported above are unknown to MultiWM and

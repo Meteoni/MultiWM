@@ -251,16 +251,16 @@ bool Apply(Workspace& ws, const Op& op, Verdict* verdict) {
   switch (op.kind) {
     case Kind::Admit: Run(ws, verdict, "AdmitTiled", [&] { return ws.AdmitTiled(NewRecord(op.window)); }); break;
     case Kind::AdmitAfter:
-      Run(ws, verdict, "AdmitTiledAfter", [&] { return ws.AdmitTiledAfter(NewRecord(op.window), WindowAt(op.other)); });
+      Run(ws, verdict, "AdmitTiled", [&] { return ws.AdmitTiled(NewRecord(op.window), WindowAt(op.other)); });
       break;
     case Kind::AdmitFloating:
       Run(ws, verdict, "AdmitFloating", [&] { return ws.AdmitFloating(NewRecord(op.window)); });
       break;
     case Kind::AdmitMinimized:
-      Run(ws, verdict, "AdmitInitial", [&] { return ws.AdmitInitial(NewRecord(op.window), SuspensionReason::Minimized); });
+      Run(ws, verdict, "AdmitTiled", [&] { return ws.AdmitTiled(NewRecord(op.window), nullptr, SuspensionReason::Minimized); });
       break;
     case Kind::AdmitMaximized:
-      Run(ws, verdict, "AdmitInitial", [&] { return ws.AdmitInitial(NewRecord(op.window), SuspensionReason::Maximized); });
+      Run(ws, verdict, "AdmitTiled", [&] { return ws.AdmitTiled(NewRecord(op.window), nullptr, SuspensionReason::Maximized); });
       break;
     case Kind::Close: Run(ws, verdict, "Forget", [&] { return ws.Forget(hwnd); }); break;
     case Kind::Focus: Run(ws, verdict, "RememberFocusedWindow", [&] { return ws.RememberFocusedWindow(hwnd); }); break;
