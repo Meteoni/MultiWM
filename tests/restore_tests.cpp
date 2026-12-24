@@ -39,27 +39,16 @@ static BOOL WINAPI ShowAsyncWithoutActivation(HWND hwnd, int command) {
   return ShowWindowAsync(hwnd, WithoutActivation(hwnd, command));
 }
 
-static bool preparationPreservedState = true;
-static int preparations = 0;
-// The companion's restore preparation must change only the normal rectangle:
-// never the window's visibility, minimized/maximized state or activation.
-static BOOL WINAPI ObservePlacement(HWND hwnd, const WINDOWPLACEMENT* placement) {
-  const bool minimized = IsIconic(hwnd) != FALSE;
-  const bool maximized = IsZoomed(hwnd) != FALSE;
-  const bool visible = IsWindowVisible(hwnd) != FALSE;
-  const HWND active = GetActiveWindow();
+static BOOL WINAPI PlaceWithoutActivation(HWND hwnd, const WINDOWPLACEMENT* placement) {
   WINDOWPLACEMENT native = *placement;
   native.showCmd = WithoutActivation(hwnd, static_cast<int>(placement->showCmd));
-  const BOOL result = SetWindowPlacement(hwnd, &native);
-  const UINT command = placement->showCmd;
-  if (command == SW_SHOWMINNOACTIVE || (command == SW_SHOWNA && visible) || command == SW_HIDE) {
-    ++preparations;
-    preparationPreservedState &= minimized == (IsIconic(hwnd) != FALSE) && maximized == (IsZoomed(hwnd) != FALSE) &&
-                                 visible == (IsWindowVisible(hwnd) != FALSE) && active == GetActiveWindow();
-  }
-  return result;
+  return SetWindowPlacement(hwnd, &native);
 }
 
+// The companion's own moves: only a hidden window, which stays hidden, not
+// activated and neither minimized nor maximized.
+static bool preparationPreservedState = true;
+static int preparations = 0;
 static BOOL WINAPI ObservePosition(HWND hwnd, HWND after, int x, int y, int width, int height, UINT flags) {
   const bool visible = IsWindowVisible(hwnd) != FALSE;
   const HWND active = GetActiveWindow();
@@ -92,14 +81,13 @@ static LRESULT CALLBACK HiddenRestoreProcedure(HWND hwnd, UINT message, WPARAM w
 static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
   if (!SetThreadDesktop(static_cast<HDESK>(parameter))) return 1;
   Companion::PhysicalCoordinatesScope physical;
-  Companion::g_unhookedSetWindowPlacement = ObservePlacement;
+  Companion::g_unhookedSetWindowPlacement = PlaceWithoutActivation;
   Companion::g_unhookedShowWindow = ShowWithoutActivation;
   Companion::g_unhookedShowWindowAsync = ShowAsyncWithoutActivation;
   Companion::g_unhookedSetWindowPos = SetWindowPos;
   Companion::g_setWindowPosForOwnMoves = ObservePosition;
   Companion::g_unhookedDeferWindowPos = DeferWindowPos;
-  Companion::g_unhookedDefWindowProcW = DefWindowProcW;
-  Companion::g_unhookedDefWindowProcA = DefWindowProcA;
+
   auto section = std::make_unique<CompanionAbi::SnapshotSection>();
   section->magic = CompanionAbi::kMagic;
   section->abiMajor = CompanionAbi::kAbiMajor;
@@ -120,7 +108,7 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
     for (int path = 0; path < 5; ++path) {
       HWND hwnd = CreateWindowExW(0, L"STATIC", L"MultiWM restore test", WS_OVERLAPPEDWINDOW,
                                    100, 100, 600, 400, nullptr, nullptr, nullptr, nullptr);
-      if (!hwnd) return 2;
+      if (!hwnd || !Companion::AttachWindowGuard(hwnd)) return 2;  // As the creation hook does.
       BOOL cloak = TRUE;
       if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) return 3;
       MONITORINFO info{sizeof(info)};
@@ -157,8 +145,8 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
         case 0: Companion::ShowWindowHook(hwnd, SW_RESTORE); break;
         case 1: Companion::ShowWindowAsyncHook(hwnd, SW_SHOWNORMAL); break;
         case 2: Companion::SetWindowPlacementHook(hwnd, &requested); break;
-        case 3: Companion::DefWindowProcWHook(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0); break;
-        case 4: Companion::DefWindowProcAHook(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0); break;
+        case 3: DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0); break;
+        case 4: DefWindowProcA(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0); break;
       }
       MSG message;
       while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -176,7 +164,7 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
       // The point of the measured borders: the visible frame lands exactly on the slot.
       if (IsIconic(hwnd) || IsZoomed(hwnd) || !EqualRect(&actual, &expected) ||
           !EqualRect(&actualFrame, &restoreTile) ||
-          !preparationPreservedState || preparations != (path == 2 ? 0 : 1)) {
+          preparations != 0 || !Companion::FindHold(hwnd)) {
         std::fprintf(stderr, "FAILED: restore path=%d maximized=%d actual=(%ld,%ld,%ld,%ld) expected=(%ld,%ld,%ld,%ld)\n",
                      path, maximized, actual.left, actual.top, actual.right, actual.bottom,
                      expected.left, expected.top, expected.right, expected.bottom);
@@ -187,8 +175,8 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
     }
   }
   // A hidden minimized or maximized member (hidden to the tray, say) being shown
-  // again: the preparation must keep it hidden, so it never flashes at full size,
-  // and the caller's show then restores it straight into the slot.
+  // again: nothing moves it while hidden, so it never flashes at full size, and
+  // the caller's show restores it straight into the slot.
   body.restoreWindowCount = 1;
   for (bool maximized : {false, true}) {
     HWND hidden = CreateWindowExW(0, L"STATIC", L"Hidden restore test", WS_OVERLAPPEDWINDOW,
@@ -212,14 +200,12 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
     ShowWindow(hidden, SW_HIDE);
     if (IsWindowVisible(hidden) || (maximized ? !IsZoomed(hidden) : !IsIconic(hidden))) return 17;
     preparations = 0;
-    preparationPreservedState = true;
     Companion::ShowWindowHook(hidden, SW_SHOWNORMAL);
     RECT frame{};
     DwmGetWindowAttribute(hidden, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame));
-    if (preparations != 1 || !preparationPreservedState || !IsWindowVisible(hidden) || IsIconic(hidden) ||
+    if (preparations != 0 || !IsWindowVisible(hidden) || IsIconic(hidden) ||
         IsZoomed(hidden) || !EqualRect(&frame, &restoreTile)) {
-      std::fprintf(stderr, "FAILED: hidden restore maximized=%d preparations=%d preserved=%d\n", maximized,
-                   preparations, preparationPreservedState);
+      std::fprintf(stderr, "FAILED: hidden restore maximized=%d preparations=%d\n", maximized, preparations);
       return 18;
     }
     ++checks;

@@ -134,35 +134,40 @@ the split tile, that split turned, then each other tile in its fallback order (A
 it and the other sides' minimums. The companion fits the window's live minimum to them with the
 planner's own arithmetic (`shared/split_geometry.h`), so its tile and rectangle are MultiWM's. Prediction uses MultiWM's layout planner with the monitor's physical
 work area, DPI-scaled insets and gap. The companion starts from the application's
-proposed geometry, queries its live size limits, and adjusts its original positioning
-call. The native call retains its command, flags, batching and return value. An
+proposed geometry, queries its live size limits, and changes where the window goes.
+The call that shows or moves it keeps its command, flags, batching and return value. An
 unavailable hint passes through; MultiWM remains responsible for final placement.
 
 All companion placement hints, including restoration, require Automatic mode.
-In Manual mode the hooks pass placement and restore calls through unchanged;
+In Manual mode shows and restores pass through unchanged;
 MultiWM itself continues managing its existing groups under Manual policy.
 
-The companion covers normal and asynchronous show calls, immediate and deferred
-positioning with `SWP_SHOWWINDOW`, saved placements, and visible creation.
-`SW_RESTORE` is eligible for unknown hidden windows; `SW_SHOWDEFAULT` uses the
-startup show command. Cross-thread requests pass through without a hint, keeping
-asynchronous shows nonblocking. Deferred batches retain their original commit
-timing and returned handles. A local Windows probe found `AnimateWindow` reaches
-the existing native positioning hook while hidden, so no animation hook is added.
-Visible creation is best effort: the app may paint before creation returns.
+The decision is made in the window guard (`src/companion/window_guard.h`), a
+subclass in front of the app's own window procedure. Whichever call shows, restores
+or moves a window, and whichever thread or program makes it, Windows first sends the
+window `WM_WINDOWPOSCHANGING`, on the window's own thread. The guard rewrites that
+message after the app has handled it, so one place covers every call, and nothing
+has to be known about the caller. `tests/guard_tests.cpp` checks this for 26 ways
+to show, restore or move a window, each called by the window's thread, another
+thread of the app, and another program. Three things send no usable message and are
+left to MultiWM: a move with `SWP_NOSENDCHANGING` (how MultiWM itself places
+windows, so its placements are never steered), a `WS_VISIBLE` bit set directly or by
+`WM_SETREDRAW`, and `UpdateLayeredWindow`.
+
+The hooks (`src/companion/show_hooks.h`) only put the guard on a window before its
+first show. `ShowWindow` also places a hidden window ahead of the call, and visible
+creation places it as creation returns. That last one is best effort: the app may
+paint before then. A window from before the mod loaded is guarded at load if it is
+visible and resizable, otherwise when its own thread next shows it.
 
 For restoration, the publisher calls `Workspace::Restore(hwnd)` on a copy and
 plans the result separately for each suspended member. This accounts for saved
 order, weights, Dwindle ratios, master status and cached minimum/maximum sizes.
-An unsatisfiable plan has no restore frame. The companion updates the normal
-restore rectangle just before a supported owning-thread restore, retaining
-visibility, min/max state and activation until the caller's original operation.
-This preparation is not performed while a minimized window waits for restoration.
+An unsatisfiable plan has no restore frame. The guard changes the restore itself as
+it happens; nothing is prepared while a minimized window waits for restoration.
 
 A known window hidden without minimizing uses the same published restore frame
-and measured borders when it is shown again. Show calls position it while hidden;
-immediate/deferred positioning and saved-placement calls have their geometry
-rewritten. Deferred batches still wait for the application's commit. Known
+and measured borders when it is shown again. Known
 windows returning to their workspace without a usable restore hint stay untouched.
 
 Tracked entries identify HWND, PID, owning desktop/monitor and tiled/floating
@@ -193,13 +198,9 @@ physical frame pixels. Both mods centre capped windows inside their tiles. The
 companion's growth for a minimum larger than its predicted tile remains approximate;
 MultiWM's constrained solver can subsequently choose another slot or float it.
 
-Explicit show/placement calls and default `SC_RESTORE` handling are covered.
-Real taskbar tests reached `DefWindowProcW(SC_RESTORE)` on the owning thread while
-still minimized. This establishes an interception point for those tested apps;
-it does not prove every application uses default handling. A Floating-layout
-restore uses its published floating frame; one at the app's size is left to
-MultiWM. Restore-to-maximized, unsupported thread contexts and unavailable hints
-pass through.
+A Floating-layout restore uses its published floating frame; one at the app's size
+is centred at that size. Restore-to-maximized, a restore caused by dragging a
+maximized window loose, unsupported DPI contexts and unavailable hints pass through.
 
 Local overflow-float hints cover definite capacity overflow and a minimum larger
 than the work area when the window will float in place. A BSP arrival that fits
@@ -307,12 +308,12 @@ Several memories survive changes, each with its own rule for when it goes:
 ## Tests
 
 `tests/run.ps1 -CompilerRoot <Windhawk Compiler>` builds layout, model, reconciliation,
-companion, and restore suites. The first three include `src/multiwm/multiwm.cpp` directly;
+companion, restore and guard suites. The first three include `src/multiwm/multiwm.cpp` directly;
 the others include `src/companion/multiwm-companion.cpp`. They use real code with
 fake desktop COM objects, test-owned hidden windows, and recorded placement
 calls. They never move other applications' windows. Run them before every commit.
-The restore suite uses app-cloaked test windows on a private Win32 desktop and
-never switches the input desktop.
+The restore and guard suites use test windows on a private Win32 desktop and
+never switch the input desktop.
 The runner starts every test with Microsoft's signed-DLL-only process policy
 and verifies it before resuming execution. This blocks installed Windhawk mods
 without changing their configuration. Test executables must remain statically

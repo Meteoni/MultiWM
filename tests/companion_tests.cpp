@@ -41,6 +41,8 @@ static HDWP receivedBatch;
 static HDWP returnedBatch;
 static BOOL nativeResult = FALSE;
 static const wchar_t* retitleDuringPosition = nullptr;
+// How far the app itself shifts each move in its WM_WINDOWPOSCHANGING.
+static int appShift = 0;
 
 static struct {
   unsigned count;
@@ -55,28 +57,19 @@ static HRESULT WINAPI RecordBorderWrite(HWND hwnd, DWORD attribute, LPCVOID valu
   return E_FAIL;
 }
 
+// SetWindowPos as Windows runs it, up to the move itself: the window is told
+// first, and may change the move.
 static BOOL WINAPI RecordPosition(HWND hwnd, HWND after, int x, int y, int width, int height, UINT flags) {
-  positionCalls.push_back({hwnd, after, x, y, width, height, flags});
+  WINDOWPOS position{hwnd, after, x, y, width, height, flags};
+  SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&position));
+  positionCalls.push_back({hwnd, position.hwndInsertAfter, position.x, position.y, position.cx, position.cy,
+                           position.flags});
   if (retitleDuringPosition) {
     const auto* title = std::exchange(retitleDuringPosition, nullptr);
-    Companion::DefWindowProcWHook(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
+    SendMessageW(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
   }
   return nativeResult;
 }
-
-// SetWindowPos as Windows runs it for an app whose procedure changes the
-// position in WM_WINDOWPOSCHANGING, then passes the message on to DefWindowProc.
-static BOOL WINAPI AdjustingSetWindowPos(HWND hwnd, HWND after, int x, int y, int width, int height, UINT flags) {
-  WINDOWPOS position{hwnd, after, x + 37, y, width, height, flags};  // The app's own change.
-  Companion::DefWindowProcWHook(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&position));
-  return RecordPosition(hwnd, after, position.x, position.y, position.cx, position.cy, position.flags);
-}
-
-static BOOL WINAPI RecordMove(HWND hwnd, int x, int y, int width, int height, BOOL) {
-  positionCalls.push_back({hwnd, nullptr, x, y, width, height, 0});
-  return nativeResult;
-}
-
 static BOOL WINAPI RecordPlacement(HWND, const WINDOWPLACEMENT* placement) {
   placementCalls.push_back(*placement);
   return nativeResult;
@@ -112,6 +105,11 @@ static LRESULT CALLBACK TestWindowProcedure(HWND hwnd, UINT message, WPARAM wpar
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(creation->lpCreateParams));
   }
   auto* limits = reinterpret_cast<WindowLimits*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  // Kept from DefWindowProc, as Firefox does.
+  if (message == WM_WINDOWPOSCHANGING) {
+    reinterpret_cast<WINDOWPOS*>(lparam)->x += appShift;
+    return 0;
+  }
   if (message == WM_GETMINMAXINFO && limits) {
     ++limits->probes;
     auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
@@ -119,7 +117,7 @@ static LRESULT CALLBACK TestWindowProcedure(HWND hwnd, UINT message, WPARAM wpar
     info->ptMaxTrackSize = limits->maximum;
     if (limits->retitleDuringProbe) {
       const auto* title = std::exchange(limits->retitleDuringProbe, nullptr);
-      Companion::DefWindowProcWHook(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
+      SendMessageW(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
     }
     if (limits->destroyDuringProbe) DestroyWindow(hwnd);
     return 0;
@@ -209,11 +207,11 @@ int main() {
     Companion::g_minimumSizeOptIn = true;
   }
   limits.probes = 0;
+  check(Companion::AttachWindowGuard(hwnd), "the guard goes on a resizable top-level window");
   Companion::g_unhookedSetWindowPos = RecordPosition;
   // The companion's own moves use the public SetWindowPos; record them the same way.
   Companion::g_setWindowPosForOwnMoves = RecordPosition;
   Companion::g_unhookedSetWindowPlacement = RecordPlacement;
-  Companion::g_unhookedMoveWindow = RecordMove;
   Companion::g_unhookedDeferWindowPos = RecordDeferred;
   Companion::g_unhookedShowWindow = RecordShow;
   Companion::g_unhookedShowWindowAsync = RecordAsync;
@@ -319,6 +317,7 @@ int main() {
     // reuses its copy while the generation is unchanged.
     ++body.generation;
     positionCalls.clear();
+    Companion::EndHold(hwnd);
     Companion::SetWindowPosHook(hwnd, nullptr, 210, 220, 710, 510, showFlags);
     check(positionCalls.size() == 1 && positionCalls[0].x == 210 && positionCalls[0].width == 710 &&
               positionCalls[0].flags == showFlags && limits.probes == 0,
@@ -422,9 +421,9 @@ int main() {
     Companion::ShowWindowHook(hwnd, SW_SHOWNOACTIVATE);
     check(positionCalls.empty() && showCommands == std::vector<int>{SW_SHOWNOACTIVATE},
           "a window already in its tile shows without a companion positioning call");
-    check(Companion::g_held.hwnd == hwnd && EqualRect(&Companion::g_held.windowRect, &current),
+    check(Companion::FindHold(hwnd) && EqualRect(&Companion::FindHold(hwnd)->windowRect, &current),
           "an already tiled window is still held at its exact frame");
-    Companion::EndHold();
+    Companion::EndHold(hwnd);
 
     OffsetRect(&workspace.tiledFrame, 40, 30);
     ++body.generation;
@@ -434,9 +433,9 @@ int main() {
     check(positionCalls.size() == 1 && positionCalls[0].x == movedFrame.left &&
               positionCalls[0].y == movedFrame.top && (positionCalls[0].flags & SWP_NOSIZE),
           "moving to a tile of the same size uses a move-only positioning call");
-    check(Companion::g_held.hwnd == hwnd && EqualRect(&Companion::g_held.windowRect, &movedFrame),
+    check(Companion::FindHold(hwnd) && EqualRect(&Companion::FindHold(hwnd)->windowRect, &movedFrame),
           "a move-only placement is still held at its exact frame");
-    Companion::EndHold();
+    Companion::EndHold(hwnd);
 
     workspace.tiledFrame.right += 20;
     ++body.generation;
@@ -445,7 +444,7 @@ int main() {
     check(positionCalls.size() == 1 && !(positionCalls[0].flags & SWP_NOSIZE) &&
               positionCalls[0].width == Companion::Width(current) + 20,
           "a tile with a different size still resizes the window");
-    Companion::EndHold();
+    Companion::EndHold(hwnd);
     workspace.tiledFrame = savedTile;
     nativeResult = savedResult;
     ++body.generation;
@@ -460,6 +459,7 @@ int main() {
     limits.minimum = enforceMinimum ? POINT{700, 600} : POINT{100, 100};
     limits.maximum = enforceMinimum ? POINT{2000, 2000} : POINT{400, 300};
     positionCalls.clear();
+    Companion::EndHold(hwnd);
     check(!Companion::SetWindowPosHook(hwnd, HWND_TOPMOST, 210, 220, 710, 510, showFlags | SWP_NOSIZE),
           "hint preserves the original native failure");
     check(positionCalls.size() == 1, "hint makes exactly one native positioning call");
@@ -490,6 +490,7 @@ int main() {
       workspace.hasMasterFrame = published ? 1 : 0;
       ++body.generation;
       positionCalls.clear();
+      Companion::EndHold(hwnd);
       Companion::SetWindowPosHook(hwnd, nullptr, 210, 220, 710, 510, showFlags);
       const RECT& master = workspace.masterFrame;
       check(positionCalls.size() == 1 &&
@@ -521,6 +522,7 @@ int main() {
     auto hinted = [&](const char* description, bool expectHint, LONG expectedWidth, LONG expectedHeight) {
       ++body.generation;
       positionCalls.clear();
+      Companion::EndHold(hwnd);
       Companion::SetWindowPosHook(hwnd, nullptr, 210, 220, 710, 510, showFlags);
       check(positionCalls.size() == 1, description);
       const auto& call = positionCalls[0];
@@ -602,6 +604,7 @@ int main() {
     auto tiledAt = [&](const char* description, const RECT& tile) {
       ++body.generation;
       positionCalls.clear();
+      Companion::EndHold(hwnd);
       Companion::SetWindowPosHook(hwnd, nullptr, 210, 220, 710, 510, showFlags);
       check(positionCalls.size() == 1 && positionCalls[0].x == tile.left - testMargins.left &&
                 positionCalls[0].y == tile.top - testMargins.top &&
@@ -737,17 +740,16 @@ int main() {
       check(frame && SUCCEEDED(DwmSetWindowAttribute(frame, DWMWA_CLOAK, &cloak, sizeof(cloak))),
             "create a cloaked UWP frame");
       ShowWindow(frame, SW_SHOWNOACTIVATE);
-      check(IsWindowVisible(frame) != FALSE, "the spare frame is shown while cloaked");
+      check(IsWindowVisible(frame) && Companion::AttachWindowGuard(frame), "the spare frame is shown while cloaked");
       return frame;
     };
-    Companion::g_unhookedDefWindowProcW = DefWindowProcW;
     const BOOL savedResult = nativeResult;
     nativeResult = TRUE;  // The companion's own placement succeeds, so the hold starts.
     constexpr UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE;
-    // The app's own move, as its WM_WINDOWPOSCHANGING reaches DefWindowProc.
+    // The app's own move, as Windows announces it.
     auto appMove = [&](HWND window, UINT flags = moveFlags) {
       WINDOWPOS position{window, nullptr, 900, 900, 600, 500, flags};
-      Companion::DefWindowProcWHook(window, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&position));
+      SendMessageW(window, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&position));
       return position;
     };
     auto unchanged = [](const WINDOWPOS& position) {
@@ -771,17 +773,17 @@ int main() {
 
     check(unchanged(appMove(spare)), "a spare frame no app has taken keeps its moves");
     positionCalls.clear();
-    Companion::DefWindowProcWHook(spare, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Microsoft Store"));
+    SendMessageW(spare, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Microsoft Store"));
     check(positionCalls.size() == 1 && positionCalls[0].x == slot.left - margins.left &&
               positionCalls[0].y == slot.top - margins.top,
           "taking a spare frame places it at the current slot");
     check(heldAt(appMove(spare), margins), "ApplicationFrameHost's move to the saved position is held at the slot");
     WINDOWPOS zOrder{spare, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE};
-    Companion::DefWindowProcWHook(spare, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&zOrder));
+    SendMessageW(spare, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&zOrder));
     check(zOrder.x == 0 && zOrder.cx == 0 && zOrder.flags == (SWP_NOMOVE | SWP_NOSIZE),
           "a z-order-only change is unchanged");
     positionCalls.clear();
-    Companion::DefWindowProcWHook(spare, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Microsoft Store - Home"));
+    SendMessageW(spare, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Microsoft Store - Home"));
     check(positionCalls.empty(), "later title changes don't place the frame");
     check(heldAt(appMove(spare), margins), "an unrelated republish keeps the frame held");
     ++body.generation;
@@ -839,8 +841,8 @@ int main() {
       RECT spareRect{};
       GetWindowRect(winver, &spareRect);
       const RECT borders = SharedGeometry::FrameMargins(spareRect, Companion::FrameOf(winver, spareRect));
-      Companion::DefWindowProcWHook(winver, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Modern Winver"));
-      check(Companion::g_held.hwnd == winver && Companion::g_held.appSize, "the launched frame is held at the app's size");
+      SendMessageW(winver, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Modern Winver"));
+      check(Companion::FindHold(winver) && Companion::FindHold(winver)->appSize, "the launched frame is held at the app's size");
 
       auto centredAt = [&](const WINDOWPOS& position, int cx, int cy) {
         const RECT frame = SharedGeometry::RemoveFrameMargins(
@@ -856,14 +858,14 @@ int main() {
             "the intercepted resize publishes the app size for MultiWM");
       SetWindowPos(winver, nullptr, 0, 0, 500, 400, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
       WINDOWPOS moveOnly{winver, nullptr, 5, 5, 0, 0, moveFlags | SWP_NOSIZE};
-      Companion::DefWindowProcWHook(winver, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&moveOnly));
+      SendMessageW(winver, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&moveOnly));
       const bool preservedNoSize = (moveOnly.flags & SWP_NOSIZE) != 0;
       moveOnly.flags &= ~SWP_NOSIZE;
       check(preservedNoSize && centredAt(moveOnly, 500, 400), "its later move alone keeps the live app size");
 
       // After MultiWM takes it, for as long as its lease runs, the same. The
       // call is steered as made and again as it arrives, before it lands.
-      const RECT landed = Companion::g_held.windowRect;
+      const RECT landed = Companion::FindHold(winver)->windowRect;
       SetWindowPos(winver, nullptr, landed.left, landed.top, Companion::Width(landed), Companion::Height(landed),
                    SWP_NOZORDER | SWP_NOACTIVATE);
       const auto savedHoldMs = body.holdMs;
@@ -878,16 +880,16 @@ int main() {
       check(positionCalls.size() == 1, "a late resize is one call");
       WINDOWPOS arriving{winver, nullptr, positionCalls[0].x, positionCalls[0].y, positionCalls[0].width,
                          positionCalls[0].height, positionCalls[0].flags};
-      Companion::DefWindowProcWHook(winver, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&arriving));
+      SendMessageW(winver, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&arriving));
       const RECT asked{40, 40, 680, 560};
-      check(centredAt(arriving, 640, 520) && EqualRect(&Companion::g_held.appRect, &asked),
+      check(centredAt(arriving, 640, 520) && EqualRect(&Companion::FindHold(winver)->appRect, &asked),
             "a resize after MultiWM takes the window passes too, centred");
       // MultiWM grows the frame during its lease. A later app move or resize
       // must hold the grown frame, even though the companion predicted App.
       const RECT grownFrame{300, 200, 1100, 900};
-      SetWindowPos(winver, nullptr, grownFrame.left, grownFrame.top, 800, 700, SWP_NOZORDER | SWP_NOACTIVATE);
+      SetWindowPos(winver, nullptr, grownFrame.left, grownFrame.top, 800, 700, moveFlags | SWP_NOSENDCHANGING);
       WINDOWPOS grown{winver, nullptr, grownFrame.left, grownFrame.top, 800, 700, moveFlags | SWP_NOSENDCHANGING};
-      Companion::DefWindowProcWHook(winver, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&grown));
+      SendMessageW(winver, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&grown));
       auto holdsGrown = [&](const WINDOWPOS& pos) {
         return pos.x == grownFrame.left && pos.y == grownFrame.top && pos.cx == 800 && pos.cy == 700;
       };
@@ -896,7 +898,7 @@ int main() {
       body.trackedWindows[0].holdAppSize = 0;
       ++body.generation;
       WINDOWPOS moveAfterGrow{winver, nullptr, 5, 5, 0, 0, moveFlags | SWP_NOSIZE};
-      Companion::DefWindowProcWHook(winver, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&moveAfterGrow));
+      SendMessageW(winver, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&moveAfterGrow));
       check(holdsGrown(moveAfterGrow), "an app move after Grow keeps MultiWM's chosen size");
       check(holdsGrown(appMove(winver)), "an app resize after Grow keeps MultiWM's chosen size");
 
@@ -908,21 +910,21 @@ int main() {
       check(appSized.x == 400 && appSized.y == 300 && appSized.cx == 600 && appSized.cy == 500,
             "MultiWM can give an app control of the size after a fixed companion hold");
       WINDOWPOS moved{winver, nullptr, 310, 210, 0, 0, moveFlags | SWP_NOSIZE | SWP_NOSENDCHANGING};
-      Companion::DefWindowProcWHook(winver, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&moved));
-      check(Companion::g_held.appSize.has_value(), "a placement that only moves the window leaves its size to the app");
+      SendMessageW(winver, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&moved));
+      check(Companion::FindHold(winver)->appSize.has_value(), "a placement that only moves the window leaves its size to the app");
       body.holdMs = savedHoldMs;
       body.trackedCount = 0;
       body.trackedWindows[0] = {};
       body.rulesBytes = 0;
       workspace = savedWorkspace;
       ++body.generation;
-      Companion::EndHold();
+      Companion::EndHold(winver);
       DestroyWindow(winver);
     }
 
     const HWND titled = makeFrame(L"Settings");
     positionCalls.clear();
-    Companion::DefWindowProcWHook(titled, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Settings - Display"));
+    SendMessageW(titled, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Settings - Display"));
     check(positionCalls.empty(), "a titled cloaked frame's title change doesn't place it");
     check(unchanged(appMove(titled)), "a titled cloaked frame keeps its moves");
     DestroyWindow(titled);
@@ -938,14 +940,14 @@ int main() {
     check(heldAt(appMove(hwnd), testMargins), "the app's own move after its show is held at the tile");
     // MultiWM's own placement arrives (SWP_NOSENDCHANGING): the hold ends.
     WINDOWPOS multiwm{hwnd, nullptr, 1, 2, 3, 4, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING};
-    Companion::DefWindowProcWHook(hwnd, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&multiwm));
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&multiwm));
     check(unchanged(appMove(hwnd)), "after MultiWM's own placement, the app's moves are its own");
     showPlaced();
     check(unchanged(appMove(hwnd, moveFlags | Companion::kSwpStateChanged)), "a maximize or minimize ends the hold");
     check(unchanged(appMove(hwnd)), "the hold stays ended after a state change");
     showPlaced();
     WINDOWPOS hide{hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW};
-    Companion::DefWindowProcWHook(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&hide));
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&hide));
     check(hide.x == 0 && hide.cx == 0 && unchanged(appMove(hwnd)), "hiding the window ends the hold");
 
     // WinUI can initially look resizable, then switch to a fixed-size overlay.
@@ -965,8 +967,8 @@ int main() {
       GetWindowRect(hwnd, &ownFrame);
     }
     showPlaced();
-    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
     positionCalls.clear();
+    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
     Companion::ShowWindowHook(hwnd, SW_SHOWNORMAL);
     SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle);
     check(positionCalls.size() == 1 && positionCalls[0].x == ownFrame.left && positionCalls[0].y == ownFrame.top &&
@@ -980,7 +982,7 @@ int main() {
     const int width = SharedGeometry::Width(monitor);
     const int height = SharedGeometry::Height(monitor);
     WINDOWPOS fullscreen{hwnd, nullptr, monitor.left, monitor.top, width, height, moveFlags};
-    Companion::SteerHeldWindow(hwnd, WM_WINDOWPOSCHANGING, reinterpret_cast<LPARAM>(&fullscreen));
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&fullscreen));
     check(fullscreen.x == monitor.left && fullscreen.y == monitor.top &&
               fullscreen.cx == width && fullscreen.cy == height && fullscreen.flags == moveFlags &&
               unchanged(appMove(hwnd)),
@@ -991,10 +993,10 @@ int main() {
     // held tile, so the second asks for the whole monitor and gets it.
     showPlaced();
     WINDOWPOS corner{hwnd, nullptr, monitor.left, monitor.top, 0, 0, moveFlags | SWP_NOSIZE};
-    Companion::SteerHeldWindow(hwnd, WM_WINDOWPOSCHANGING, reinterpret_cast<LPARAM>(&corner));
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&corner));
     check(heldAt(corner, testMargins), "the move to the monitor's corner is held");
     WINDOWPOS size{hwnd, nullptr, 0, 0, width, height, moveFlags | SWP_NOMOVE};
-    Companion::SteerHeldWindow(hwnd, WM_WINDOWPOSCHANGING, reinterpret_cast<LPARAM>(&size));
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&size));
     check(size.x == monitor.left && size.y == monitor.top && size.cx == width && size.cy == height &&
               !(size.flags & (SWP_NOMOVE | SWP_NOSIZE)) && unchanged(appMove(hwnd)),
           "sizing to the monitor after the held move is fullscreen: the app's frame passes and the hold ends");
@@ -1002,7 +1004,7 @@ int main() {
     // Size first, move second: the monitor-sized request is fullscreen already.
     showPlaced();
     WINDOWPOS sizeFirst{hwnd, nullptr, 0, 0, width, height, moveFlags | SWP_NOMOVE};
-    Companion::SteerHeldWindow(hwnd, WM_WINDOWPOSCHANGING, reinterpret_cast<LPARAM>(&sizeFirst));
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&sizeFirst));
     check(sizeFirst.cx == width && sizeFirst.cy == height && unchanged(appMove(hwnd)),
           "sizing to the monitor before moving there is fullscreen and ends the hold");
 
@@ -1014,8 +1016,8 @@ int main() {
     };
     showPlaced();
     check(heldAt(appMove(hwnd), testMargins), "the app's move is held");
-    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
     positionCalls.clear();
+    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
     Companion::ShowWindowHook(hwnd, SW_SHOWNORMAL);
     SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle);
     check(releasedTo(900, 900, 600, 500), "a show that finds the window fixed-size moves it to the app's last request");
@@ -1023,16 +1025,15 @@ int main() {
     // A style change alone moves nothing, so it releases the window itself.
     showPlaced();
     check(heldAt(appMove(hwnd), testMargins), "the app's move is held");
-    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
-    STYLESTRUCT styles{static_cast<DWORD>(resizeStyle), static_cast<DWORD>(resizeStyle & ~WS_SIZEBOX)};
     positionCalls.clear();
-    Companion::DefWindowProcWHook(hwnd, WM_STYLECHANGED, GWL_STYLE, reinterpret_cast<LPARAM>(&styles));
+    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
     SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle);
     check(releasedTo(900, 900, 600, 500) && unchanged(appMove(hwnd)),
           "dropping the resize border releases the window to the app's last request");
     showPlaced();
     positionCalls.clear();
-    Companion::DefWindowProcWHook(hwnd, WM_STYLECHANGED, GWL_STYLE, reinterpret_cast<LPARAM>(&styles));
+    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle ^ WS_MINIMIZEBOX);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle);
     check(positionCalls.empty() && heldAt(appMove(hwnd), testMargins), "a style change that keeps it eligible keeps the hold");
 
     // A later show the snapshot can't place yet (here an incomplete snapshot, as
@@ -1056,9 +1057,8 @@ int main() {
     // undecided show made, not an older one.
     body.flags = completeFlags;
     ++body.generation;
-    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
     positionCalls.clear();
-    Companion::DefWindowProcWHook(hwnd, WM_STYLECHANGED, GWL_STYLE, reinterpret_cast<LPARAM>(&styles));
+    SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
     SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle);
     check(positionCalls.size() == 1, "an ineligible window is released after an undecided show");
 
@@ -1080,7 +1080,7 @@ int main() {
     auto multiwmPlaces = [&](UINT flags = 0) {
       WINDOWPOS placed{hwnd, nullptr, 0, 0, 0, 0,
                        flags | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING};
-      Companion::DefWindowProcWHook(hwnd, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&placed));
+      SendMessageW(hwnd, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&placed));
     };
     auto heldAtRect = [](const WINDOWPOS& position, LONG x, LONG y, LONG w, LONG h) {
       return position.x == x && position.y == y && position.cx == w && position.cy == h &&
@@ -1095,7 +1095,7 @@ int main() {
     // a frame other than the held one is read as MultiWM's after the takeover.
     auto landHeld = [&] {
       Companion::PhysicalCoordinatesScope physical;
-      const RECT held = Companion::g_held.windowRect;
+      const RECT held = Companion::FindHold(hwnd)->windowRect;
       SetWindowPos(hwnd, nullptr, held.left, held.top, Companion::Width(held), Companion::Height(held),
                    SWP_NOZORDER | SWP_NOACTIVATE);
       RECT now{};
@@ -1107,7 +1107,8 @@ int main() {
     landHeld();
     track(CompanionAbi::WindowTreatment::Tiled);
     check(heldAt(appMove(hwnd), testMargins), "while MultiWM holds what it places, its taking the window keeps the hold");
-    SetWindowPos(hwnd, nullptr, before.left + 50, before.top + 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, nullptr, before.left + 50, before.top + 60, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     RECT moved{};
     {
       Companion::PhysicalCoordinatesScope physical;
@@ -1140,6 +1141,7 @@ int main() {
     // A new show from where the window started, untracked, so it is placed again.
     auto reshow = [&] {
       untrack();
+      Companion::EndHold(hwnd);
       SetWindowPos(hwnd, nullptr, before.left, before.top, Companion::Width(before), Companion::Height(before),
                    SWP_NOZORDER | SWP_NOACTIVATE);
       showPlaced();
@@ -1179,24 +1181,19 @@ int main() {
     body.flags = completeFlags;
     ++body.generation;
 
-    // An app may change the position in its own WM_WINDOWPOSCHANGING before
-    // passing it on: the steering in DefWindowProc holds that too.
+    // An app may change the position in its own WM_WINDOWPOSCHANGING. The guard
+    // acts after it.
     reshow();
     landHeld();
     {
-      const RECT held = Companion::g_held.windowRect;
-      Companion::g_unhookedSetWindowPos = AdjustingSetWindowPos;
-      positionCalls.clear();
-      Companion::SetWindowPosHook(hwnd, nullptr, 900, 900, 600, 500, moveFlags);
-      Companion::g_unhookedSetWindowPos = RecordPosition;
-      check(positionCalls.size() == 1 && positionCalls[0].x == held.left && positionCalls[0].y == held.top &&
-                positionCalls[0].width == Companion::Width(held),
+      const RECT held = Companion::FindHold(hwnd)->windowRect;
+      appShift = 37;
+      const WINDOWPOS shifted = appMove(hwnd);
+      appShift = 0;
+      check(heldAtRect(shifted, held.left, held.top, Companion::Width(held), Companion::Height(held)),
             "an app's own change in WM_WINDOWPOSCHANGING is held too");
     }
-
-    // Firefox handles both WM_WINDOWPOS messages without DefWindowProc. Its
-    // SetWindowPos calls are steered as made, and MultiWM's placements are
-    // read from the window's frame.
+    // A whole SetWindowPos call, before and after MultiWM moved the window.
     body.holdMs = 5000;
     reshow();
     landHeld();
@@ -1206,69 +1203,18 @@ int main() {
       return positionCalls.size() == 1 && positionCalls[0].x == x && positionCalls[0].y == y &&
              positionCalls[0].width == w && positionCalls[0].height == h;
     };
-    const RECT heldFrame = Companion::g_held.windowRect;
+    const RECT heldFrame = Companion::FindHold(hwnd)->windowRect;
     check(steeredCall(heldFrame.left, heldFrame.top, Companion::Width(heldFrame), Companion::Height(heldFrame)),
-          "a held window's own SetWindowPos is steered as it is made");
+          "a held window's own SetWindowPos is steered");
     track(CompanionAbi::WindowTreatment::Tiled);
-    SetWindowPos(hwnd, nullptr, before.left + 50, before.top + 60, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, nullptr, before.left + 50, before.top + 60, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     check(steeredCall(moved.left, moved.top, Companion::Width(moved), Companion::Height(moved)),
-          "once taken, a window MultiWM moved unseen is held where MultiWM put it");
+          "once taken, a window MultiWM moved is held where MultiWM put it");
+    Companion::EndHold(hwnd);
     SetWindowPos(hwnd, nullptr, before.left, before.top, Companion::Width(before), Companion::Height(before),
                  SWP_NOZORDER | SWP_NOACTIVATE);
     limits = savedLimits;
-
-    // The other calls such an app may move itself with are steered the same
-    // way. A shown (cloaked) window: SetWindowPlacement steers only those.
-    {
-      WindowLimits shownLimits;
-      const HWND shown = CreateWindowExW(0, windowClass.lpszClassName, L"Held", WS_OVERLAPPEDWINDOW, 100, 100, 800,
-                                         600, nullptr, nullptr, windowClass.hInstance, &shownLimits);
-      BOOL cloak = TRUE;
-      check(shown && SUCCEEDED(DwmSetWindowAttribute(shown, DWMWA_CLOAK, &cloak, sizeof(cloak))),
-            "create a cloaked window to hold");
-      ShowWindow(shown, SW_SHOWNOACTIVATE);
-      const RECT heldRect{slot.left - testMargins.left, slot.top - testMargins.top, slot.right + testMargins.right,
-                          slot.bottom + testMargins.bottom};
-      const RECT appFrame{900, 900, 1500, 1400};
-      Companion::BeginHold(shown, {heldRect, std::nullopt}, RECT{});
-      check(Companion::g_held.hwnd == shown, "the cloaked window is held");
-      auto atHeld = [&](const PositionCall& call) {
-        return call.x == heldRect.left && call.y == heldRect.top && call.width == Companion::Width(heldRect) &&
-               call.height == Companion::Height(heldRect);
-      };
-
-      positionCalls.clear();
-      Companion::MoveWindowHook(shown, 900, 900, 600, 500, TRUE);
-      check(positionCalls.size() == 1 && atHeld(positionCalls[0]), "a held window's own MoveWindow is steered");
-
-      deferredCalls.clear();
-      Companion::DeferWindowPosHook(reinterpret_cast<HDWP>(1), shown, nullptr, 900, 900, 600, 500, moveFlags);
-      check(deferredCalls.size() == 1 && atHeld(deferredCalls[0]), "a held window's own DeferWindowPos is steered");
-      // The batch's WM_WINDOWPOSCHANGING then asks for the held frame: that
-      // isn't the app's request, so the release still has the app's own.
-      WINDOWPOS arriving{shown, nullptr, deferredCalls[0].x, deferredCalls[0].y, deferredCalls[0].width,
-                         deferredCalls[0].height, moveFlags};
-      Companion::DefWindowProcWHook(shown, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&arriving));
-      check(EqualRect(&Companion::g_held.appRect, &appFrame) != FALSE,
-            "the steered batch arriving keeps the app's request");
-
-      WINDOWPLACEMENT saved{sizeof(saved)};
-      saved.showCmd = SW_SHOWNORMAL;
-      saved.rcNormalPosition = appFrame;
-      MONITORINFO heldMonitor{sizeof(heldMonitor)};
-      GetMonitorInfoW(MonitorFromRect(&heldRect, MONITOR_DEFAULTTONEAREST), &heldMonitor);
-      const RECT heldNormal = Companion::ScreenToWorkspace(heldRect, heldMonitor);
-      placementCalls.clear();
-      Companion::SetWindowPlacementHook(shown, &saved);
-      check(placementCalls.size() == 1 && EqualRect(&placementCalls[0].rcNormalPosition, &heldNormal),
-            "a held window's own SetWindowPlacement is steered");
-      saved.showCmd = SW_MAXIMIZE;
-      Companion::SetWindowPlacementHook(shown, &saved);
-      check(!Companion::g_held.hwnd && placementCalls.size() == 2 && placementCalls[1].showCmd == SW_MAXIMIZE &&
-                EqualRect(&placementCalls[1].rcNormalPosition, &appFrame),
-            "a SetWindowPlacement that maximizes passes unchanged and ends the hold");
-      DestroyWindow(shown);
-    }
 
     body.holdMs = 5000;
     untrack();
@@ -1288,19 +1234,19 @@ int main() {
       showPlaced();
       const PositionCall centred = positionCalls[0];
       WINDOWPOS shift{hwnd, nullptr, 900, 900, 0, 0, moveFlags | SWP_NOSIZE};
-      Companion::DefWindowProcWHook(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&shift));
+      SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&shift));
       const bool moveOnly = (shift.flags & SWP_NOSIZE) != 0;
       shift.flags &= ~SWP_NOSIZE;
       check(moveOnly && heldAtRect(shift, centred.x, centred.y, centred.width, centred.height),
             "a rule-floated window centred at its own size is held there");
       // MultiWM takes a fixed-size window a rule floats, so it is held too.
-      Companion::EndHold();
+      Companion::EndHold(hwnd);
       SetWindowLongPtrW(hwnd, GWL_STYLE, resizeStyle & ~WS_SIZEBOX);
       positionCalls.clear();
       Companion::ShowWindowHook(hwnd, SW_SHOWNORMAL);
-      const bool heldAtShow = Companion::g_held.hwnd == hwnd;
+      const bool heldAtShow = Companion::FindHold(hwnd);
       const WINDOWPOS moved = appMove(hwnd);
-      const bool steered = Companion::g_held.hwnd == hwnd && (moved.x != 900 || moved.y != 900);
+      const bool steered = Companion::FindHold(hwnd) && (moved.x != 900 || moved.y != 900);
       body.rulesBytes = 0;
       ++body.generation;
       const bool released = unchanged(appMove(hwnd));
@@ -1336,25 +1282,25 @@ int main() {
                                                        CompanionAbi::kRulesCapacity, &complete);
         check(complete, "encode the late-title rule");
         ++body.generation;
-        Companion::EndHold();
+        Companion::EndHold(hwnd);
         SetWindowTextW(hwnd, L"");
         showPlaced();
         check(heldAt(appMove(hwnd), testMargins), "before its title, it is held at the tile");
         positionCalls.clear();
       };
       auto setTitle = [&](const wchar_t* title) {
-        Companion::DefWindowProcWHook(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
+        SendMessageW(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title));
       };
       showUntitled(WindowRuleTreatment::Tile);
-      const ULONGLONG placedTick = Companion::g_held.placedTick;
+      const ULONGLONG placedTick = Companion::FindHold(hwnd)->placedTick;
       setTitle(L"Late Title");
-      check(positionCalls.empty() && Companion::g_held.placedTick == placedTick,
+      check(positionCalls.empty() && Companion::FindHold(hwnd)->placedTick == placedTick,
             "a title change to the same tile keeps the original hold");
       showUntitled(WindowRuleTreatment::Tile);
       body.flags = completeFlags & ~CompanionAbi::kFlagRulesComplete;
       ++body.generation;
       setTitle(L"Late Title");
-      check(positionCalls.empty() && Companion::g_held.hwnd == hwnd,
+      check(positionCalls.empty() && Companion::FindHold(hwnd),
             "an incomplete snapshot keeps the hold across a title change");
       body.flags = completeFlags;
       ++body.generation;
@@ -1364,7 +1310,7 @@ int main() {
         else limits.retitleDuringProbe = L"Nested Exclude";
         setTitle(L"Late Title");
         check(positionCalls.size() == (whilePlacing ? 2u : 1u) && positionCalls.back().x == 900 &&
-                  positionCalls.back().y == 900 && !Companion::g_held.hwnd,
+                  positionCalls.back().y == 900 && !Companion::FindHold(hwnd),
               "an Exclude title set inside the size probe or the native move rolls back the hold");
       }
       showUntitled(WindowRuleTreatment::Exclude);
@@ -1381,9 +1327,9 @@ int main() {
           SharedGeometry::CenteredIn(workspace.workArea, Companion::Width(appFrame), Companion::Height(appFrame)),
           testMargins);
       check(releasedTo(centred.left, centred.top, 600, 500) && !(positionCalls[0].flags & SWP_NOSIZE) &&
-                Companion::g_held.hwnd == hwnd && Companion::g_held.appSize,
+                Companion::FindHold(hwnd) && Companion::FindHold(hwnd)->appSize,
             "a title that floats it centres it at the app's size, not the tile's");
-      check(Companion::g_held.appRect.left == 900 && Companion::g_held.appRect.top == 900,
+      check(Companion::FindHold(hwnd)->appRect.left == 900 && Companion::FindHold(hwnd)->appRect.top == 900,
             "the app's own frame stays known");
 
       showUntitled(WindowRuleTreatment::Exclude);
@@ -1392,7 +1338,7 @@ int main() {
       check(positionCalls.empty(), "once MultiWM has taken the window, its title is MultiWM's to judge");
       untrack();
 
-      Companion::EndHold();
+      Companion::EndHold(hwnd);
       SetWindowTextW(hwnd, savedTitle);
       body.rulesBytes = 0;
       ++body.generation;
@@ -1400,7 +1346,7 @@ int main() {
     body.holdMs = 0;
     ++body.generation;
 
-    Companion::EndHold();
+    Companion::EndHold(hwnd);
     nativeResult = savedResult;
     ++body.generation;
   }
@@ -1470,44 +1416,28 @@ int main() {
     DestroyWindow(unaware);
   }
 
-  limits.minimum = {700, 600};
-  limits.maximum = {2000, 2000};
+  // SetWindowPlacement and a deferred move go to Windows as the app made them,
+  // whatever the snapshot says: the window is placed as Windows moves it
+  // (guard_tests.cpp and restore_tests.cpp), so a batch keeps its timing.
+  Companion::EndHold(hwnd);
   placementCalls.clear();
   nativeResult = TRUE;
-  check(Companion::SetWindowPlacementHook(hwnd, &placement) != FALSE, "hint preserves placement success");
-  RECT expectedNormal{hintedLeft, hintedTop, hintedLeft + 700, hintedTop + 600};
-  OffsetRect(&expectedNormal, monitorInfo.rcMonitor.left - monitorInfo.rcWork.left,
-               monitorInfo.rcMonitor.top - monitorInfo.rcWork.top);
-  check(placementCalls.size() == 1 && EqualRect(&placementCalls[0].rcNormalPosition, &expectedNormal) &&
-            placementCalls[0].showCmd == original.showCmd && placementCalls[0].flags == original.flags &&
-            placementCalls[0].ptMinPosition.x == original.ptMinPosition.x &&
-            placementCalls[0].ptMaxPosition.y == original.ptMaxPosition.y,
-        "placement changes only restored geometry and retains the show request");
-  check(std::memcmp(&placement, &original, sizeof(original)) == 0, "the caller's placement remains unchanged");
-
-  // Deferred hints change only the queued operation. They never call immediate
-  // positioning, and preserve the replacement HDWP (or failure) from Windows.
+  check(Companion::SetWindowPlacementHook(hwnd, &placement) && placementCalls.size() == 1 &&
+            std::memcmp(&placementCalls[0], &original, sizeof(original)) == 0,
+        "a saved placement and its result pass through");
   const HDWP batch = reinterpret_cast<HDWP>(0x1000);
-  const HDWP nextBatch = reinterpret_cast<HDWP>(0x2000);
-  for (bool available : {false, true}) {
-    for (HDWP result : {static_cast<HDWP>(nullptr), nextBatch}) {
-      testPublisherAlive = available;
-      positionCalls.clear();
-      deferredCalls.clear();
-      returnedBatch = result;
-      check(Companion::DeferWindowPosHook(batch, hwnd, HWND_TOPMOST, 210, 220, 710, 510, showFlags) == result,
-            "deferred call preserves the returned batch or failure");
-      check(positionCalls.empty() && deferredCalls.size() == 1 && receivedBatch == batch,
-            "deferred operation makes no immediate placement");
-      const auto& queued = deferredCalls[0];
-      check(queued.x == (available ? hintedLeft : 210) && queued.y == (available ? hintedTop : 220) &&
-                queued.width == (available ? 700 : 710) && queued.height == (available ? 600 : 510) &&
-                queued.after == HWND_TOPMOST && queued.flags == showFlags,
-            "deferred geometry is hinted only when a snapshot applies");
-    }
+  for (HDWP result : {static_cast<HDWP>(nullptr), reinterpret_cast<HDWP>(0x2000)}) {
+    positionCalls.clear();
+    deferredCalls.clear();
+    returnedBatch = result;
+    check(Companion::DeferWindowPosHook(batch, hwnd, HWND_TOPMOST, 210, 220, 710, 510, showFlags) == result &&
+              positionCalls.empty() && deferredCalls.size() == 1 && receivedBatch == batch,
+          "a deferred move is queued, not made, and keeps the returned batch or failure");
+    const auto& queued = deferredCalls[0];
+    check(queued.x == 210 && queued.y == 220 && queued.width == 710 && queued.height == 510 &&
+              queued.after == HWND_TOPMOST && queued.flags == showFlags,
+          "a deferred move keeps its arguments");
   }
-  testPublisherAlive = true;
-
   // Ownership chooses the operation. A missing local restore tile never turns
   // into admission; a tiled owner elsewhere uses the destination insertion tile.
   {
@@ -1522,7 +1452,7 @@ int main() {
                           workspace.workArea.top + 520};
     using CompanionAbi::RestoreFrameKind;
     for (int scenario = 0; scenario < 23; ++scenario) {
-      Companion::EndHold();  // Each scenario starts unheld.
+      Companion::EndHold(hwnd);  // Each scenario starts unheld.
       auto& owner = body.trackedWindows[0];
       owner = {static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hwnd)), GetCurrentProcessId(),
                body.desktopId, workspace.monitorRect, CompanionAbi::WindowTreatment::Tiled, borders, workspace.dpi};
@@ -1636,7 +1566,7 @@ int main() {
     workspace.hasTiledFrame = 1;
     body.trackedCount = body.restoreWindowCount = body.rulesBytes = 0;
     ++body.generation;
-    Companion::EndHold();  // The last scenario's hold would keep the window at its frame.
+    Companion::EndHold(hwnd);  // The last scenario's hold would keep the window at its frame.
     section->abiMajor = CompanionAbi::kAbiMajor - 1;
     positionCalls.clear();
     limits.probes = 0;
@@ -1647,12 +1577,8 @@ int main() {
   }
 
   // Restoring uses the tile MultiWM published for this window, not the stale
-  // normal rectangle. Changing only the hidden test window's style exercises the
-  // decision without showing or moving it; real native restoration is checked
-  // separately.
-  const LONG_PTR normalStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
-  SetWindowLongPtrW(hwnd, GWL_STYLE, normalStyle | WS_MINIMIZE);
-  check(IsIconic(hwnd), "hidden restore fixture reports minimized");
+  // normal rectangle. Only the message Windows sends as the window leaves its
+  // minimized or maximized state is made here; restore_tests.cpp restores real ones.
   limits.minimum = {100, 100};
   body.trackedCount = 1;
   body.restoreWindowCount = 1;
@@ -1665,91 +1591,67 @@ int main() {
                             body.desktopId, workspace.monitorRect, CompanionAbi::WindowTreatment::Tiled,
                             measuredMargins, workspace.dpi};
   body.restoreWindows[0] = {body.trackedWindows[0].hwnd, GetCurrentProcessId(), 0, 1, restoreTile};
-  ++body.generation;
-  WINDOWPLACEMENT restoreRequest = original;
-  restoreRequest.showCmd = SW_RESTORE;
-  const LONG workspaceOffset = monitorInfo.rcWork.left - monitorInfo.rcMonitor.left;
-  const LONG workspaceTopOffset = monitorInfo.rcWork.top - monitorInfo.rcMonitor.top;
-  {
-    Companion::PlacementScope placing;
-    check(Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test"), "known minimized member gets a restore hint");
-  }
-  const RECT& slot = restoreTile;
-  check(restoreRequest.rcNormalPosition.left == slot.left - measuredMargins.left - workspaceOffset &&
-            restoreRequest.rcNormalPosition.top == slot.top - measuredMargins.top - workspaceTopOffset &&
-            restoreRequest.rcNormalPosition.right == slot.right + measuredMargins.right - workspaceOffset &&
-            restoreRequest.rcNormalPosition.bottom == slot.bottom + measuredMargins.bottom - workspaceTopOffset &&
-            restoreRequest.showCmd == SW_RESTORE && restoreRequest.flags == original.flags,
-        "MultiWM's restore tile is used, inflated by its measured borders, while show state and flags survive");
+  constexpr UINT restoreFlags = Companion::kSwpStateChanged | SWP_NOACTIVATE;
+  const RECT appNormal{210, 220, 920, 730};
+  // The window rectangle the restore ends at.
+  auto restoredTo = [&] {
+    ++body.generation;
+    Companion::EndHold(hwnd);
+    WINDOWPOS position{hwnd, nullptr, appNormal.left, appNormal.top, Companion::Width(appNormal),
+                       Companion::Height(appNormal), restoreFlags};
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&position));
+    check(position.flags == restoreFlags, "a restore keeps its flags");
+    return RECT{position.x, position.y, position.x + position.cx, position.y + position.cy};
+  };
+  auto restoresTo = [&](const RECT& expected) {
+    const RECT restored = restoredTo();
+    return EqualRect(&restored, &expected) != FALSE;
+  };
+  check(restoresTo(SharedGeometry::AddFrameMargins(restoreTile, measuredMargins)) && Companion::FindHold(hwnd),
+        "a restore goes to MultiWM's tile, inflated by its measured borders, and is held there");
+  AppFrame::Forget(hwnd);
+  restoredTo();
+  check(!AppFrame::HasCompanionPlacement(hwnd), "a restore says nothing about the app's own size");
 
   // Without a measurement at this DPI the restored frame can't be exact, so no hint.
   for (UINT marginsDpi : {0u, workspace.dpi + 24}) {
     body.trackedWindows[0].marginsDpi = marginsDpi;
-    ++body.generation;
-    restoreRequest = original;
-    restoreRequest.showCmd = SW_RESTORE;
-    const auto unchanged = restoreRequest;
-    Companion::PlacementScope placing;
-    check(!Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
-              std::memcmp(&restoreRequest, &unchanged, sizeof(unchanged)) == 0,
+    check(restoresTo(appNormal) && !Companion::FindHold(hwnd),
           "missing or other-DPI border measurement gives no restore hint");
   }
   body.trackedWindows[0].marginsDpi = workspace.dpi;
   for (int missing = 0; missing < 3; ++missing) {
+    body.trackedCount = missing == 2 ? 0 : 1;
     body.restoreWindows[0].processId = missing == 0 ? GetCurrentProcessId() + 1 : GetCurrentProcessId();
     // MultiWM publishes no tile when the restored layout would be unsatisfiable.
     body.restoreWindows[0].hasFrame = missing == 1 ? 0 : 1;
-    ++body.generation;
-    restoreRequest = original;
-    restoreRequest.showCmd = SW_RESTORE;
-    if (missing == 2) restoreRequest.flags |= WPF_RESTORETOMAXIMIZED;
-    const auto unchanged = restoreRequest;
-    Companion::PlacementScope placing;
-    check(!Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
-              std::memcmp(&restoreRequest, &unchanged, sizeof(unchanged)) == 0,
-          "wrong identity, no published tile and restore-to-maximized are left alone");
+    check(restoresTo(appNormal), "wrong identity, no published tile and a window MultiWM doesn't know are left alone");
   }
+  body.trackedCount = 1;
   // In the Floating layout MultiWM restores its floating frame, fitted to live limits.
-  // A window that keeps the app's size is left to MultiWM.
   workspace.floatingLayout = 1;
   const RECT floatingRestore{workspace.workArea.left + 50, workspace.workArea.top + 40,
                              workspace.workArea.left + 690, workspace.workArea.top + 520};
-  for (const auto kind : {CompanionAbi::RestoreFrameKind::Floating, CompanionAbi::RestoreFrameKind::FloatingAppSize}) {
-    body.restoreWindows[0] = {body.trackedWindows[0].hwnd, GetCurrentProcessId(), 0, 1, floatingRestore, kind};
-    ++body.generation;
-    restoreRequest = original;
-    restoreRequest.showCmd = SW_RESTORE;
-    const auto unchanged = restoreRequest;
-    Companion::PlacementScope placing;
-    if (kind == CompanionAbi::RestoreFrameKind::Floating) {
-      check(Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
-                restoreRequest.rcNormalPosition.left == floatingRestore.left - measuredMargins.left - workspaceOffset &&
-                restoreRequest.rcNormalPosition.top == floatingRestore.top - measuredMargins.top - workspaceTopOffset &&
-                restoreRequest.rcNormalPosition.right == floatingRestore.right + measuredMargins.right - workspaceOffset &&
-                restoreRequest.rcNormalPosition.bottom ==
-                    floatingRestore.bottom + measuredMargins.bottom - workspaceTopOffset,
-            "a Floating-layout restore uses MultiWM's floating frame");
-
-      constexpr LONG raisedMinimumWidth = 750;
-      limits.minimum.x = raisedMinimumWidth;
-      restoreRequest = original;
-      restoreRequest.showCmd = SW_RESTORE;
-      check(Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
-                SharedGeometry::Width(restoreRequest.rcNormalPosition) == raisedMinimumWidth,
-            "a floating restore refits to a minimum raised since publication");
-      limits.minimum.x = 100;
-    } else {
-      check(!Companion::AdjustRestorePlacement(hwnd, &restoreRequest, "test") &&
-                std::memcmp(&restoreRequest, &unchanged, sizeof(unchanged)) == 0,
-            "a restore at the app's size is left to MultiWM");
-    }
-  }
+  body.restoreWindows[0] = {body.trackedWindows[0].hwnd, GetCurrentProcessId(), 0, 1, floatingRestore,
+                            CompanionAbi::RestoreFrameKind::Floating};
+  check(restoresTo(SharedGeometry::AddFrameMargins(floatingRestore, measuredMargins)),
+        "a Floating-layout restore uses MultiWM's floating frame");
+  limits.minimum.x = 750;
+  check(Companion::Width(restoredTo()) == 750, "a floating restore refits to a minimum raised since publication");
+  limits.minimum.x = 100;
+  // One that keeps the app's size is centred at it, as MultiWM will.
+  body.restoreWindows[0].frameKind = CompanionAbi::RestoreFrameKind::FloatingAppSize;
+  const RECT appFrame = SharedGeometry::RemoveFrameMargins(appNormal, measuredMargins);
+  check(restoresTo(SharedGeometry::AddFrameMargins(
+            SharedGeometry::CenteredRect(SharedGeometry::RectCenter(floatingRestore), Companion::Width(appFrame),
+                                         Companion::Height(appFrame)),
+            measuredMargins)),
+        "a restore at the app's size is centred at that size");
   workspace.floatingLayout = 0;
-  SetWindowLongPtrW(hwnd, GWL_STYLE, normalStyle);
+  Companion::EndHold(hwnd);
   body.trackedCount = 0;
   body.restoreWindowCount = 0;
   ++body.generation;
-
   // The reader reuses its copy while MultiWM's generation and process ID are
   // unchanged, and copies again when either changes. A restarted MultiWM counts
   // generations from zero again, so the process ID must invalidate on its own.

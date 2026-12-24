@@ -94,7 +94,8 @@ Enable logging for this mod in Windhawk to see each placement decision.
 
 // Like src/multiwm/multiwm.cpp, the headers below are chapters of this one file, pasted
 // in order by WHAM into output/companion/multiwm-companion.wh.cpp. This mod runs inside
-// every application, so it stays small: one decision per window as it is shown.
+// every application, so it stays small: one decision as a window is shown or
+// restored, then holding it there until MultiWM's lease ends.
 
 #include <windows.h>
 #include <commctrl.h>
@@ -110,6 +111,7 @@ Enable logging for this mod in Windhawk to see each placement decision.
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 // Shared with MultiWM (src/multiwm/multiwm.cpp): rule matching and the snapshot ABI.
@@ -122,8 +124,8 @@ Enable logging for this mod in Windhawk to see each placement decision.
 
 #include "snapshot_reader.h"
 #include "placement.h"
-#include "restoration.h"
 #include "minimum_size.h"
+#include "window_guard.h"
 #include "show_hooks.h"
 #include "border_colors.h"
 
@@ -139,6 +141,7 @@ BOOL Wh_ModInit() {
 
 void Wh_ModAfterInit() {
   if (Companion::IsMinimumSizeOverrideOn()) EnumWindows(Companion::AttachExistingMinimumSizeOverride, 0);
+  EnumWindows(Companion::AttachExistingWindowGuard, 0);
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* reload) {
@@ -147,6 +150,7 @@ BOOL Wh_ModSettingsChanged(BOOL* reload) {
 }
 
 void Wh_ModUninit() {
+  Companion::DetachWindowGuards();
   Companion::DetachMinimumSizeOverrides();
   Companion::CloseSnapshotReader();
 }

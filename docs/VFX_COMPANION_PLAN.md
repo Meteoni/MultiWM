@@ -42,9 +42,9 @@ below are separate steps.
 - **Automatic mode only.** Opening and restore hints require Automatic mode.
   Manual-mode calls pass through. MultiWM itself retains its existing Manual
   group policy; the companion does not admit or restore group membership.
-- **Owning thread only.** Native preparation and size-limit queries occur on
-  the window's own thread. Cross-thread calls pass through without synchronous
-  foreign-window preparation. Nested shows during preparation also pass through.
+- **Owning thread only.** Placement and size-limit queries occur on the window's
+  own thread. A show by another thread or program is decided there too, as its
+  `WM_WINDOWPOSCHANGING` arrives. Nested shows during placement pass through.
 - **Admission frames.** MultiWM runs its real admission and layout planner on a
   workspace copy. Frames include configured gap and insets, scaled to the
   monitor's physical DPI. Known members returning to their workspace use their
@@ -88,24 +88,20 @@ below are separate steps.
   or overflow decisions can still change before the actual restore.
 - **Hidden normal members.** Hide-to-tray does not have to minimize a window.
   Known hidden normal members use their published restore frame and measured
-  borders on show, asynchronous show, saved placement and immediate/deferred
-  show positioning. Deferred placement waits for the application's commit;
-  unavailable hints leave the window untouched.
+  borders however they are shown; unavailable hints leave the window untouched.
 - **Measured borders.** Resize borders are cached while a window is tiled and
   restored. Window DPI and frame styles must still match that measurement, and
   its measurement DPI must match the destination workspace. Missing/stale
   measurements give no restore hint; minimized/maximized borders are not guessed.
   Cached restored borders survive visibility, min/max, enabled and topmost
   changes; fresh measurements reject any DPI or style/state change while sampled.
-- **Hook coverage.** Native show and asynchronous-show entry points,
-  immediate/deferred show positioning, saved placements, visible creation and
-  default `SC_RESTORE` handling are covered. Commands, flags, results and deferred
-  batch timing survive. Restore preparation preserves visibility, min/max state
-  and activation until the original operation. Restore-to-maximized is skipped.
-- **Taskbar evidence.** Real tests reached `DefWindowProcW(SC_RESTORE)` on the
-  application's own thread while still minimized. This supplies an early hook
-  for the tested apps; it does not prove coverage of custom handlers or every
-  shell/dialog restore route. Explorer-specific preparation is not implemented.
+- **Window guard.** A subclass rewrites `WM_WINDOWPOSCHANGING`, which every show,
+  restore and move sends whoever asks for it, so no call needs its own handling.
+  The guard suite checks 26 of them from three callers. Not covered:
+  `SWP_NOSENDCHANGING` moves, `WS_VISIBLE` set without a show, `UpdateLayeredWindow`,
+  and processes the companion isn't in. Restore-to-maximized is skipped.
+  Snap, Win+D, Alt+Tab, display changes and Store apps haven't been checked live
+  since the guard replaced the per-call hooks.
 - **Best-effort visibility.** DWM frame bounds are used when available. Visible
   creation may paint before the hook returns. Changed startup geometry or limits
   can still require MultiWM to correct placement afterward.

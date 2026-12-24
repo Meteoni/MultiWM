@@ -18,22 +18,21 @@ up, it works.
 
 In practice this affects floating windows, just after they are centered, reset
 or stepped, and a tiled window sent to another monitor in that time. MultiWM
-puts a tiled window back on its tile after any move but a drag at any time.
+puts a tiled window back on its tile after any move but a drag at any time. The
+companion holds the windows it places by the same rule, from the moment they show.
 
 A possible refinement: take a move as Windows' own keyboard move when the Win key
 is held as it arrives. That is a heuristic: events are handled a moment after
 the move, when the key may already be up, and it covers no other tool.
 
-## An app's batched move can be lost when the companion's hold ends
+## A window from before the companion loaded can jump once
 
-If an app queues a move with `DeferWindowPos` while the companion is holding
-the window, the companion can replace the requested frame with the held frame.
-If the app calls `EndDeferWindowPos` after the hold ends, Windows still applies
-the frame stored in the batch. The window can stay on its tile despite the
-app's move.
-
-A possible fix is to keep the app's original request and decide whether to
-substitute the held frame when the batch is applied.
+When the companion loads into a running app, it guards the app's visible, resizable
+windows. One that is hidden then (in the tray, say) is guarded when the app next
+shows it itself. If another program shows it first, that show isn't placed, and
+MultiWM moves the window afterwards. Windows created later are guarded from the
+start, except those created without a resize border, which wait for a show by their
+own thread too.
 
 ## A new window can jump when its minimum size exceeds the predicted tile
 
