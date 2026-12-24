@@ -24,7 +24,7 @@ static bool MarkOpenWindowsRouted() {
   return EnumWindows(
              [](HWND hwnd, LPARAM) WINAPI -> BOOL {
                ++Diagnostics::g_runtime.counters.enumWindowsVisited;
-               if (!Platform::Windows::IsSpareUwpFrame(hwnd)) g_wm.routing.evaluated.insert(hwnd);
+               if (!Platform::Windows::IsSpareUwpFrame(hwnd)) g_wm.windows[hwnd].routeEvaluated = true;
                return TRUE;
              }, 0) != FALSE;
 }
@@ -32,13 +32,13 @@ static bool MarkOpenWindowsRouted() {
 // Freezes a matching Move action into a pending request. Native
 // calls may deliver events, so rule data is copied and HWND identity rechecked.
 // False can mean deferred observation or an evaluated rule with no destination;
-// the existing evaluated/pending sets retain that distinction. WM thread only.
+// `routeEvaluated` and `route` keep that distinction. WM thread only.
 static bool TryQueueInitialWindowRoute(HWND hwnd, DWORD processId, const GUID& sourceDesktop) {
-  if (g_wm.routing.evaluated.count(hwnd) || !IsWindow(hwnd)) return false;
+  if (g_wm.Window(hwnd).routeEvaluated || !IsWindow(hwnd)) return false;
   const WindowRule* rule = Platform::Windows::FindMatchingWindowRule(hwnd, WindowRuleTreatment::InitialPlacement);
-  if (g_wm.routing.evaluated.count(hwnd) || !IsWindow(hwnd)) return false;
+  if (g_wm.Window(hwnd).routeEvaluated || !IsWindow(hwnd)) return false;
   if (!rule) {
-    g_wm.routing.evaluated.insert(hwnd);
+    g_wm.windows[hwnd].routeEvaluated = true;
     return false;
   }
   // Copy the rule before COM calls, which may deliver lifecycle events.
@@ -65,15 +65,15 @@ static bool TryQueueInitialWindowRoute(HWND hwnd, DWORD processId, const GUID& s
       break;
     }
   }
-  if (g_wm.routing.evaluated.count(hwnd) || !Platform::Windows::IsSameLiveWindow(hwnd, processId) ||
+  if (g_wm.Window(hwnd).routeEvaluated || !Platform::Windows::IsSameLiveWindow(hwnd, processId) ||
       !Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, sourceDesktop)) return false;
-  g_wm.routing.evaluated.insert(hwnd);
+  g_wm.windows[hwnd].routeEvaluated = true;
   if (IsEqualGUID(request.targetDesktop, GUID_NULL)) {
     Wh_Log(L"Initial placement desktop unavailable for HWND %p", hwnd);
     ReportMissingRouteTarget(hwnd, L"desktop");
     return false;
   }
-  g_wm.routing.pending.emplace(hwnd, std::move(request));
+  g_wm.windows[hwnd].route = std::move(request);
   return true;
 }
 
@@ -141,8 +141,8 @@ struct InitialRouteAttempt {
 // Re-check after every native call: they can run application or shell code.
 static bool IsInitialRouteStillValid(const InitialRouteAttempt& route) {
   const HWND hwnd = route.hwnd;
-  const auto pending = g_wm.routing.pending.find(hwnd);
-  if (pending == g_wm.routing.pending.end() || pending->second.processId != route.processId) return false;
+  const auto& pending = g_wm.Window(hwnd).route;
+  if (!pending || pending->processId != route.processId) return false;
   return Platform::Windows::IsSameLiveWindow(hwnd, route.processId) &&
       !Platform::Windows::IsWindowTrackedInAnyState(hwnd) &&
       Platform::Windows::WindowCanBeManaged(hwnd, true) &&
@@ -150,22 +150,22 @@ static bool IsInitialRouteStillValid(const InitialRouteAttempt& route) {
       Platform::Windows::GetPhysicalSuspensionReason(hwnd) == SuspensionReason::None &&
       Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, route.sourceDesktop) &&
       Platform::VirtualDesktop::IsCurrentDesktop(route.sourceDesktop) &&
-      g_wm.routing.pending.count(hwnd);  // COM calls above may have cancelled the route.
+      g_wm.Window(hwnd).route.has_value();  // COM calls above may have cancelled the route.
 }
 
 // A minimized or maximized window is routed once it is restored. Meanwhile a
 // maximized one gets an arrival generation so its source workspace can count it.
 static void DeferSuspendedInitialRoute(const InitialRouteAttempt& route, SuspensionReason reason) {
-  const auto pending = g_wm.routing.pending.find(route.hwnd);
-  if (pending == g_wm.routing.pending.end()) return;
+  auto& pending = g_wm.windows[route.hwnd].route;
+  if (!pending) return;
   if (reason == SuspensionReason::Maximized) {
-    if (!pending->second.visibleGeneration) pending->second.visibleGeneration = Model::NextTilingGeneration();
+    if (!pending->visibleGeneration) pending->visibleGeneration = Model::NextTilingGeneration();
     DesktopMonitorKey sourceKey{};
     if (DesktopMonitorKey::FromHMonitor(route.sourceDesktop, route.sourceMonitor, &sourceKey)) {
       Placement::MarkArrangeDue(sourceKey);
     }
   } else {
-    pending->second.visibleGeneration = 0;
+    pending->visibleGeneration = 0;
   }
 }
 
@@ -252,8 +252,8 @@ static void PrepareRouteDestination(const InitialRouteAttempt& route, HWND foreg
 static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vector<HMONITOR>& monitors) {
   // Explicit admission and user gestures override pending initial placement.
   if (Platform::Windows::IsWindowTrackedInAnyState(hwnd) || Gestures::IsMoveSizeGestureInProgress(hwnd)) {
-    g_wm.routing.evaluated.insert(hwnd);
-    g_wm.routing.pending.erase(hwnd);
+    g_wm.windows[hwnd].routeEvaluated = true;
+    g_wm.windows[hwnd].route.reset();
     return std::nullopt;
   }
   if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd) || IsHungAppWindow(hwnd) ||
@@ -262,7 +262,7 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
   }
   if (!Platform::Windows::WindowCanBeManaged(hwnd, true)) {
     // Exclusion wins. Ineligible framework HWNDs may become eligible later.
-    g_wm.routing.pending.erase(hwnd);
+    g_wm.windows[hwnd].route.reset();
     return std::nullopt;
   }
   DWORD processId = 0;
@@ -274,16 +274,15 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
   }
 
   // 1. Find (or create, by matching rules) the pending request.
-  if (!g_wm.routing.pending.count(hwnd) &&
+  if (!g_wm.Window(hwnd).route &&
       !TryQueueInitialWindowRoute(hwnd, processId, sourceDesktop)) {
     return std::nullopt;
   }
-  // Never retain map iterators or references across native calls.
-  const auto pending = g_wm.routing.pending.find(hwnd);
-  if (pending == g_wm.routing.pending.end()) return std::nullopt;
-  InitialRouteAttempt route{hwnd, processId, sourceDesktop, pending->second};
+  const std::optional<PendingWindowRoute> pending = g_wm.Window(hwnd).route;
+  if (!pending) return std::nullopt;
+  InitialRouteAttempt route{hwnd, processId, sourceDesktop, *pending};
   if (route.request.processId != processId || !IsEqualGUID(route.request.sourceDesktop, sourceDesktop)) {
-    g_wm.routing.pending.erase(hwnd);  // The app or user relocated it.
+    g_wm.windows[hwnd].route.reset();  // The app or user relocated it.
     return std::nullopt;
   }
   if (!Platform::VirtualDesktop::IsCurrentDesktop(sourceDesktop) ||
@@ -298,15 +297,15 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
   if (!route.targetMonitor) {
     Wh_Log(L"Initial placement monitor unavailable for HWND %p", hwnd);
     ReportMissingRouteTarget(hwnd, L"monitor");
-    g_wm.routing.pending.erase(hwnd);
+    g_wm.windows[hwnd].route.reset();
     return std::nullopt;
   }
   if (!route.ChangesDesktop() && !route.ChangesMonitor()) {
     // Already at its destination: normal suspended admission must still count
     // maximized windows, without waiting for an unnecessary physical move.
-    g_wm.routing.pending.erase(hwnd);
+    g_wm.windows[hwnd].route.reset();
     if (route.request.monitor != RuleMonitor::Any || !route.request.monitorId.empty()) {
-      g_wm.routing.monitorPlaced.insert(hwnd);
+      g_wm.windows[hwnd].monitorPlaced = true;
     }
     return std::nullopt;
   }
@@ -319,8 +318,8 @@ static std::optional<InitialRouteAttempt> BeginInitialRoute(HWND hwnd, std::vect
 }
 
 // Processes one observed HWND: matches a Move action (once), then
-// moves the window to the rule's monitor and/or desktop. Updates the
-// pending/evaluated routing sets and may move the native window. Admission is
+// moves the window to the rule's monitor and/or desktop. Updates its
+// `routeEvaluated` and `route` and may move the native window. Admission is
 // left to ordinary discovery at the destination. WM thread only.
 static void ProcessInitialWindowRoute(
     HWND hwnd, HWND foregroundWindow, std::vector<HMONITOR>& monitors) {
@@ -331,7 +330,7 @@ static void ProcessInitialWindowRoute(
   const GUID sourceDesktop = route.sourceDesktop;
   // Continue keeps going; Retry keeps the request for a later pass; Abandon drops it.
   auto proceed = [&](RouteStep step) {
-    if (step == RouteStep::Abandon) g_wm.routing.pending.erase(hwnd);
+    if (step == RouteStep::Abandon) g_wm.windows[hwnd].route.reset();
     return step == RouteStep::Continue;
   };
   if (route.ChangesDesktop() && !proceed(CheckRouteDesktopExists(route))) return;
@@ -350,18 +349,18 @@ static void ProcessInitialWindowRoute(
           hwnd, processId, sourceDesktop, route.request.targetDesktop,
           Platform::VirtualDesktop::WindowMovePurpose::InitialPlacement)) {
     UndoRouteMonitorMove(route, sourceFrame, *inputTick);
-    g_wm.routing.pending.erase(hwnd);
+    g_wm.windows[hwnd].route.reset();
     return;
   }
 
   // 4. Confirm and commit.
   if (!Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, route.request.targetDesktop)) return;
-  if (!g_wm.routing.pending.count(hwnd) || !Platform::Windows::IsSameLiveWindow(hwnd, processId)) return;
+  if (!g_wm.Window(hwnd).route || !Platform::Windows::IsSameLiveWindow(hwnd, processId)) return;
   if ((route.request.monitor != RuleMonitor::Any || !route.request.monitorId.empty()) &&
       Platform::Windows::GetWindowPhysicalMonitor(hwnd) == route.targetMonitor) {
-    g_wm.routing.monitorPlaced.insert(hwnd);
+    g_wm.windows[hwnd].monitorPlaced = true;
   }
-  g_wm.routing.pending.erase(hwnd);  // Overflow must never reapply this rule.
+  g_wm.windows[hwnd].route.reset();  // Overflow must never reapply this rule.
   AddUniqueMonitor(monitors, route.targetMonitor);
   if (route.ChangesDesktop()) PrepareRouteDestination(route, foregroundWindow, *inputTick);
   Diagnostics::RecordEvent(L"initial placement hwnd=%p targetDesktop=%08X monitor=%p follow=%d",
@@ -379,7 +378,7 @@ static void RouteNewWindows(std::vector<HMONITOR>& monitors) {
   EnumWindows(
       [](HWND hwnd, LPARAM lParam) WINAPI -> BOOL {
         ++Diagnostics::g_runtime.counters.enumWindowsVisited;
-        if (!g_wm.routing.evaluated.count(hwnd) || g_wm.routing.pending.count(hwnd)) {
+        if (!g_wm.Window(hwnd).routeEvaluated || g_wm.Window(hwnd).route) {
           reinterpret_cast<std::vector<HWND>*>(lParam)->push_back(hwnd);
         }
         return TRUE;

@@ -389,10 +389,10 @@ static std::vector<LimitOccupant> CollectAutomaticLimitOccupants(
   }
   // Copy pending identities before desktop queries, which can deliver lifecycle events.
   std::vector<LimitOccupant> pendingWindows;
-  for (const auto& pending : g_wm.routing.pending) {
-    const auto& request = pending.second;
-    if (request.visibleGeneration && IsEqualGUID(request.sourceDesktop, key.desktopId)) {
-      pendingWindows.push_back({pending.first, request.processId, request.visibleGeneration, true});
+  for (const auto& [hwnd, window] : g_wm.windows) {
+    if (window.route && window.route->visibleGeneration &&
+        IsEqualGUID(window.route->sourceDesktop, key.desktopId)) {
+      pendingWindows.push_back({hwnd, window.route->processId, window.route->visibleGeneration, true});
     }
   }
   for (const LimitOccupant& candidate : pendingWindows) {
@@ -403,9 +403,9 @@ static std::vector<LimitOccupant> CollectAutomaticLimitOccupants(
         Platform::Windows::GetWindowPhysicalMonitor(candidate.hwnd) != monitor ||
         Platform::Windows::ShouldWindowStartFloating(candidate.hwnd)) continue;
     // Recheck after the queries above: the request may have been replaced meanwhile.
-    const auto pending = g_wm.routing.pending.find(candidate.hwnd);
-    if (pending == g_wm.routing.pending.end() || pending->second.processId != candidate.processId ||
-        pending->second.visibleGeneration != candidate.generation) continue;
+    const auto& pending = g_wm.Window(candidate.hwnd).route;
+    if (!pending || pending->processId != candidate.processId ||
+        pending->visibleGeneration != candidate.generation) continue;
     occupants.push_back(candidate);
   }
   std::sort(occupants.begin(), occupants.end(),

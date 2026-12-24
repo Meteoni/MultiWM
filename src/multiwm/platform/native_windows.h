@@ -577,8 +577,8 @@ static const WindowRule* FindMatchingWindowRule(
 // admission bypasses this policy and overrides pending initial placement.
 static bool IsWindowAwaitingInitialPlacement(HWND hwnd) {
   return g_wm.routing.ready &&
-         (g_wm.routing.pending.count(hwnd) ||
-          (!g_wm.routing.evaluated.count(hwnd) &&
+         (g_wm.Window(hwnd).route ||
+          (!g_wm.Window(hwnd).routeEvaluated &&
            FindMatchingWindowRule(hwnd, WindowRuleTreatment::InitialPlacement)));
 }
 

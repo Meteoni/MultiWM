@@ -477,16 +477,16 @@ static void RunWinEventRoutingTests() {
 
   // Initial-placement routing state for untracked windows.
   g_wm.routing.ready = true;
-  g_wm.routing.pending[untracked] = {};
+  g_wm.windows[untracked].route.emplace();
   send(EVENT_OBJECT_LOCATIONCHANGE, untracked);
   check(windowEvent(EVENT_OBJECT_LOCATIONCHANGE, untracked), "location change of a routed window is forwarded");
   send(EVENT_SYSTEM_MOVESIZESTART, untracked);
   check(drain().empty(), "untracked drag start posts nothing");
-  check(!g_wm.routing.pending.count(untracked) && g_wm.routing.evaluated.count(untracked),
+  check(!g_wm.Window(untracked).route && g_wm.Window(untracked).routeEvaluated,
         "user drag cancels initial routing");
   send(EVENT_OBJECT_DESTROY, untracked);
   check(windowEvent(EVENT_OBJECT_DESTROY, untracked), "destroy of a routing-known window is forwarded");
-  check(!g_wm.routing.evaluated.count(untracked), "destroy retires routing bookkeeping");
+  check(!g_wm.windows.contains(untracked), "destroy retires routing bookkeeping");
   send(EVENT_OBJECT_DESTROY, untracked);
   check(drain().empty(), "destroy of an unknown window is ignored");
   g_wm.front = untracked;
@@ -524,8 +524,7 @@ static void RunWinEventRoutingTests() {
 
   Reconcile::ForgetManagedWindow(tracked);
   drain();
-  g_wm.routing.evaluated.clear();
-  g_wm.routing.pending.clear();
+  g_wm.windows.clear();
   g_wm.routing.ready = false;
   g_wm.desktop.state = ReconciledDesktopState::Unknown;
   g_wm.threadId.store(previousThread, std::memory_order_release);
@@ -1138,12 +1137,12 @@ static void RunPinnedWindowTests() {
   const auto savedRules = g_settings.windowRules;
   g_settings.windowRules = {discovered};
   auto ranFor = [&] {
-    const auto done = g_wm.ruleRuns.ran.find(hwnd);
-    return done != g_wm.ruleRuns.ran.end() && std::ranges::find(done->second, discovered.runKey) != done->second.end();
+    const std::vector<uint64_t>& ran = g_wm.Window(hwnd).ran;
+    return std::ranges::find(ran, discovered.runKey) != ran.end();
   };
   fixture.SetWindowDesktop(appPin, hwnd);
   settle({hwnd});
-  g_wm.ruleRuns.RediscoverAfterReload();
+  g_wm.StartWindowsAfterReload();
   Reconcile::RunDiscoveredWindowRules();
   check(!ranFor() && g_wm.ruleRuns.pendingEvents.contains(hwnd),
         "a pin's Discovered actions wait after a settings reload");
@@ -4008,7 +4007,7 @@ static void RunKeepPinnedOnTopTests() {
   check(topmost(hwnd), "a pinned window a pass looks at is put on top");
   g_settings.keepPinnedOnTop = false;
   pinChanged();  // As after a settings reload.
-  check(!topmost(hwnd) && !g_wm.ruleRuns.onTop.contains(hwnd), "turning the setting off takes it off the top");
+  check(!topmost(hwnd) && !g_wm.Window(hwnd).onTop, "turning the setting off takes it off the top");
 
   g_settings.keepPinnedOnTop = true;
   SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // The app's own.
@@ -4035,17 +4034,17 @@ static void RunKeepPinnedOnTopTests() {
   pinChanged();
   check(!topmost(hwnd), "and leaves the top once unpinned");
   pinChanged();
-  check(!g_wm.ruleRuns.leavingTop.contains(hwnd), "a landed \"not on top\" is forgotten");
-  g_wm.ruleRuns.leavingTop[hwnd] = 2;
+  check(!g_wm.Window(hwnd).leavingTop, "a landed \"not on top\" is forgotten");
+  g_wm.windows[hwnd].leavingTop = 2;
   Reconcile::NotOnTopLanded(hwnd, 1);
-  check(g_wm.ruleRuns.leavingTop.contains(hwnd), "an answer to an older \"not on top\" leaves a later one waiting");
+  check(g_wm.Window(hwnd).leavingTop, "an answer to an older \"not on top\" leaves a later one waiting");
   Reconcile::NotOnTopLanded(hwnd, 2);
-  check(!g_wm.ruleRuns.leavingTop.contains(hwnd), "and the answer to the latest one forgets it");
+  check(!g_wm.Window(hwnd).leavingTop, "and the answer to the latest one forgets it");
   // A reload's old WM thread took its answers along: the entry is asked again.
-  g_wm.ruleRuns.leavingTop[hwnd] = 3;
+  g_wm.windows[hwnd].leavingTop = 3;
   pinChanged();
   TakeNotOnTopAnswers();
-  check(!g_wm.ruleRuns.leavingTop.contains(hwnd), "a \"not on top\" whose answer was lost is asked again");
+  check(!g_wm.Window(hwnd).leavingTop, "a \"not on top\" whose answer was lost is asked again");
   std::printf("Passed %u keep pinned on top checks.\n", check.passed);
 }
 
@@ -4339,7 +4338,7 @@ static void RunRandomLeaseTests() {
       windows[hwnd].answer = Answer::Normally;
       windows[hwnd].adjustedFrame = {f.workArea.left + 30, f.workArea.top + 30, f.workArea.left + 330,
                                      f.workArea.top + 230};
-      g_wm.lifecycle.answers.Forget(hwnd);
+      g_wm.windows[hwnd].answers = {};
     }
     Workspace seeded;
     seeded.SetLayout(TileLayout::Columns);
@@ -4447,7 +4446,7 @@ static void RunRandomLeaseTests() {
              "every tiled window ends on its tile once every app answers");
     }
   }
-  for (HWND hwnd : hwnds) g_wm.lifecycle.answers.Forget(hwnd);
+  for (HWND hwnd : hwnds) g_wm.windows[hwnd].answers = {};
   FloatingWindowFixture::ClearLeases();
   std::printf("Passed %u random lease checks (%d sequences, %zu steps).\n", check.passed, runs, steps);
 }
@@ -4850,15 +4849,15 @@ static void RunAnswerRecoveryTests() {
   check(!Layout::RectsNear(frame(), stepped), "the step isn't applied while the app is busy");
   check(resumeAndDeliverAnswer(), "its answer arrives");
   check(Layout::RectsNear(frame(), stepped), "once it answers, the step is applied");
-  AnswerWatch& answers = g_wm.lifecycle.answers;
-  check(answers.RetriesOf(hwnd) == 0, "a placement that goes through clears the retry count");
+  AnswerWatch& answers = g_wm.windows[hwnd].answers;
+  check(answers.retries == 0, "a placement that goes through clears the retry count");
 
   // An app that answers each message, but always too slowly for a placement,
   // isn't retried forever: each retry would cost a timeout.
-  for (unsigned answer = 0; answer < AnswerWatch::kMaxRetries; ++answer) answers.Answered(hwnd, true);
+  for (unsigned answer = 0; answer < AnswerWatch::kMaxRetries; ++answer) answers.Answered(true);
   Placement::WatchForAnswer(hwnd);
-  check(!answers.IsAwaiting(hwnd), "after kMaxRetries answers, it isn't watched until a placement goes through");
-  answers.Placed(hwnd);
+  check(!answers.awaiting, "after kMaxRetries answers, it isn't watched until a placement goes through");
+  answers.retries = 0;
 
   // Size limits it didn't report: it is tiled without them, and asked again
   // once it answers, with no other event. It is on its tile already, so only
@@ -4881,11 +4880,11 @@ static void RunAnswerRecoveryTests() {
   }
   busy.slow = true;
   Placement::ArrangeWorkspace(f.key);
-  check(f.Load().IsTiled(hwnd) && !record().constraints.valid && answers.IsAwaiting(hwnd),
+  check(f.Load().IsTiled(hwnd) && !record().constraints.valid && answers.awaiting,
         "a window whose size limits don't come in time is tiled without them, and watched");
   busy.slow = false;
   check(deliverAnswer(), "its answer arrives");
-  check(record().constraints.valid && !answers.IsAwaiting(hwnd), "once it answers, its size limits are asked again");
+  check(record().constraints.valid && !answers.awaiting, "once it answers, its size limits are asked again");
   FloatingWindowFixture::ClearLeases();
 
   // Size limits that never come in time, from a window on its tile: each answer
@@ -4896,27 +4895,27 @@ static void RunAnswerRecoveryTests() {
     workspace.UpdateConstraints(hwnd, WindowConstraints{});
     g_workspaces.Save(f.key, workspace);
   }
-  answers.Placed(hwnd);  // Count from zero.
+  answers.retries = 0;  // Count from zero.
   busy.slow = true;
   Placement::ArrangeWorkspace(f.key);
-  check(Layout::RectsNear(frame(), tile) && !record().constraints.valid && answers.IsAwaiting(hwnd),
+  check(Layout::RectsNear(frame(), tile) && !record().constraints.valid && answers.awaiting,
         "a window on its tile whose size limits don't come in time is watched");
   unsigned answered = 0;
-  while (answers.IsAwaiting(hwnd) && answered <= AnswerWatch::kMaxRetries && deliverAnswer()) ++answered;
-  check(answered == AnswerWatch::kMaxRetries && !answers.IsAwaiting(hwnd),
+  while (answers.awaiting && answered <= AnswerWatch::kMaxRetries && deliverAnswer()) ++answered;
+  check(answered == AnswerWatch::kMaxRetries && !answers.awaiting,
         "after kMaxRetries answers it isn't asked again, though each placement found it in place");
   busy.slow = false;
-  answers.Placed(hwnd);
+  answers.retries = 0;
   FloatingWindowFixture::ClearLeases();
 
   // A window MultiWM let go of keeps no count past its destruction: a new
   // window given the same HWND value is watched afresh.
   {
     const HWND gone = f.CreateTestWindow(nullptr);
-    answers.Answered(gone, true);
-    answers.Await(gone);
+    g_wm.windows[gone].answers.Answered(true);
+    g_wm.windows[gone].answers.Await();
     Platform::WindowEvents::OnWindowDestroyed(gone, false);
-    check(!answers.IsAwaiting(gone) && answers.RetriesOf(gone) == 0,
+    check(!g_wm.Window(gone).answers.awaiting && g_wm.Window(gone).answers.retries == 0,
           "destroying an unmanaged window clears its answer watch");
   }
 
@@ -4970,7 +4969,7 @@ static void RunExhaustivePlacementRetryTests() {
 
       Reconcile::ForgetManagedWindow(window);
       Placement::DiscardAllPendingProofs();
-      g_wm.lifecycle.answers.Forget(window);
+      g_wm.windows[window].answers = {};
       SetWindowTextW(window, L"Ready");
       fixture.SetWindowDesktop(fixture.key.desktopId, window);
       fixture.SwitchToDesktop(fixture.key.desktopId);
@@ -4992,7 +4991,7 @@ static void RunExhaustivePlacementRetryTests() {
       const RECT sourceTile = requests.back();
       // WatchForAnswer skips same-thread windows. Drive the same delivery as
       // the cross-thread callback for this scripted timeout.
-      g_wm.lifecycle.answers.Await(window);
+      g_wm.windows[window].answers.Await();
 
       bool moved = false;
       bool switched = false;
@@ -5780,7 +5779,7 @@ static void RunFloatingPlacementTests() {
   fresh(TileLayout::Columns);
   settledPass({hwnd}, {});
   check(record() && record()->state == ManageState::Tiled, "a Float that runs on title changes doesn't float it at discovery");
-  g_wm.ruleRuns.Forget(hwnd);
+  g_wm.RetireWindow(hwnd);
   uint64_t before = actionsRun();
   Reconcile::RunDiscoveredWindowRules();
   check(actionsRun() == before + 1, "Discovered actions run when MultiWM starts managing the window");
@@ -5800,7 +5799,7 @@ static void RunFloatingPlacementTests() {
   Reconcile::HandleWindowTitleChange(hwnd);
   check(record() && record()->state == ManageState::Tiled, "Tile on a title change tiles the floating window");
   g_settings.windowRules = {titleFloat, discoveredTile};
-  g_wm.ruleRuns.Forget(hwnd);
+  g_wm.RetireWindow(hwnd);
   before = actionsRun();
   Reconcile::HandleWindowTitleChange(hwnd);
   check(actionsRun() == before + 2 && record() && record()->state == ManageState::Floating,
@@ -5813,13 +5812,13 @@ static void RunFloatingPlacementTests() {
         "a window MultiWM manages again is discovered again, before the pass arranges it");
   Reconcile::RunDiscoveredWindowRules();
   check(actionsRun() == before + 1, "and the end of the pass doesn't run its actions twice");
-  g_wm.ruleRuns.discovered.clear();  // What a settings reload does.
+  g_wm.windows[hwnd].discovered = false;  // What a settings reload does.
   before = actionsRun();
   Reconcile::RunDiscoveredWindowRules();
   check(actionsRun() == before, "after a settings reload an unchanged Run once rule doesn't run again");
   discoveredTile.runKey = 5;  // The rule was edited.
   g_settings.windowRules = {titleFloat, discoveredTile};
-  g_wm.ruleRuns.discovered.clear();
+  g_wm.windows[hwnd].discovered = false;
   Reconcile::RunDiscoveredWindowRules();
   check(actionsRun() == before + 1, "an edited rule runs on open windows after a settings reload, as in GlazeWM");
 
@@ -5876,7 +5875,7 @@ static void RunFloatingPlacementTests() {
   // After a settings reload, a Float rule that runs when MultiWM starts
   // managing a window floats one it already managed: admission didn't.
   g_settings.windowRules = {eventRule(WindowRuleTreatment::DefaultToFloating, kRuleOnDiscovered, 3)};
-  g_wm.ruleRuns.RediscoverAfterReload();
+  g_wm.StartWindowsAfterReload();
   Reconcile::RunDiscoveredWindowRules();
   check(record() && record()->state == ManageState::Floating,
         "a new Float rule floats an open window after a settings reload");
@@ -5890,8 +5889,8 @@ static void RunFloatingPlacementTests() {
   g_wm.desktop.reconciled.Data1 ^= 0x1;  // Another desktop is active.
   Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);
   auto ranTileOnce = [&] {
-    const auto done = g_wm.ruleRuns.ran.find(hwnd);
-    return done != g_wm.ruleRuns.ran.end() && std::ranges::find(done->second, tileOnce.runKey) != done->second.end();
+    const std::vector<uint64_t>& ran = g_wm.Window(hwnd).ran;
+    return std::ranges::find(ran, tileOnce.runKey) != ran.end();
   };
   check(record() && record()->state == ManageState::Floating && g_wm.ruleRuns.pendingEvents.contains(hwnd) &&
             !ranTileOnce(),
@@ -5909,7 +5908,7 @@ static void RunFloatingPlacementTests() {
   Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);
   g_settings.windowRules = {eventRule(WindowRuleTreatment::DefaultToFloating, kRuleOnTitleChange, 6)};
   Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);  // Waits too.
-  g_wm.ruleRuns.RediscoverAfterReload();
+  g_wm.StartWindowsAfterReload();
   g_wm.desktop.reconciled = activeDesktop;
   Reconcile::RunDiscoveredWindowRules();
   check(record() && record()->state == ManageState::Tiled && !g_wm.ruleRuns.pendingEvents.contains(hwnd),
@@ -5938,12 +5937,12 @@ static void RunFloatingPlacementTests() {
   // runs its actions once MultiWM manages the window.
   g_settings.windowRules = {eventRule(WindowRuleTreatment::DefaultToFloating, kRuleOnTitleChange, 7)};
   fresh(TileLayout::Columns);
-  g_wm.ruleRuns.titleManageable[hwnd] = true;  // What HandleWindowTitleChange records.
+  g_wm.windows[hwnd].titleManageable = true;  // What HandleWindowTitleChange records.
   settledPass({hwnd}, {});
-  check(record() && record()->state == ManageState::Floating && !g_wm.ruleRuns.titleManageable.contains(hwnd),
+  check(record() && record()->state == ManageState::Floating && !g_wm.Window(hwnd).titleManageable,
         "a title change before admission runs its actions once the window is managed");
   fresh(TileLayout::Columns);
-  g_wm.ruleRuns.titleManageable[hwnd] = false;  // Its last title change left it unmanageable.
+  g_wm.windows[hwnd].titleManageable = false;  // Its last title change left it unmanageable.
   settledPass({hwnd}, {});
   check(record() && record()->state == ManageState::Tiled, "but not one that left it unmanageable");
 
@@ -6017,9 +6016,9 @@ static void RunFloatingPlacementTests() {
             !Reconcile::BecameManageableAfterTitleChange(excluded, false) &&
             Reconcile::BecameManageableAfterTitleChange(excluded, true),
         "and again once it can be managed after it couldn't (its title stopped matching Exclude)");
-  g_wm.ruleRuns.Forget(unmanaged);
-  g_wm.ruleRuns.Forget(excluded);
-  g_wm.ruleRuns.Forget(hwnd);
+  g_wm.RetireWindow(unmanaged);
+  g_wm.RetireWindow(excluded);
+  g_wm.RetireWindow(hwnd);
   g_settings.windowRules.clear();
 
   fresh(TileLayout::Columns);
@@ -6052,11 +6051,11 @@ static void RunFloatingPlacementTests() {
   tileOnTitle.runKey = 4;
   tileOnTitle.matchGroups = {StaticClassGroup()};
   g_settings.windowRules = {tileOnTitle};
-  g_wm.ruleRuns.Forget(hwnd);
+  g_wm.RetireWindow(hwnd);
   Reconcile::HandleWindowTitleChange(hwnd);
   check(record() && !record()->alwaysFloating && record()->state == ManageState::Tiled,
         "a Tile action on the title change that ends Always Float tiles the window");
-  g_wm.ruleRuns.Forget(hwnd);
+  g_wm.RetireWindow(hwnd);
   g_settings.windowRules.clear();
 
   // In the Floating layout at a frame of its own, then tiled, then back.
@@ -6111,7 +6110,7 @@ static void RunSuspendedRuleActionTests() {
   auto runMinimized = [&](WindowRuleTreatment treatment, bool inactive = false) {
     FloatingWindowFixture::ClearLeases();
     g_settings.windowRules.clear();
-    g_wm.ruleRuns.Forget(hwnd);
+    g_wm.RetireWindow(hwnd);
     Workspace workspace;
     workspace.SetLayout(TileLayout::MasterStack);
     for (HWND window : {first, hwnd}) {
@@ -6151,7 +6150,7 @@ static void RunSuspendedRuleActionTests() {
   runMinimized(WindowRuleTreatment::MakeMaster);
   Reconcile::RunDiscoveredWindowRules();
   check(state() == ManageState::Suspended && f.Load().TiledIndex(first) == 0, "a minimized window waits for the master slot");
-  g_wm.ruleRuns.RediscoverAfterReload();
+  g_wm.StartWindowsAfterReload();
   const GUID activeDesktop = g_wm.desktop.reconciled;
   g_wm.desktop.reconciled.Data1 ^= 0x1;  // Another desktop is active.
   restore();
@@ -6222,8 +6221,8 @@ static void RunSuspendedRuleActionTests() {
           "a queued Make master that doesn't fit is reported and no longer waits");
   }
 
-  g_wm.ruleRuns.Forget(hwnd);
-  g_wm.ruleRuns.Forget(first);
+  g_wm.RetireWindow(hwnd);
+  g_wm.RetireWindow(first);
   Placement::g_pendingProofs.DiscardLayoutMutation(f.key);
   TrayUi::g_preferences.showToasts = savedToasts;
   std::printf("Passed %u suspended rule action checks.\n", check.passed);
@@ -6253,7 +6252,7 @@ static void RunRuleDispatchSequenceTests() {
   const auto before = Diagnostics::g_runtime.counters.windowRuleCommands;
   Reconcile::RunWindowRules(hwnd, kRuleOnFocus);
   check(Diagnostics::g_runtime.counters.windowRuleCommands == before &&
-            !g_wm.ruleRuns.ran.contains(hwnd) && f.Load().IsTiled(hwnd),
+            g_wm.Window(hwnd).ran.empty() && f.Load().IsTiled(hwnd),
         "focus respects a fresh Exclude before the deferred title event reconciles it");
 
   SetWindowTextW(hwnd, L"Ready");
@@ -6261,9 +6260,9 @@ static void RunRuleDispatchSequenceTests() {
   windows[hwnd].onPlacement = [](HWND window) { Reconcile::RunWindowRules(window, kRuleOnFocus); };
   Reconcile::RunWindowRules(hwnd, kRuleOnTitleChange);
   check(Diagnostics::g_runtime.counters.windowRuleCommands == before + 1 &&
-            g_wm.ruleRuns.ran[hwnd].size() == 1 && f.Load().Find(hwnd)->state == ManageState::Floating,
+            g_wm.Window(hwnd).ran.size() == 1 && f.Load().Find(hwnd)->state == ManageState::Floating,
         "a nested focus event cannot run the same reserved Run Once rule");
-  g_wm.ruleRuns.Forget(hwnd);
+  g_wm.RetireWindow(hwnd);
   std::printf("Passed %u rule dispatch sequence checks.\n", check.passed);
 }
 
@@ -6536,17 +6535,17 @@ static void RunMoveActionTests() {
   f.Cloak(frame, true);
   ShowWindow(frame, SW_SHOWNOACTIVATE);
   auto marked = [&](HWND window) {
-    g_wm.routing.evaluated.clear();
+    g_wm.windows.clear();
     check(Reconcile::MarkOpenWindowsRouted(), "list the open windows");
-    return g_wm.routing.evaluated.contains(window);
+    return g_wm.Window(window).routeEvaluated;
   };
   check(!marked(frame) && marked(f.hwnd), "the spare frame isn't marked as open; an ordinary window is");
   std::vector<HMONITOR> monitors;
-  check(!Reconcile::BeginInitialRoute(frame, monitors) && !g_wm.routing.evaluated.contains(frame),
+  check(!Reconcile::BeginInitialRoute(frame, monitors) && !g_wm.Window(frame).routeEvaluated,
         "the first routing pass leaves the spare frame available for a real app");
   SetWindowTextW(frame, L"Settings");
   check(marked(frame), "a frame an app uses is marked, also while cloaked on another desktop");
-  g_wm.routing.evaluated.clear();
+  g_wm.windows.clear();
   DestroyWindow(frame);
   UnregisterClassW(frameClass.lpszClassName, frameClass.hInstance);
 
@@ -7395,6 +7394,9 @@ static void RunWindowBorderTests() {
              return reinterpret_cast<HWND>(answer.lParam) == hwnd && answer.wParam == asksLeft;
            }) == 1;
   };
+  auto noRewriteDue = [] {
+    return std::ranges::none_of(g_wm.windows, [](const auto& entry) { return entry.second.borderRewriteDue.has_value(); });
+  };
   // The window in front, as the checks below choose it.
   static HWND inFront = nullptr;
   const auto savedForegroundReader = Platform::Windows::g_foregroundWindow;
@@ -7417,13 +7419,13 @@ static void RunWindowBorderTests() {
             std::ranges::count(firstRewrites, BorderWrite{window, unfocusedColor}) == 1 &&
             std::ranges::count(firstRewrites, BorderWrite{tool, focusedColor}) == 1,
         "the first answers write each window's current color");
-  check(!g_wm.timers.borders && g_wm.borders.pendingRewrites.empty(), "the first answers leave the border timer idle");
+  check(!g_wm.timers.borders && noRewriteDue(), "the first answers leave the border timer idle");
   answers = takeAnswers();
   check(answers.size() == 2 && answeredBy(answers, window, 0) && answeredBy(answers, tool, 0),
         "and asks each window once more");
   WindowBorders::RewriteAnswered(window, 0);
   const UINT_PTR borderTimer = g_wm.timers.borders;
-  check(borderTimer && g_wm.borders.pendingRewrites.contains(window),
+  check(borderTimer && g_wm.Window(window).borderRewriteDue,
         "the last answer arms a timer for the final border rewrite");
   now += 45ms;
   WindowBorders::RewriteAnswered(tool, 0);
@@ -7445,7 +7447,7 @@ static void RunWindowBorderTests() {
   now += 1ms;
   check(RuntimeLifecycle::DispatchActorTimer(g_wm.timers.borders) &&
             takeWrites() == std::vector<BorderWrite>{{tool, focusedColor}} &&
-            g_wm.borders.pendingRewrites.empty() && !g_wm.timers.borders,
+            noRewriteDue() && !g_wm.timers.borders,
         "the later deadline restores the tool window's color and clears the timer");
 
   if (GetEnvironmentVariableW(L"MULTIWM_TEST_VISIBLE_BORDER", nullptr, 0)) {
@@ -7595,7 +7597,7 @@ static void RunWindowBorderTests() {
   WindowBorders::RewriteAnswered(window, 0);
   const UINT_PTR timerBeforeReset = g_wm.timers.borders;
   g_wm.ResetSession();
-  check(timerBeforeReset && !g_wm.timers.borders && g_wm.borders.pendingRewrites.empty() &&
+  check(timerBeforeReset && !g_wm.timers.borders && noRewriteDue() &&
             !KillTimer(nullptr, timerBeforeReset),
         "reset drops the pending border rewrites and cancels their timer");
   WindowBorders::RestoreAll();

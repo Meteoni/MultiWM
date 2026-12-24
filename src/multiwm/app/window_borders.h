@@ -143,16 +143,15 @@ static bool SetBorderColor(HWND hwnd, COLORREF color) {
 // changed) gets Windows' border back.
 static void Refresh(HWND hwnd) {
   if (!hwnd) return;
-  std::unordered_set<HWND>& colored = g_wm.borders.colored;
   if (g_settings.borderColorsEnabled && IsWindow(hwnd) && HasColorableBorder(hwnd)) {
     // A hidden window is recolored when it shows (RefreshAfterSettledPass).
     const COLORREF color = ChooseColor(Platform::VirtualDesktop::IsVisibleWindowPinned(hwnd),
                                        hwnd == g_wm.borders.focused, g_wm.borders.focusedColor,
                                        g_wm.borders.pinnedColor, g_wm.borders.unfocusedColor);
-    if (SetBorderColor(hwnd, color)) colored.insert(hwnd);
-  } else if (colored.contains(hwnd)) {
+    if (SetBorderColor(hwnd, color)) g_wm.windows[hwnd].borderColored = true;
+  } else if (g_wm.Window(hwnd).borderColored) {
     SetBorderColor(hwnd, DWMWA_COLOR_DEFAULT);
-    colored.erase(hwnd);
+    g_wm.windows[hwnd].borderColored = false;
   }
 }
 
@@ -170,7 +169,10 @@ static void RefreshAll() {
   g_wm.borders.pinsChanged = false;
   g_wm.borders.focused = g_wm.front;
   LoadColors();
-  std::unordered_set<HWND> windows(g_wm.borders.colored.begin(), g_wm.borders.colored.end());
+  std::unordered_set<HWND> windows;
+  for (const auto& [hwnd, window] : g_wm.windows) {
+    if (window.borderColored) windows.insert(hwnd);
+  }
   if (g_settings.borderColorsEnabled) {
     EnumWindows(
         [](HWND hwnd, LPARAM parameter) WINAPI -> BOOL {
@@ -222,7 +224,7 @@ static void RewriteAnswered(HWND hwnd, ULONG_PTR asksLeft) {
     if (!g_wm.timers.borders) {
       g_wm.timers.borders = SetTimer(nullptr, 0, static_cast<UINT>(kLateRewriteDelay.count()), nullptr);
     }
-    if (g_wm.timers.borders) g_wm.borders.pendingRewrites.insert_or_assign(hwnd, due);
+    if (g_wm.timers.borders) g_wm.windows[hwnd].borderRewriteDue = due;
   }
 }
 
@@ -242,20 +244,19 @@ static void FollowFocus(HWND hwnd) {
 // The final rewrite uses the foreground already chosen by the WM thread.
 static void ProcessBorderRewriteTimer() {
   RuntimeLifecycle::CancelActorTimer(g_wm.timers.borders);
-  auto& pending = g_wm.borders.pendingRewrites;
   const auto now = g_borderClock();
   auto nextDue = std::chrono::steady_clock::time_point::max();
   std::vector<HWND> ready;
-  for (auto rewrite = pending.begin(); rewrite != pending.end();) {
-    if (rewrite->second <= now) {
-      ready.push_back(rewrite->first);
-      rewrite = pending.erase(rewrite);
+  for (auto& [hwnd, window] : g_wm.windows) {
+    if (!window.borderRewriteDue) continue;
+    if (*window.borderRewriteDue <= now) {
+      ready.push_back(hwnd);
+      window.borderRewriteDue.reset();
     } else {
-      nextDue = std::min(nextDue, rewrite->second);
-      ++rewrite;
+      nextDue = std::min(nextDue, *window.borderRewriteDue);
     }
   }
-  if (!pending.empty()) {
+  if (nextDue != std::chrono::steady_clock::time_point::max()) {
     const auto delay = std::chrono::ceil<std::chrono::milliseconds>(nextDue - now);
     g_wm.timers.borders = SetTimer(nullptr, 0, static_cast<UINT>(delay.count()), nullptr);
   }
@@ -277,8 +278,9 @@ static void RefreshAfterSettledPass(const std::vector<HWND>& dirtyWindows) {
 // Gives every window MultiWM colored Windows' own border back. On unload,
 // once the WM thread has stopped.
 static void RestoreAll() {
-  for (HWND hwnd : g_wm.borders.colored) SetBorderColor(hwnd, DWMWA_COLOR_DEFAULT);
-  g_wm.borders.colored.clear();
+  for (auto& [hwnd, window] : g_wm.windows) {
+    if (std::exchange(window.borderColored, false)) SetBorderColor(hwnd, DWMWA_COLOR_DEFAULT);
+  }
 }
 
 }  // namespace WindowBorders

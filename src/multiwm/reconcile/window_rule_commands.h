@@ -179,11 +179,11 @@ static VOID CALLBACK OnNotOnTopAnswered(HWND hwnd, UINT, ULONG_PTR ask, LRESULT)
 }
 
 static void ApplyKeepOnTop(HWND hwnd) {
-  std::unordered_set<HWND>& ours = g_wm.ruleRuns.onTop;
-  std::unordered_map<HWND, ULONG_PTR>& leaving = g_wm.ruleRuns.leavingTop;
   if (!IsWindow(hwnd)) {
-    ours.erase(hwnd);
-    leaving.erase(hwnd);
+    if (const auto entry = g_wm.windows.find(hwnd); entry != g_wm.windows.end()) {
+      entry->second.onTop = false;
+      entry->second.leavingTop = 0;
+    }
     return;
   }
   const bool wanted =
@@ -202,14 +202,17 @@ static void ApplyKeepOnTop(HWND hwnd) {
   const bool topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
   constexpr UINT kFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
   if (wanted) {
-    if (topmost && !leaving.contains(hwnd)) return;  // Ours already, or the app's own.
+    if (topmost && !g_wm.Window(hwnd).leavingTop) return;  // Ours already, or the app's own.
+    WindowSession& window = g_wm.windows[hwnd];
+    window.onTop = true;
+    window.leavingTop = 0;
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, kFlags);
-    ours.insert(hwnd);
-    leaving.erase(hwnd);
-  } else if (ours.erase(hwnd)) {
-    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
+  } else if (g_wm.Window(hwnd).onTop) {
     const ULONG_PTR ask = ++g_wm.ruleRuns.notOnTopAsks;
-    leaving[hwnd] = ask;
+    WindowSession& window = g_wm.windows[hwnd];
+    window.onTop = false;
+    window.leavingTop = ask;
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
     SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnNotOnTopAnswered, ask);
   }
 }
@@ -217,8 +220,7 @@ static void ApplyKeepOnTop(HWND hwnd) {
 // WM_APP_NOT_ON_TOP_ANSWERED: `hwnd` applied MultiWM's ask number `ask` to be
 // ordinary. Forgotten unless a later ask is still waiting.
 static void NotOnTopLanded(HWND hwnd, ULONG_PTR ask) {
-  const auto leaving = g_wm.ruleRuns.leavingTop.find(hwnd);
-  if (leaving != g_wm.ruleRuns.leavingTop.end() && leaving->second == ask) g_wm.ruleRuns.leavingTop.erase(leaving);
+  if (g_wm.Window(hwnd).leavingTop == ask) g_wm.windows[hwnd].leavingTop = 0;
 }
 
 // After a settled pass, for Keep Pinned Windows on Top: every window when a pin
@@ -230,10 +232,10 @@ static void KeepPinnedWindowsOnTopAfterSettledPass(const std::vector<HWND>& dirt
   if (std::exchange(g_wm.ruleRuns.pinsChanged, false)) {
     // Also set after a settings reload, whose old WM thread took the answers
     // still due to it along: ask again, from this one.
-    for (const auto& [hwnd, ask] : g_wm.ruleRuns.leavingTop) {
-      SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnNotOnTopAnswered, ask);
+    for (const auto& [hwnd, window] : g_wm.windows) {
+      if (window.leavingTop) SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnNotOnTopAnswered, window.leavingTop);
+      if (window.onTop) windows.insert(hwnd);
     }
-    windows.insert(g_wm.ruleRuns.onTop.begin(), g_wm.ruleRuns.onTop.end());
     if (g_settings.keepPinnedOnTop) {
       EnumWindows(
           [](HWND hwnd, LPARAM parameter) WINAPI -> BOOL {
@@ -270,11 +272,10 @@ static bool IsRuleWorkspaceActive(const DesktopMonitorKey& key) {
 // in whose title changed (to one no Exclude rule matches, say) or that came to
 // the front first also runs those actions now: the events found it unmanaged.
 static void RunDiscoveredCommandsOnce(HWND hwnd) {
-  if (!g_wm.ruleRuns.discovered.insert(hwnd).second) return;
-  const bool admitted = !g_wm.ruleRuns.managedBeforeReload.erase(hwnd);
-  const auto titled = g_wm.ruleRuns.titleManageable.find(hwnd);
-  const bool titleChanged = titled != g_wm.ruleRuns.titleManageable.end() && titled->second;
-  if (titled != g_wm.ruleRuns.titleManageable.end()) g_wm.ruleRuns.titleManageable.erase(titled);
+  WindowSession& window = g_wm.windows[hwnd];
+  if (std::exchange(window.discovered, true)) return;
+  const bool admitted = !std::exchange(window.managedBeforeReload, false);
+  const bool titleChanged = std::exchange(window.titleManageable, std::nullopt).value_or(false);
   ApplyKeepOnTop(hwnd);
   RunWindowRules(hwnd, kRuleOnDiscovered, admitted);
   if (admitted && titleChanged) RunWindowRules(hwnd, kRuleOnTitleChange);
@@ -325,8 +326,7 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
   SharedRules::LazyWindowFacts facts(hwnd, Platform::Windows::GetWindowProcessName);
   // A copy: actions call into Windows, where a window's destruction can be
   // handled and its entry erased.
-  std::vector<uint64_t> ranBefore;
-  if (const auto done = g_wm.ruleRuns.ran.find(hwnd); done != g_wm.ruleRuns.ran.end()) ranBefore = done->second;
+  const std::vector<uint64_t> ranBefore = g_wm.Window(hwnd).ran;
   // Commands of one rule share its match groups: match each rule once.
   std::vector<std::pair<int, bool>> matched;
   std::vector<uint64_t> ranOnce;
@@ -352,7 +352,7 @@ static void RunWindowRules(HWND hwnd, WindowRuleEvent event, bool admitted) {
     // handling; nested events must see the reservation, while this event can
     // still run the remaining commands of the same rule.
     if (rule.runOnce && std::ranges::find(ranOnce, rule.runKey) == ranOnce.end()) {
-      auto& accepted = g_wm.ruleRuns.ran[hwnd];
+      std::vector<uint64_t>& accepted = g_wm.windows[hwnd].ran;
       if (std::ranges::find(accepted, rule.runKey) != accepted.end()) continue;
       accepted.push_back(rule.runKey);
       ranOnce.push_back(rule.runKey);
@@ -398,12 +398,13 @@ static void RunPendingRuleEvents(HWND onlyWindow = nullptr) {
 static void RunDiscoveredWindowRules() {
   // Windows MultiWM stopped managing by other paths than ForgetWindow.
   auto unmanaged = [](HWND hwnd) { return !Platform::Windows::IsWindowTrackedInAnyState(hwnd); };
-  std::erase_if(g_wm.ruleRuns.discovered, unmanaged);
-  std::erase_if(g_wm.ruleRuns.managedBeforeReload, unmanaged);
-  std::erase_if(g_wm.ruleRuns.ran, [&](const auto& entry) { return unmanaged(entry.first); });
+  std::vector<HWND> onTop;
+  for (auto& [hwnd, window] : g_wm.windows) {
+    if (unmanaged(hwnd)) window.ForgetRuleRuns();
+    if (window.onTop) onTop.push_back(hwnd);
+  }
   std::erase_if(g_wm.ruleRuns.pendingEvents, [&](const auto& entry) { return unmanaged(entry.first); });
   std::erase_if(g_wm.ruleRuns.masterOnRestore, unmanaged);
-  const std::vector<HWND> onTop(g_wm.ruleRuns.onTop.begin(), g_wm.ruleRuns.onTop.end());
   for (HWND hwnd : onTop) {
     if (unmanaged(hwnd)) ApplyKeepOnTop(hwnd);
   }

@@ -185,7 +185,7 @@ static std::optional<WindowRecord> MakeFloatingAdmissionRecord(
 
 static WindowRecord MakeTiledAdmissionRecord(HWND hwnd) {
   WindowRecord record = Platform::Windows::MakeWindowRecord(hwnd, ManageState::Tiled);
-  record.automaticOverflowMonitorFixed = g_wm.routing.monitorPlaced.contains(hwnd);
+  record.automaticOverflowMonitorFixed = g_wm.Window(hwnd).monitorPlaced;
   return record;
 }
 
@@ -529,7 +529,7 @@ static void ForgetWindow(HWND hwnd) {
   if (owner) Placement::MarkArrangeDue(*owner);
   Gestures::ClearMoveSizeSamples(hwnd);
   // At once, not at the next discovery sweep: the same pass may admit it again.
-  g_wm.ruleRuns.StoppedManaging(hwnd);
+  g_wm.StoppedManaging(hwnd);
 }
 
 // Brings the workspace that owns `hwnd` in line with the desktop and monitor
@@ -658,7 +658,7 @@ static void ReconcileWindowParticipation(HWND hwnd) {
         // then restores it there (ReconcileSettledKnownWindows). Schedule
         // that pass rather than wait for an unrelated event, a few times:
         // a window that never reports a desktop must not poll forever.
-        unsigned& waits = g_wm.lifecycle.desktopOwnershipWaits[hwnd];
+        unsigned& waits = g_wm.windows[hwnd].desktopOwnershipWaits;
         if (waits < kMaxDesktopOwnershipWaits) {
           ++waits;
           ScheduleLifecycleReconcile(hwnd);
@@ -667,7 +667,7 @@ static void ReconcileWindowParticipation(HWND hwnd) {
         }
         return;
       }
-      g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
+      g_wm.windows[hwnd].desktopOwnershipWaits = 0;
       // Keep where the pin was left, if its size actually changed from the tile's.
       RECT pinFrame{};
       if (record->suspensionReason == SuspensionReason::Pinned && record->sizeOrigin != Model::SizeOrigin::Tile &&
@@ -1229,7 +1229,7 @@ static void ScheduleDiscoveryRetries(const std::vector<HWND>& dirtyWindows) {
   const ULONGLONG dueTickMs = GetTickCount64() + g_settings.slowApplicationDelayMs;
   for (HWND hwnd : dirtyWindows) {
     if (!hwnd || !IsWindow(hwnd) || Platform::Windows::IsWindowTrackedInAnyState(hwnd) ||
-        !(RuntimeLifecycle::IsAutomaticMode() || !g_wm.routing.evaluated.count(hwnd)) ||
+        !(RuntimeLifecycle::IsAutomaticMode() || !g_wm.Window(hwnd).routeEvaluated) ||
         Platform::Windows::GetPhysicalSuspensionReason(hwnd) != SuspensionReason::None ||
         GetAncestor(hwnd, GA_ROOT) != hwnd) {
       continue;
@@ -1380,10 +1380,8 @@ static bool TitleChangeAffectsProperties(HWND hwnd) {
 // change. True the first time it can, and whenever it can after it couldn't:
 // only then is discovery worth running again.
 static bool BecameManageableAfterTitleChange(HWND hwnd, bool manageable) {
-  const auto [entry, first] = g_wm.ruleRuns.titleManageable.try_emplace(hwnd, manageable);
-  const bool became = manageable && (first || !entry->second);
-  entry->second = manageable;
-  return became;
+  const bool couldBefore = std::exchange(g_wm.windows[hwnd].titleManageable, manageable).value_or(false);
+  return manageable && !couldBefore;
 }
 
 // A title change can make a window match a rule or stop matching one. A managed
@@ -1396,7 +1394,7 @@ static bool BecameManageableAfterTitleChange(HWND hwnd, bool manageable) {
 static void HandleWindowTitleChange(HWND hwnd) {
   if (!IsWindow(hwnd)) return;
   if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) {
-    g_wm.ruleRuns.titleManageable.erase(hwnd);
+    g_wm.windows[hwnd].titleManageable.reset();
     if (TitleChangeAffectsProperties(hwnd)) ReconcileManagedWindowStateNow(hwnd);
     if (Platform::Windows::IsWindowTrackedInAnyState(hwnd)) RunWindowRules(hwnd, kRuleOnTitleChange);
     ApplyKeepOnTop(hwnd);

@@ -968,7 +968,7 @@ static void RetryAfterAnswer(HWND hwnd) {
                        (record->lastPlacementResult == PlacementResult::Unresponsive ||
                         record->pendingFloatingPlacement || !record->constraints.valid);
   // Counted before arranging: a placement that goes through clears the count.
-  g_wm.lifecycle.answers.Answered(hwnd, waiting);
+  g_wm.windows[hwnd].answers.Answered(waiting);
   if (!waiting) return;
   Diagnostics::RecordEvent(L"window answered again; retrying hwnd=%p", hwnd);
   ArrangeWorkspace(*owner);

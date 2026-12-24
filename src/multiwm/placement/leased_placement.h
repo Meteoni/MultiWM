@@ -6,35 +6,6 @@
 // (DiscardProofsOfDepartures).
 // Part of MultiWM's single source file; see the include order in src/multiwm/multiwm.cpp.
 
-//-----------------------------------------------------------------------------
-// AnswerWatch members (declared in core/runtime_state.h)
-//-----------------------------------------------------------------------------
-
-bool AnswerWatch::Await(HWND hwnd) {
-  const auto retries = retries_.find(hwnd);
-  if (retries != retries_.end() && retries->second >= kMaxRetries) return false;
-  return awaiting_.insert(hwnd).second;
-}
-
-void AnswerWatch::Answered(HWND hwnd, bool retrying) {
-  awaiting_.erase(hwnd);
-  if (retrying) ++retries_[hwnd];
-}
-
-void AnswerWatch::Placed(HWND hwnd) { retries_.erase(hwnd); }
-
-void AnswerWatch::Forget(HWND hwnd) {
-  awaiting_.erase(hwnd);
-  retries_.erase(hwnd);
-}
-
-bool AnswerWatch::IsAwaiting(HWND hwnd) const { return awaiting_.count(hwnd) != 0; }
-
-unsigned AnswerWatch::RetriesOf(HWND hwnd) const {
-  const auto it = retries_.find(hwnd);
-  return it == retries_.end() ? 0 : it->second;
-}
-
 namespace Placement {
 
 // --- The window's side -------------------------------------------------------
@@ -74,8 +45,8 @@ static VOID CALLBACK OnWindowAnswered(HWND hwnd, UINT, ULONG_PTR, LRESULT) {
 static void WatchForAnswer(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"WatchForAnswer");
   if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) return;
-  if (!g_wm.lifecycle.answers.Await(hwnd)) return;
-  if (!SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnWindowAnswered, 0)) g_wm.lifecycle.answers.Answered(hwnd, false);
+  if (!g_wm.windows[hwnd].answers.Await()) return;
+  if (!SendMessageCallbackW(hwnd, WM_NULL, 0, 0, OnWindowAnswered, 0)) g_wm.windows[hwnd].answers.Answered(false);
 }
 
 // --- The lease store ---------------------------------------------------------
@@ -342,7 +313,7 @@ static LeasedPlacementOutcome PlaceUnderLease(
     // It answers placements again. One that found it in place sent it nothing,
     // which proves nothing: counting afresh then, a window whose size limits
     // never come in time would be asked again after every answer.
-    g_wm.lifecycle.answers.Placed(hwnd);
+    g_wm.windows[hwnd].answers.retries = 0;
   }
 
   unsigned attemptNumber = 0;

@@ -1176,7 +1176,9 @@ static void DumpConfigurationSnapshot(ReportBuilder& report) {
         L"Border colors: focused=#%02X%02X%02X%ls pinned=#%02X%02X%02X%ls unfocused=#%02X%02X%02X colored windows=%zu",
         GetRValue(focused), GetGValue(focused), GetBValue(focused), g_settings.focusedBorderColor ? L"" : L" (accent)",
         GetRValue(pinned), GetGValue(pinned), GetBValue(pinned), g_settings.pinnedBorderColor ? L"" : L" (derived)",
-        GetRValue(unfocused), GetGValue(unfocused), GetBValue(unfocused), g_wm.borders.colored.size());
+        GetRValue(unfocused), GetGValue(unfocused), GetBValue(unfocused),
+        static_cast<size_t>(std::ranges::count_if(
+            g_wm.windows, [](const auto& entry) { return entry.second.borderColored; })));
   } else {
     report.Line(L"Border colors: off");
   }
@@ -1191,7 +1193,9 @@ static void DumpConfigurationSnapshot(ReportBuilder& report) {
   report.Line(L"Window rule commands: %zu (watching titles=%d focus=%d)", g_settings.windowRules.size(),
               g_settings.windowRulesWatchTitles ? 1 : 0, g_settings.windowRulesWatchFocus ? 1 : 0);
   report.Line(L"Initial window placement: ready=%d pending=%zu",
-              g_wm.routing.ready ? 1 : 0, g_wm.routing.pending.size());
+              g_wm.routing.ready ? 1 : 0,
+              static_cast<size_t>(std::ranges::count_if(
+                  g_wm.windows, [](const auto& entry) { return entry.second.route.has_value(); })));
   report.TextLine(L"Diagnostic output setting: ", g_settings.diagnosticsOutputPath);
   report.TextLine(L"Diagnostic output resolved: ", ExpandDiagnosticPath(g_settings.diagnosticsOutputPath));
 }

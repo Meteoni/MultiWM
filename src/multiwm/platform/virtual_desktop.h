@@ -988,10 +988,9 @@ bool MoveWindowToDesktop(HWND hwnd, DWORD processId, const GUID& sourceDesktop, 
                          WindowMovePurpose purpose) {
   auto requestPending = [&] {
     if (purpose == WindowMovePurpose::Overflow) return g_wm.overflow.windows.count(hwnd) != 0;
-    const auto pending = g_wm.routing.pending.find(hwnd);
-    return pending != g_wm.routing.pending.end() && pending->second.processId == processId &&
-        IsEqualGUID(pending->second.sourceDesktop, sourceDesktop) &&
-        IsEqualGUID(pending->second.targetDesktop, desktopId) && !Gestures::IsMoveSizeGestureInProgress(hwnd);
+    const auto& route = g_wm.Window(hwnd).route;
+    return route && route->processId == processId && IsEqualGUID(route->sourceDesktop, sourceDesktop) &&
+        IsEqualGUID(route->targetDesktop, desktopId) && !Gestures::IsMoveSizeGestureInProgress(hwnd);
   };
   if (!requestPending() || !g_vd.serviceProvider) return false;
   ComRef<IVirtualDesktop> desktop = FindLiveDesktop(desktopId);

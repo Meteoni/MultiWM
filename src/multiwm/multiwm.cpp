@@ -775,11 +775,11 @@ void WhTool_ModUninit() {
   } else {
     CompanionSnapshot::Close();
     // Undo the "on top" Keep on Top gave windows; a settings reload keeps it.
-    for (HWND hwnd : g_wm.ruleRuns.onTop) {
+    for (auto& [hwnd, window] : g_wm.windows) {
+      if (!std::exchange(window.onTop, false)) continue;
       SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
-    g_wm.ruleRuns.onTop.clear();
     // Give back Windows' own borders; a settings reload recolors instead.
     WindowBorders::RestoreAll();
   }

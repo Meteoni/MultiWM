@@ -272,33 +272,30 @@ struct PendingDiscoveryRetry {
   ULONGLONG dueTickMs = 0;
 };
 
-// The windows MultiWM got no answer from and awaits one from
-// (Placement::WatchForAnswer), and how often each one's answer has retried what
-// waited on it since a placement of it last went through. WM thread only.
-// Members are defined in placement/leased_placement.h.
-class AnswerWatch {
- public:
+// Whether MultiWM awaits a window's answer after getting none
+// (Placement::WatchForAnswer), and how often its answer has retried what waited
+// on it since a placement of it last went through.
+struct AnswerWatch {
   // Answers that can retry a window before a placement of it goes through
   // again. An app that answers each message, but always too slowly for a
   // placement, would otherwise cost a timeout per answer forever.
   static constexpr unsigned kMaxRetries = 3;
 
-  // Starts awaiting `hwnd`'s answer. False, changing nothing, when it is
-  // awaited already or its answers have run out.
-  bool Await(HWND hwnd);
-  // `hwnd` answered, or can't be awaited after all: no longer awaited.
-  // `retrying`: the answer retries what waited on it, which counts.
-  void Answered(HWND hwnd, bool retrying);
-  // A placement MultiWM sent `hwnd` went through: its answers count afresh.
-  void Placed(HWND hwnd);
-  // `hwnd` was destroyed: a window given its HWND value starts afresh.
-  void Forget(HWND hwnd);
-  bool IsAwaiting(HWND hwnd) const;
-  unsigned RetriesOf(HWND hwnd) const;
+  bool awaiting = false;
+  unsigned retries = 0;
 
- private:
-  std::unordered_set<HWND> awaiting_;
-  std::unordered_map<HWND, unsigned> retries_;
+  // Starts awaiting the answer. False, changing nothing, when it is awaited
+  // already or the window's answers have run out.
+  bool Await() {
+    if (retries >= kMaxRetries) return false;
+    return !std::exchange(awaiting, true);
+  }
+  // The window answered, or can't be awaited after all: no longer awaited.
+  // `retrying`: the answer retries what waited on it, which counts.
+  void Answered(bool retrying) {
+    awaiting = false;
+    if (retrying) ++retries;
+  }
 };
 
 // Private virtual-desktop COM state. This entire object belongs to the STA WM
@@ -344,6 +341,66 @@ struct PendingWindowRoute {
   uint64_t visibleGeneration = 0;  // Counts a maximized arrival without admitting it.
 };
 
+// What MultiWM keeps about one window, managed or not, for as long as its handle
+// lives (WmRuntime::windows). A window with no entry is one with every field at
+// its default. What a managed window's workspace knows is in its WindowRecord.
+struct WindowSession {
+  // Rules' actions (Reconcile::RunWindowRules). As in GlazeWM, a settings reload
+  // runs every managed window's Discovered actions again, while `ran` keeps each
+  // Run once rule by its content, so only a new or edited rule runs then.
+  bool discovered = false;    // Discovered actions have run.
+  std::vector<uint64_t> ran;  // Run once rules accepted, by runKey.
+  // Managed before the last settings reload: its Discovered actions run again,
+  // but admission didn't apply Float or Tile for it.
+  bool managedBeforeReload = false;
+  // Its title changed while it wasn't managed, and whether MultiWM could manage
+  // it then: a later change looks again only if that becomes true. When true at
+  // admission, its title-change actions run then.
+  std::optional<bool> titleManageable;
+
+  // Keep on Top (Reconcile::ApplyKeepOnTop).
+  bool onTop = false;  // MultiWM made it always-on-top; only then does it make it ordinary again.
+  // MultiWM asked it to be ordinary and its app hasn't answered since: the ask
+  // may be waiting in a busy app's queue. The number of the latest ask, so an
+  // answer to an older one is ignored; 0 when none waits.
+  ULONG_PTR leavingTop = 0;
+
+  // Rules' Move actions (Reconcile::ProcessInitialWindowRoute).
+  bool routeEvaluated = false;              // Rules already checked for it.
+  std::optional<PendingWindowRoute> route;  // Where a rule sends it, until it gets there.
+  bool monitorPlaced = false;               // A Move rule confirmed its requested monitor.
+
+  // Settled passes it has scheduled while restored and waiting for its desktop
+  // (Reconcile::kMaxDesktopOwnershipWaits at most); 0 again once it restores.
+  unsigned desktopOwnershipWaits = 0;
+  AnswerWatch answers;
+
+  // Border colors (WindowBorders).
+  bool borderColored = false;  // Given a color by MultiWM.
+  std::optional<std::chrono::steady_clock::time_point> borderRewriteDue;  // Its final rewrite.
+
+  // MultiWM stopped managing it: if it comes back, it is discovered afresh, as
+  // GlazeWM treats a managed-again window as new. `onTop` stays, so
+  // ApplyKeepOnTop can still undo what MultiWM set.
+  void ForgetRuleRuns() {
+    discovered = false;
+    ran.clear();
+    managedBeforeReload = false;
+  }
+
+  // A settings reload keeps only the Run once history and what MultiWM did to
+  // the window itself and must be able to undo.
+  void StartAfterReload() {
+    WindowSession kept;
+    kept.managedBeforeReload = managedBeforeReload || discovered;
+    kept.ran = std::move(ran);
+    kept.onTop = onTop;
+    kept.leavingTop = leavingTop;
+    kept.borderColored = borderColored;
+    *this = std::move(kept);
+  }
+};
+
 namespace RuntimeLifecycle {
 // Kills an actor timer created with SetTimer(nullptr, ...) and marks it
 // unscheduled. Does nothing when the timer is not scheduled.
@@ -364,6 +421,11 @@ struct WmRuntime {
   HANDLE readyEvent = nullptr;
   bool comInitialized = false;
   ManagementMode managementMode = ManagementMode::Automatic;
+
+  // Each window MultiWM knows something about. RetireWindow drops an entry when
+  // its window is destroyed, which can happen during a native call: don't hold a
+  // reference into an entry across one. Read with Window(), which adds no entry.
+  std::unordered_map<HWND, WindowSession> windows;
 
   // Thread timers created with SetTimer(nullptr, ...). 0 means not scheduled.
   struct Timers {
@@ -389,10 +451,6 @@ struct WmRuntime {
     bool rearrangeDesktop = false;
     std::vector<PendingDiscoveryRetry> discoveryRetries;
     std::vector<HWND> titleChanges;  // Windows whose title changed since the batch began.
-    // Settled passes each restored window waiting for its desktop has scheduled
-    // (Reconcile::kMaxDesktopOwnershipWaits at most); dropped once it restores.
-    std::unordered_map<HWND, unsigned> desktopOwnershipWaits;
-    AnswerWatch answers;  // Windows that didn't answer (Placement::WatchForAnswer).
     bool retryAfterPlatformRecovery = false;  // Last pass was deferred until COM recovers.
     bool forceMonitorReconcile = false;       // Display topology changed.
   } lifecycle;
@@ -421,11 +479,8 @@ struct WmRuntime {
   // Rules' Move actions (InitialPlacement in code). Independent of
   // management mode, so it also works in Manual mode.
   struct Routing {
-    bool ready = false;                     // Hooks needed for routing are installed.
-    std::unordered_set<HWND> evaluated;     // Rules already checked for these windows.
-    std::unordered_map<HWND, PendingWindowRoute> pending;
-    std::unordered_set<HWND> monitorPlaced;  // A Move rule confirmed its requested monitor.
-    PendingDesktopFollow follow{};          // "Follow window" desktop switch.
+    bool ready = false;             // Hooks needed for routing are installed.
+    PendingDesktopFollow follow{};  // "Follow window" desktop switch.
   } routing;
 
   // Ghosts DWM shows for hung managed windows, mapped to the window each stands
@@ -433,32 +488,14 @@ struct WmRuntime {
   std::unordered_map<HWND, HWND> ghosts;
 
   // Window rules' actions and Keep on Top (Reconcile::RunWindowRules,
-  // ApplyKeepOnTop). As in GlazeWM, a settings reload runs every managed
-  // window's Discovered actions again (`discovered` is per session), while
-  // `ran` keeps each Run once rule by its content, so only a new or edited rule
-  // runs then. `onTop` outlives a reload too. A destroyed window is forgotten.
+  // ApplyKeepOnTop): the work that waits, which companion hints also depend on,
+  // and what concerns every window. The rest is in WindowSession.
   struct RuleRuns {
-    std::unordered_set<HWND> discovered;                  // Discovered actions have run.
-    std::unordered_map<HWND, std::vector<uint64_t>> ran;  // Run once rules accepted, by runKey.
-    // Windows MultiWM made always-on-top for a Keep on Top property; only
-    // these does it make ordinary again.
-    std::unordered_set<HWND> onTop;
-    // Windows MultiWM asked to be ordinary whose app hasn't answered since:
-    // the ask may be waiting in a busy app's queue. Each with the number of
-    // its latest ask, so an answer to an older one is ignored.
-    std::unordered_map<HWND, ULONG_PTR> leavingTop;
-    ULONG_PTR notOnTopAsks = 0;  // Numbers the asks in leavingTop.
+    ULONG_PTR notOnTopAsks = 0;  // Numbers the asks in WindowSession::leavingTop.
     bool onTopChecked = false;  // Every managed window checked this session.
     // A pin may have changed, or the session just started: every window is
     // checked for Keep Pinned Windows on Top after the next settled pass.
     bool pinsChanged = true;
-    // Unmanaged windows whose title changed, and whether MultiWM could manage
-    // each then: a later change looks again only if that becomes true. When
-    // true at admission, its title-change actions run then.
-    std::unordered_map<HWND, bool> titleManageable;
-    // Windows managed before the last settings reload: their Discovered
-    // actions run again, but admission didn't apply Float or Tile for them.
-    std::unordered_set<HWND> managedBeforeReload;
     // An unmanaged window that came to the front: its focus actions run once
     // MultiWM manages it, as the focus event found it unmanaged.
     HWND pendingFocus = nullptr;
@@ -473,46 +510,10 @@ struct WmRuntime {
     // for once when first needed (a zero GUID if it couldn't be).
     bool sweeping = false;
     std::optional<GUID> sweepDesktop;
-    void Forget(HWND hwnd) {
-      discovered.erase(hwnd);
-      ran.erase(hwnd);
-      onTop.erase(hwnd);
-      leavingTop.erase(hwnd);
-      titleManageable.erase(hwnd);
-      managedBeforeReload.erase(hwnd);
-      pendingEvents.erase(hwnd);
-      std::erase(masterOnRestore, hwnd);
-      if (pendingFocus == hwnd) pendingFocus = nullptr;
-    }
-    // MultiWM stopped managing `hwnd`: if it comes back, it is discovered
-    // afresh, as GlazeWM treats a managed-again window as new. Keep on Top's
-    // record stays, so ApplyKeepOnTop can still undo what MultiWM set.
-    void StoppedManaging(HWND hwnd) {
-      discovered.erase(hwnd);
-      ran.erase(hwnd);
-      managedBeforeReload.erase(hwnd);
-      pendingEvents.erase(hwnd);
-      std::erase(masterOnRestore, hwnd);
-    }
-    // A settings reload: every managed window runs its Discovered actions again.
-    // Events still waiting (for a desktop, or for admission) are dropped, so
-    // the reloaded rules act only on events that come after them.
-    void RediscoverAfterReload() {
-      managedBeforeReload.insert(discovered.begin(), discovered.end());
-      discovered.clear();
-      pendingEvents.clear();
-      titleManageable.clear();
-      pendingFocus = nullptr;
-    }
   } ruleRuns;
 
-  // Window border colors (WindowBorders). `colored` outlives a settings reload,
-  // as Keep on Top's `onTop` does, so a reload that turns colors off, and
-  // unloading, can give those windows Windows' own border back. A destroyed
-  // window is forgotten.
+  // Window border colors (WindowBorders); which windows have one is in WindowSession.
   struct Borders {
-    std::unordered_set<HWND> colored;  // Given a color by MultiWM.
-    std::unordered_map<HWND, std::chrono::steady_clock::time_point> pendingRewrites;  // Final rewrite deadlines.
     HWND focused = nullptr;            // The foreground window, as last told.
     COLORREF focusedColor = 0;         // The colors in use, set by WindowBorders::RefreshAll.
     COLORREF pinnedColor = 0;
@@ -537,6 +538,45 @@ struct WmRuntime {
   // When it hides, cloaks, minimizes or closes, the WM thread asks what's in
   // front (WM_APP_FOCUSED_WINDOW_GONE).
   HWND front = nullptr;
+
+  // What is known about `hwnd`; every field at its default when nothing is.
+  const WindowSession& Window(HWND hwnd) const {
+    static const WindowSession kUnknown;
+    const auto entry = windows.find(hwnd);
+    return entry == windows.end() ? kUnknown : entry->second;
+  }
+
+  // `hwnd` was destroyed. Drops everything kept about it at once, managed or
+  // not: Windows can give its HWND value to a new window, which starts afresh.
+  // Its workspace, leases and drag samples go when the WM thread handles the
+  // posted destroy event.
+  void RetireWindow(HWND hwnd) {
+    CancelPendingWindowMoves(hwnd);
+    windows.erase(hwnd);
+    std::erase_if(ghosts, [hwnd](const auto& ghost) { return ghost.second == hwnd; });
+    std::erase(lifecycle.titleChanges, hwnd);
+    ruleRuns.pendingEvents.erase(hwnd);
+    std::erase(ruleRuns.masterOnRestore, hwnd);
+    if (ruleRuns.pendingFocus == hwnd) ruleRuns.pendingFocus = nullptr;
+    if (borders.focused == hwnd) borders.focused = nullptr;
+    if (front == hwnd) front = nullptr;
+  }
+
+  // MultiWM stopped managing `hwnd`, which still exists.
+  void StoppedManaging(HWND hwnd) {
+    if (const auto entry = windows.find(hwnd); entry != windows.end()) entry->second.ForgetRuleRuns();
+    ruleRuns.pendingEvents.erase(hwnd);
+    std::erase(ruleRuns.masterOnRestore, hwnd);
+  }
+
+  // A settings reload: every managed window runs its Discovered actions again.
+  // Events still waiting (for a desktop, or for admission) are dropped, so the
+  // reloaded rules act only on events that come after them.
+  void StartWindowsAfterReload() {
+    for (auto& [hwnd, window] : windows) window.StartAfterReload();
+    ruleRuns.pendingEvents.clear();
+    ruleRuns.pendingFocus = nullptr;
+  }
 
   // True when `hwnd` has a queued overflow request that has not run yet.
   bool HasPendingOverflow(HWND hwnd) const {
@@ -574,10 +614,9 @@ struct WmRuntime {
     overflow = {};
     routing = {};
     ghosts.clear();
-    ruleRuns.RediscoverAfterReload();
+    StartWindowsAfterReload();
     ruleRuns.onTopChecked = false;
     ruleRuns.pinsChanged = true;
-    borders.pendingRewrites.clear();
     borders.focused = nullptr;
     borders.pinsChanged = false;
     arrowHotkeysPaused = false;

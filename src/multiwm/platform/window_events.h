@@ -157,26 +157,14 @@ static HWND ResolveGhost(DWORD event, HWND hwnd) {
   return hung;
 }
 
-// Retires per-HWND bookkeeping as soon as destruction is observed, before a
-// delayed message could mistake a reused HWND value for the old window.
+// Retires everything kept about the window as soon as destruction is observed,
+// before a delayed message could mistake a reused HWND value for the old window.
 static void OnWindowDestroyed(HWND hwnd, bool tracked) {
-  g_wm.CancelPendingWindowMoves(hwnd);
-  g_wm.lifecycle.desktopOwnershipWaits.erase(hwnd);
-  // Also for a window MultiWM no longer manages: its HWND value can be reused,
-  // and a new window must be watched for an answer afresh.
-  g_wm.lifecycle.answers.Forget(hwnd);
-  std::erase_if(g_wm.ghosts, [hwnd](const auto& ghost) { return ghost.second == hwnd; });
-  g_wm.ruleRuns.Forget(hwnd);
-  g_wm.borders.colored.erase(hwnd);
-  g_wm.borders.pendingRewrites.erase(hwnd);
-  if (g_wm.borders.focused == hwnd) g_wm.borders.focused = nullptr;
-  if (g_wm.front == hwnd) g_wm.front = nullptr;
-  std::erase(g_wm.lifecycle.titleChanges, hwnd);
+  const WindowSession& window = g_wm.Window(hwnd);
+  const bool routingKnown = window.routeEvaluated || window.route;
+  g_wm.RetireWindow(hwnd);
   Platform::Windows::ForgetWindowProcessName(hwnd);
-  const bool routingKnown = g_wm.routing.evaluated.erase(hwnd) != 0;
-  const bool routingPending = g_wm.routing.pending.erase(hwnd) != 0;
-  g_wm.routing.monitorPlaced.erase(hwnd);
-  if (tracked || routingKnown || routingPending) QueueWindowEvent(EVENT_OBJECT_DESTROY, hwnd);
+  if (tracked || routingKnown) QueueWindowEvent(EVENT_OBJECT_DESTROY, hwnd);
 }
 
 // True when a per-window float or a pin, free of any hold, now has a size MultiWM
@@ -201,7 +189,7 @@ static bool HasUnrecordedAppResize(HWND hwnd) {
 // unexpected drift opens a bounded conformance lease.
 static void OnWindowLocationChanged(HWND hwnd, bool tracked) {
   if (!tracked) {
-    if (g_wm.routing.pending.count(hwnd)) {
+    if (g_wm.Window(hwnd).route) {
       QueueWindowEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd);
       return;
     }
@@ -248,8 +236,9 @@ static void OnMoveSize(DWORD event, HWND hwnd, bool tracked, HWND frameWindow) {
   if (event == EVENT_SYSTEM_MOVESIZESTART) {
     g_wm.CancelPendingWindowMoves(hwnd);
     if (g_wm.routing.ready) {
-      g_wm.routing.evaluated.insert(hwnd);
-      g_wm.routing.pending.erase(hwnd);
+      WindowSession& window = g_wm.windows[hwnd];
+      window.routeEvaluated = true;
+      window.route.reset();
     }
     Placement::CancelConformanceLease(hwnd);
   }
