@@ -27,22 +27,32 @@
 // Settings
 // ---------------------------------------------------------------------------
 
+// One direction of the animation: the window grows from (or shrinks to)
+// `scale` of its size around its centre while it fades in (or out).
+struct Motion {
+  double scale = 0.87;
+  int curve = 0;    // see Curve
+  int ms = 410;     // a curve's duration; for the spring, its settling time
+  int fadeMs = 0;   // the fade's own duration; 0 fades with the motion (niri)
+};
+
 struct Settings {
   bool open = true;
   bool close = true;
   bool minimizeRestore = true;
+  bool viaTaskbar = false;  // minimize into the taskbar and restore out of it
   bool hideAsClose = true;
   bool dialogs = false;
-  int openMs = 420;
-  int closeMs = 360;
+  Motion in;   // open and restore
+  Motion out;  // close, hide and minimize
   int maxWaitMs = 5000;
-  int handoffMs = 120;
-  int tileSize = 96;
-  int iconSize = 64;
   int cornerRadius = 8;
-  int bounce = 0;
-  int background = 0;  // 0 auto, 1 light, 2 dark
 };
+
+// How long a closing window's image takes to fade away completely.
+static int FadeOutMs(const Settings& s) {
+  return s.out.fadeMs > 0 ? s.out.fadeMs : s.out.ms;
+}
 
 static SRWLOCK g_settingsLock = SRWLOCK_INIT;
 static Settings g_settings;
@@ -60,38 +70,12 @@ static Settings GetSettings() {
   return s;
 }
 
-static void LoadSettings() {
-  Settings s;
-  s.open = Wh_GetIntSetting(L"openAnimation") != 0;
-  s.close = Wh_GetIntSetting(L"closeAnimation") != 0;
-  s.minimizeRestore = Wh_GetIntSetting(L"minimizeRestore") != 0;
-  s.hideAsClose = Wh_GetIntSetting(L"hideAsClose") != 0;
-  s.dialogs = Wh_GetIntSetting(L"animateDialogs") != 0;
-  s.openMs = ClampInt(Wh_GetIntSetting(L"openDuration"), 50, 3000);
-  s.closeMs = ClampInt(Wh_GetIntSetting(L"closeDuration"), 50, 3000);
-  s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 30000);
-  s.handoffMs = ClampInt(Wh_GetIntSetting(L"revealFade"), 0, 1000);
-  s.tileSize = ClampInt(Wh_GetIntSetting(L"tileSize"), 24, 400);
-  s.iconSize = ClampInt(Wh_GetIntSetting(L"iconSize"), 0, 256);
-  s.cornerRadius = ClampInt(Wh_GetIntSetting(L"cornerRadius"), 0, 64);
-  s.bounce = ClampInt(Wh_GetIntSetting(L"bounce"), 0, 100);
-  PCWSTR bg = Wh_GetStringSetting(L"background");
-  s.background = wcscmp(bg, L"light") == 0 ? 1 : (wcscmp(bg, L"dark") == 0 ? 2 : 0);
-  Wh_FreeStringSetting(bg);
-
-  AcquireSRWLockExclusive(&g_settingsLock);
-  g_settings = s;
-  ReleaseSRWLockExclusive(&g_settingsLock);
-  g_anyEnabled.store(s.open || s.close, std::memory_order_relaxed);
-}
-
 // ---------------------------------------------------------------------------
 // Globals shared by the hooks and the animation thread
 // ---------------------------------------------------------------------------
 
 static HINSTANCE g_module = nullptr;
 static std::atomic<bool> g_unloading{false};
-static bool g_isWin11 = true;
 
 // Set on the animation thread for its whole life, and around the original
 // calls made from a hook, so that nested calls pass straight through.
@@ -147,8 +131,4 @@ static long long QpcNow() {
 
 static double QpcToMs(long long ticks) {
   return (double)ticks * 1000.0 / (double)g_qpcFreq;
-}
-
-static long long MsToQpc(double ms) {
-  return (long long)(ms * (double)g_qpcFreq / 1000.0);
 }

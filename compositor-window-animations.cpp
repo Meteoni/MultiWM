@@ -1,7 +1,7 @@
 // ==WindhawkMod==
-// @id              ios-app-animations
-// @name            iOS App Animations
-// @description     iOS-style app animations: windows grow out of a rounded app-icon tile when they open and shrink back into it when they close
+// @id              compositor-window-animations
+// @name            Compositor Window Animations
+// @description     Hyprland and niri style open, close, minimize and restore animations
 // @version         1.0.0
 // @author          meteoni
 // @include         *
@@ -27,39 +27,43 @@
 // @exclude         SecurityHealthSystray.exe
 // @exclude         msedgewebview2.exe
 // @exclude         dwm.exe
-// @compilerOptions -ldwmapi -lgdi32 -luser32 -ladvapi32 -limm32
+// @compilerOptions -ldwmapi -luser32 -limm32
 // @license         MIT
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
 /*
-# iOS App Animations
+# Compositor Window Animations
 
-Windows open and close the way apps do on an iPhone.
+Windows open, close, minimize and restore with the window animations of the
+Linux compositors Hyprland and niri, using their default curves and timings:
 
-- **Open**: a rounded tile with the app's icon appears and springs open to the
-  window's size. As soon as the app has drawn itself, its live content fades
-  in inside the tile, and the real window takes over seamlessly.
-- **Close, minimize, hide**: the window's live content shrinks into a rounded
-  tile, dissolves into the app icon, and fades away. Minimized windows go to
-  the taskbar; closed ones collapse in place.
-- **Restore**: from the taskbar, the window grows back out of the button you
-  clicked.
+- **Hyprland** (default): the window grows from 87% of its size on a spring
+  and fades in when it opens, and shrinks to 87% and fades out when it closes.
+- **niri**: the window grows from 50% and fades in, and shrinks to 80% and
+  fades out, in 150 ms each.
+- **Custom**: your own sizes, curves and durations.
+
+Minimizing plays the close animation and restoring plays the open animation,
+in place or into and out of the taskbar. Animations never jump: closing a window that is still opening, or
+restoring one that is still minimizing, continues from wherever the animation
+is, and a spring keeps its speed.
 
 ## Never slower than without it
 
-If the app is still loading when the open animation finishes, the tile simply
-waits at full size. The real window is revealed the moment the app has drawn
-it: a slow app shows up exactly when it would have without the mod, and a
-fast app is covered by the animation instead of flashing in half-drawn.
+The real window is revealed the moment the app has drawn it: a slow app shows
+up exactly when it would have without the mod, and a fast app is covered by
+the animation instead of flashing in half-drawn.
 
 ## Lightweight
 
-Each animation is composed by DWM from a tiny pre-drawn tile and a live
-thumbnail of the window, so a frame costs a handful of property updates no
-matter how large the window is. Nothing is copied from the screen, and there
-is no per-frame drawing. Processes only get an animation thread the first time
-one of their windows animates.
+Each animation is composed by DWM from a live thumbnail of the window,
+clipped to the window's rounded corners so it keeps its shape and border, and
+a frame costs a handful of property updates no matter how large the window
+is. Nothing is copied from the screen, and there is no per-frame drawing.
+Processes only get an animation thread once they create an app window.
+
+Windows 11 only.
 
 ## Notes
 
@@ -70,6 +74,10 @@ one of their windows animates.
   (Windows Animations, Mobile Open Animation) to avoid double animations.
 - UWP apps (Settings, Calculator, ...) have their own system animations and
   are left alone.
+- When Explorer (the taskbar, Alt+Tab, Task View) minimizes or restores
+  another app's window, the mod hands the request to the app as its own
+  minimize or restore command, so it animates there. An app that hides to the
+  tray when minimized then does so for these requests too.
 - With **MultiWM**, opening and restored windows are tiled while they animate,
   so the animation ends in the window's tile and the other windows make room
   at the same time. With **MultiWM Companion** too, it starts there.
@@ -78,61 +86,148 @@ one of their windows animates.
 
 // ==WindhawkModSettings==
 /*
+- preset: hyprland
+  $name: Animation
+  $options:
+  - hyprland: Hyprland - grows from 87% on a spring and fades in; shrinks to 87% and fades out
+  - niri: niri - grows from 50% and fades in; shrinks to 80% and fades out (150 ms)
+  - custom: Custom - the Custom settings below
 - openAnimation: true
   $name: Open animation
-  $description: Windows grow out of an app-icon tile when they appear.
+  $description: Windows animate in when they appear.
 - closeAnimation: true
   $name: Close animation
-  $description: Windows shrink into an app-icon tile when they go away.
+  $description: Windows animate out when they go away.
 - minimizeRestore: true
   $name: Animate minimize and restore
-  $description: Minimizing shrinks the window into the taskbar; restoring grows it back out.
+  $description: Minimizing plays the close animation and restoring plays the open animation.
+- minimizeStyle: inPlace
+  $name: Minimize and restore
+  $options:
+  - inPlace: In place - shrink and grow where the window is, like a close and an open
+  - taskbar: Taskbar - shrink into the taskbar and grow back out of it
 - hideAsClose: true
   $name: Animate hidden windows
   $description: Play the close animation when an app hides its window instead of closing it (apps that close to the tray).
-- openDuration: 420
-  $name: Open duration (ms)
-- closeDuration: 360
-  $name: Close duration (ms)
+- animateDialogs: false
+  $name: Animate dialogs
+  $description: Also animate dialog boxes and other windows owned by a visible window.
 - maxWait: 5000
   $name: Wait for slow apps (ms)
   $description: >-
-    If the app has not drawn its window when the open animation ends, the
-    tile holds at full size until it has, at most this long. The window is
-    revealed the moment it is ready. 0 reveals it right away.
-- revealFade: 120
-  $name: Reveal fade (ms)
-  $description: When an app finishes loading after the open animation, the tile fades away over the already visible window in this time.
-- tileSize: 96
-  $name: Tile size
-  $description: Size of the app tile the animation starts from and ends in, at 100% scaling.
-- iconSize: 64
-  $name: Icon size
-  $description: Size of the app icon on the tile, at 100% scaling. 0 hides the icon.
+    An opening window animates in once the app has drawn it. The animation
+    waits for a slow app at most this long, and plays faster to make up for
+    the wait, so the window is never shown later than it would be without
+    the mod. 0 animates right away.
 - cornerRadius: 8
   $name: Window corner radius
   $description: >-
     Corner radius of your windows at 100% scaling. Windows 11 uses 8. Change
     it to match if another mod changes the corners.
-- bounce: 0
-  $name: Spring bounce (%)
-  $description: 0 is the smooth, critically damped iOS motion. Higher values overshoot slightly.
-- background: auto
-  $name: Tile colour
+- openScale: 87
+  $name: "Custom: open start size (%)"
+- openCurve: spring
+  $name: "Custom: open curve"
   $options:
-  - auto: Follow the app theme (light / dark)
-  - light: Light
-  - dark: Dark
-- animateDialogs: false
-  $name: Animate dialogs
-  $description: Also animate dialog boxes and other windows owned by a visible window.
+  - spring: Spring (Hyprland's default; takes as long as it takes)
+  - easeOutQuint: Ease out (quint)
+  - easeOutExpo: Ease out (expo)
+  - easeOutCubic: Ease out (cubic)
+  - easeOutQuad: Ease out (quad)
+  - almostLinear: Almost linear
+  - linear: Linear
+- openDuration: 410
+  $name: "Custom: open duration (ms)"
+  $description: Not used by the spring.
+- fadeInDuration: 173
+  $name: "Custom: fade in (ms)"
+  $description: 0 fades in with the motion, as niri does.
+- closeScale: 87
+  $name: "Custom: close end size (%)"
+- closeCurve: linear
+  $name: "Custom: close curve"
+  $options:
+  - spring: Spring (Hyprland's default; takes as long as it takes)
+  - easeOutQuint: Ease out (quint)
+  - easeOutExpo: Ease out (expo)
+  - easeOutCubic: Ease out (cubic)
+  - easeOutQuad: Ease out (quad)
+  - almostLinear: Almost linear
+  - linear: Linear
+- closeDuration: 149
+  $name: "Custom: close duration (ms)"
+  $description: Not used by the spring.
+- fadeOutDuration: 146
+  $name: "Custom: fade out (ms)"
+  $description: >-
+    0 fades out with the motion, as niri does. The app's thread waits until
+    the window has faded before it really closes.
 */
 // ==/WindhawkModSettings==
 
-#include "ios_anim/common.h"
-#include "ios_anim/curves.h"
-#include "ios_anim/panel.h"
-#include "ios_anim/engine.h"
+#include "window_anim/common.h"
+#include "window_anim/curves.h"
+#include "window_anim/panel.h"
+#include "window_anim/engine.h"
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+static int CurveSetting(PCWSTR name, int fallback) {
+  PCWSTR value = Wh_GetStringSetting(name);
+  const int index = CurveIndex(value, fallback);
+  Wh_FreeStringSetting(value);
+  return index;
+}
+
+static Motion CustomMotion(PCWSTR scale, PCWSTR curve, int curveFallback, PCWSTR duration,
+                           PCWSTR fade) {
+  Motion m;
+  m.scale = ClampInt(Wh_GetIntSetting(scale), 10, 100) / 100.0;
+  m.curve = CurveSetting(curve, curveFallback);
+  m.ms = ClampInt(Wh_GetIntSetting(duration), 0, 3000);
+  m.fadeMs = ClampInt(Wh_GetIntSetting(fade), 0, 3000);
+  return m;
+}
+
+static void LoadSettings() {
+  Settings s;
+  s.open = Wh_GetIntSetting(L"openAnimation") != 0;
+  s.close = Wh_GetIntSetting(L"closeAnimation") != 0;
+  s.minimizeRestore = Wh_GetIntSetting(L"minimizeRestore") != 0;
+  PCWSTR minimizeStyle = Wh_GetStringSetting(L"minimizeStyle");
+  s.viaTaskbar = wcscmp(minimizeStyle, L"taskbar") == 0;
+  Wh_FreeStringSetting(minimizeStyle);
+  s.hideAsClose = Wh_GetIntSetting(L"hideAsClose") != 0;
+  s.dialogs = Wh_GetIntSetting(L"animateDialogs") != 0;
+  s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 30000);
+  s.cornerRadius = ClampInt(Wh_GetIntSetting(L"cornerRadius"), 0, 64);
+  PCWSTR preset = Wh_GetStringSetting(L"preset");
+  if (wcscmp(preset, L"niri") == 0) {
+    // niri's window-open and window-close defaults.
+    s.in = {0.5, kEaseOutExpo, 150, 0};
+    s.out = {0.8, kEaseOutQuad, 150, 0};
+  } else if (wcscmp(preset, L"custom") == 0) {
+    s.in = CustomMotion(L"openScale", L"openCurve", kSpring, L"openDuration", L"fadeInDuration");
+    s.out = CustomMotion(L"closeScale", L"closeCurve", kLinear, L"closeDuration", L"fadeOutDuration");
+  } else {
+    // Hyprland's defaults: windowsIn (spring "easy", popin 87%), windowsOut
+    // (speed 1.49, linear, popin 87%), fadeIn (1.73) and fadeOut (1.46).
+    s.in = {0.87, kSpring, 0, 173};
+    s.out = {0.87, kLinear, 149, 146};
+  }
+  Wh_FreeStringSetting(preset);
+  // A spring has no duration; what needs one uses its settling time.
+  for (Motion* m : {&s.in, &s.out}) {
+    if (m->curve == kSpring) m->ms = SpringSettleMs();
+  }
+
+  AcquireSRWLockExclusive(&g_settingsLock);
+  g_settings = s;
+  ReleaseSRWLockExclusive(&g_settingsLock);
+  g_anyEnabled.store(s.open || s.close, std::memory_order_relaxed);
+}
 
 // ---------------------------------------------------------------------------
 // Which windows animate
@@ -193,19 +288,6 @@ static bool IsCandidate(HWND h, const Settings& s, bool forOpen) {
   return true;
 }
 
-// Only generic host processes need the window's own icon; everyone else uses
-// the high-resolution icon of the exe, which is cached.
-static HICON HookIcon(HWND h) {
-  if (!g_exeIsHost) return nullptr;
-  DWORD_PTR icon = 0;
-  if (SendMessageTimeoutW(h, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 20,
-                          &icon) &&
-      icon) {
-    return (HICON)icon;
-  }
-  return (HICON)GetClassLongPtrW(h, GCLP_HICON);
-}
-
 using RtlDllShutdownInProgress_t = BOOLEAN(NTAPI*)();
 static RtlDllShutdownInProgress_t g_shutdownInProgress = nullptr;
 
@@ -216,7 +298,6 @@ static RtlDllShutdownInProgress_t g_shutdownInProgress = nullptr;
 static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
   Slot* a = ClaimSlot(h, kind, s);
   if (!a) return nullptr;
-  a->hookIcon = HookIcon(h);
   // Marked before the cloak, so a window manager reacting to the cloak or the
   // show already sees the mark. RestoreTargetCloak clears it.
   MarkAnimationCloak(h);
@@ -253,8 +334,7 @@ static bool CommitOpen(Slot* a) {
 
 // ---------------------------------------------------------------------------
 // Close: let the overlay take over the window's image, hold the window until
-// its content has dissolved into the tile (a fraction of the animation), then
-// let it really go away.
+// its image has faded out, then let it really go away.
 // ---------------------------------------------------------------------------
 
 struct OtherWindowSearch {
@@ -299,22 +379,76 @@ static void WaitAnsweringSent(HANDLE ev, DWORD timeoutMs) {
   }
 }
 
+// A window must not die while the overlay shows its live content (see
+// Slot::showingContent). Waits up to budgetMs for the content to fade out,
+// then has it dropped at once.
+static void WaitForContentGone(Slot* a, DWORD budgetMs) {
+  if (!a->showingContent.load() || !a->contentEvent) return;
+  if (budgetMs) WaitAnsweringSent(a->contentEvent, budgetMs);
+  if (!a->showingContent.load()) return;
+  Wh_Log(L"%s: window going away, its content dropped", KindName(a->kind));
+  a->dropContent.store(true);
+  Wake();
+  WaitAnsweringSent(a->contentEvent, 100);
+}
+
+// A minimized window can still be on screen in an animation: a minimize lets
+// the app go on as soon as the overlay covers the window, and an app may then
+// destroy it. The destroy waits for the image to fade out, as a close would
+// have; an opening window's image is dropped at once. (A visible window's
+// destroy is animated as a close, and a hide is held until its image faded.)
+static void WaitForContentRelease(HWND h) {
+  if (g_activeSlots.load(std::memory_order_relaxed) == 0) return;
+  if (IsWindowVisible(h) && !IsIconic(h)) return;
+  for (Slot& a : g_slots) {
+    if (a.state.load() != kActive || a.target != h) continue;
+    // Hold a reference, so the slot cannot be reused while this waits on it.
+    int r = a.refs.load();
+    do {
+      if (r <= 0) break;
+    } while (!a.refs.compare_exchange_weak(r, r + 1));
+    if (r <= 0) continue;
+    if (a.state.load() == kActive && a.target == h) {
+      WaitForContentGone(&a, IsOpenKind(a.kind) ? 0 : 300 + (DWORD)FadeOutMs(a.s));
+    }
+    UnrefSlot(&a);
+  }
+}
+
+// The cloak of a window that is still opening, taken over by a close.
+struct TakenCloak {
+  bool taken = false;
+  bool cloakedByUs = false;
+  int appCloak = -1;
+};
+
+// Ends a cloak this hook holds and the close couldn't use, the way the open
+// would have: as the app wants it.
+static void GiveBackCloak(HWND h, const TakenCloak& t) {
+  if (t.cloakedByUs || t.appCloak != -1) SetCloak(h, t.appCloak == 1);
+  ClearAnimationCloak(h);
+}
+
 template <typename F>
-static auto RunClose(HWND h, int kind, const Settings& s, F&& callOriginal)
-    -> decltype(callOriginal()) {
+static auto RunClose(HWND h, int kind, const Settings& s, const TakenCloak& taken,
+                     F&& callOriginal) -> decltype(callOriginal()) {
   // During process shutdown other threads may already be gone; never wait.
   Slot* a = nullptr;
   if (!(g_shutdownInProgress && g_shutdownInProgress())) a = ClaimSlot(h, kind, s);
   bool covered = false;
+  int appCloak = taken.appCloak;
   if (a && a->gateEvent && EnsureAnimThread()) {
-    a->hookIcon = HookIcon(h);
+    if (taken.taken) {
+      a->cloakedByUs.store(taken.cloakedByUs);
+      a->appCloak.store(taken.appCloak);
+    }
     // Apps often hide their last window just before exiting, so a hide is
     // treated like a close there.
     a->holdToEnd = (kind == kClose || kind == kHide) && IsLastAppWindow(h);
     SetTransitionsDisabled(h, true);
-    const int crossMs = ClampInt((int)(s.closeMs * 0.25), 50, 120);
-    const DWORD budget =
-        a->holdToEnd ? 300 + (DWORD)s.closeMs : 150 + (DWORD)crossMs + 150;
+    // How long the window is held at most: until its image has faded (the
+    // animation ends there), plus the overlay's setup.
+    const DWORD budget = 300 + (DWORD)FadeOutMs(s);
     HANDLE ev = a->gateEvent;
     a->refs.fetch_add(1);  // keeps the slot ours until the gate has been read
     PublishSlot(a);
@@ -325,10 +459,16 @@ static auto RunClose(HWND h, int kind, const Settings& s, F&& callOriginal)
     } else {
       covered = g == kGateCovered || g == kGateProceed;
     }
+    // Out of time before the content faded: the window dies or hides next.
+    if (covered && kind != kMinimize) WaitForContentGone(a, 0);
+    appCloak = a->appCloak.load();
     UnrefSlot(a);
-    if (!covered) SetTransitionsDisabled(h, false);
   } else if (a) {
     UnrefSlot(a);
+  }
+  if (!covered) {
+    SetTransitionsDisabled(h, false);
+    if (taken.taken) GiveBackCloak(h, {true, true, appCloak});
   }
 
   t_bypass = true;
@@ -337,7 +477,8 @@ static auto RunClose(HWND h, int kind, const Settings& s, F&& callOriginal)
 
   if (covered && kind != kClose && IsWindow(h)) {
     // Hidden or minimized now, so lifting the cloak shows nothing.
-    SetCloak(h, false);
+    SetCloak(h, appCloak == 1);
+    ClearAnimationCloak(h);
     SetTransitionsDisabled(h, false);
   }
   return result;
@@ -346,8 +487,26 @@ static auto RunClose(HWND h, int kind, const Settings& s, F&& callOriginal)
 template <typename F>
 static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
     -> decltype(callOriginal()) {
-  if (FindSlot(h) || !IsCandidate(h, s, IsOpenKind(kind))) return callOriginal();
-  if (!IsOpenKind(kind)) return RunClose(h, kind, s, callOriginal);
+  TakenCloak taken;
+  if (Slot* opening = FindSlot(h)) {
+    // Only a close, hide or minimize of a window that is still opening
+    // continues its animation; anything else on an animating window passes.
+    if (IsOpenKind(kind) || !IsOpenKind(opening->kind)) return callOriginal();
+    HWND expected = h;
+    if (!opening->key.compare_exchange_strong(expected, nullptr)) return callOriginal();
+    taken = {true, opening->cloakedByUs.exchange(false), opening->appCloak.load()};
+    opening->superseded.store(true);
+    Wake();
+  }
+  // A window taken over is cloaked by this mod, which the open check allows.
+  if (!IsCandidate(h, s, IsOpenKind(kind) || taken.taken)) {
+    if (taken.taken) {
+      GiveBackCloak(h, taken);
+      SetTransitionsDisabled(h, false);
+    }
+    return callOriginal();
+  }
+  if (!IsOpenKind(kind)) return RunClose(h, kind, s, taken, callOriginal);
 
   // The window is cloaked before it is shown, and handed to the animation
   // thread only after the app's ShowWindow has returned: overlay work while
@@ -405,6 +564,49 @@ BOOL WINAPI ShowWindow_Hook(HWND h, int cmd) {
   const int kind = ClassifyShowCmd(h, cmd, s);
   if (kind < 0) return ShowWindow_Original(h, cmd);
   return Animated(h, kind, s, [&] { return ShowWindow_Original(h, cmd); });
+}
+
+// Explorer (the taskbar, Alt+Tab, Task View) minimizes and restores other
+// apps' windows from its own process, where they cannot be animated. It hands
+// such a request to the window as the system command its own minimize button
+// sends, so the copy of the mod in the window's process animates it (as the
+// Windows 7 Window Animations Restorer mod does). Only where the mod runs in
+// that process: elsewhere the app would get the changed request for nothing.
+static bool g_inExplorer = false;
+static HANDLE g_presenceEvent = nullptr;  // tells Explorer the mod runs here
+
+static void PresenceName(wchar_t (&name)[96], DWORD pid) {
+  swprintf_s(name, L"Local\\compositor-window-animations-%lu", pid);
+}
+
+static bool ForwardToOwner(HWND h, int cmd) {
+  const bool minimize = cmd == SW_MINIMIZE;
+  if (!g_inExplorer || (!minimize && cmd != SW_RESTORE)) return false;
+  const Settings s = GetSettings();
+  if (!s.minimizeRestore || !(minimize ? s.close : s.open)) return false;
+  if (minimize ? IsIconic(h) : !IsIconic(h)) return false;
+  DWORD pid = 0;
+  if (!GetWindowThreadProcessId(h, &pid) || pid == g_pid) return false;
+  const LONG style = GetWindowLongW(h, GWL_STYLE);
+  if ((style & (WS_CHILD | WS_CAPTION | WS_MINIMIZEBOX)) != (WS_CAPTION | WS_MINIMIZEBOX)) return false;
+  if (!IsWindowVisible(h) || IsHungAppWindow(h)) return false;
+  wchar_t name[96];
+  PresenceName(name, pid);
+  HANDLE presence = OpenEventW(SYNCHRONIZE, FALSE, name);
+  if (!presence) return false;
+  CloseHandle(presence);
+  // Fails for windows of elevated processes, which then get the original.
+  if (!PostMessageW(h, WM_SYSCOMMAND, minimize ? SC_MINIMIZE : SC_RESTORE, 0)) return false;
+  Wh_Log(L"%s of another process's window forwarded to it", minimize ? L"minimize" : L"restore");
+  return true;
+}
+
+using ShowWindowAsync_t = decltype(&ShowWindowAsync);
+static ShowWindowAsync_t ShowWindowAsync_Original = ShowWindowAsync;
+
+BOOL WINAPI ShowWindowAsync_Hook(HWND h, int cmd) {
+  if (HooksActive() && ForwardToOwner(h, cmd)) return TRUE;
+  return ShowWindowAsync_Original(h, cmd);
 }
 
 using SetWindowPlacement_t = decltype(&SetWindowPlacement);
@@ -496,6 +698,7 @@ static DestroyWindow_t DestroyWindow_Original = DestroyWindow;
 
 BOOL WINAPI DestroyWindow_Hook(HWND h) {
   if (!HooksActive()) return DestroyWindow_Original(h);
+  WaitForContentRelease(h);
   const LONG style = GetWindowLongW(h, GWL_STYLE);
   if ((style & (WS_CHILD | WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) {
     return DestroyWindow_Original(h);
@@ -606,17 +809,27 @@ BOOL Wh_ModInit() {
   LARGE_INTEGER f;
   QueryPerformanceFrequency(&f);
   g_qpcFreq = f.QuadPart ? f.QuadPart : 1;
+  // The overlay is built on Windows 11's DWM (shared composition thumbnails).
+  if (!IsWindows11()) return FALSE;
   g_pid = GetCurrentProcessId();
   GetModuleHandleExW(
       GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
       (LPCWSTR)&OverlayWndProc, (HMODULE*)&g_module);
-  g_isWin11 = IsWindows11();
   g_shutdownInProgress = (RtlDllShutdownInProgress_t)GetProcAddress(
       GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress");
-  InitExeInfo();
   LoadSettings();
+  wchar_t exe[MAX_PATH] = L"";
+  GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  const wchar_t* exeName = wcsrchr(exe, L'\\');
+  g_inExplorer = _wcsicmp(exeName ? exeName + 1 : exe, L"explorer.exe") == 0;
+  wchar_t presence[96];
+  PresenceName(presence, g_pid);
+  g_presenceEvent = CreateEventW(nullptr, TRUE, FALSE, presence);
 
   WindhawkUtils::SetFunctionHook(ShowWindow, ShowWindow_Hook, &ShowWindow_Original);
+  if (g_inExplorer) {
+    WindhawkUtils::SetFunctionHook(ShowWindowAsync, ShowWindowAsync_Hook, &ShowWindowAsync_Original);
+  }
   WindhawkUtils::SetFunctionHook(SetWindowPlacement, SetWindowPlacement_Hook,
                                  &SetWindowPlacement_Original);
   WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Original);
@@ -675,5 +888,6 @@ void Wh_ModUninit() {
     UnregisterClassW(kOverlayClass, g_module);
     g_overlayClassRegistered = false;
   }
-  FreeIconCache();
+  if (g_presenceEvent) CloseHandle(g_presenceEvent);
+  g_presenceEvent = nullptr;
 }
