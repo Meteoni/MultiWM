@@ -347,7 +347,7 @@ static void ProcessInitialWindowRoute(
   if (!IsInitialRouteStillValid(route)) return;
   if (route.ChangesDesktop() && !Platform::VirtualDesktop::MoveWindowToDesktop(
           hwnd, processId, sourceDesktop, route.request.targetDesktop,
-          Platform::VirtualDesktop::WindowMovePurpose::InitialPlacement)) {
+          [&] { return IsInitialRouteStillValid(route); })) {
     UndoRouteMonitorMove(route, sourceFrame, *inputTick);
     g_wm.windows[hwnd].route.reset();
     return;
@@ -389,13 +389,27 @@ static void RouteNewWindows(std::vector<HMONITOR>& monitors) {
   }
 }
 
+// True while the desktop switch `follow` is still wanted: `stored`, the pending
+// follow it was copied from, wasn't cancelled or replaced, its window is on the
+// target desktop, and the user is on the source desktop and did nothing since.
+static bool IsFollowWanted(const PendingDesktopFollow& follow, const PendingDesktopFollow& stored) {
+  // Desktop queries can deliver events that cancel the follow: check that last.
+  return Platform::VirtualDesktop::IsWindowOnDesktop(follow.hwnd, follow.targetDesktop) &&
+         Platform::VirtualDesktop::IsCurrentDesktop(follow.sourceDesktop) &&
+         stored.hwnd == follow.hwnd && stored.processId == follow.processId &&
+         stored.inputTickMs == follow.inputTickMs && IsEqualGUID(stored.sourceDesktop, follow.sourceDesktop) &&
+         IsEqualGUID(stored.targetDesktop, follow.targetDesktop) &&
+         !Gestures::IsMoveSizeGestureInProgress(follow.hwnd) &&
+         Platform::Windows::IsSameLiveWindow(follow.hwnd, follow.processId) &&
+         Platform::Input::NoInputSince(follow.inputTickMs);
+}
+
 // Switch only after snapshots have finished. No forced HWND activation is needed.
 static void FollowInitiallyPlacedWindow() {
   const PendingDesktopFollow pending = g_wm.routing.follow;
   if (!pending.hwnd) return;
   if (Platform::VirtualDesktop::SwitchToDesktop(
-          pending.hwnd, pending.processId, pending.targetDesktop, pending.sourceDesktop, pending.inputTickMs,
-          Platform::VirtualDesktop::WindowMovePurpose::InitialPlacement)) {
+          pending.targetDesktop, [&] { return IsFollowWanted(pending, g_wm.routing.follow); })) {
     RuntimeLifecycle::MarkDesktopTransitionPending();
     ScheduleLifecycleReconcile(nullptr);
   }
@@ -438,9 +452,10 @@ static void RollbackOverflowMove(const PendingDesktopFollow& pending) {
     return;
   }
   const bool alreadyHome = IsEqualGUID(observed, pending.sourceDesktop);
+  auto wanted = [&] { return g_wm.IsOverflowMoveWanted(pending.hwnd); };
   const bool returned = alreadyHome || Platform::VirtualDesktop::MoveWindowToDesktop(
-      pending.hwnd, pending.processId, pending.targetDesktop, pending.sourceDesktop);
-  if (returned && Platform::VirtualDesktop::IsWindowOnDesktop(pending.hwnd, pending.sourceDesktop)) {
+      pending.hwnd, pending.processId, pending.targetDesktop, pending.sourceDesktop, wanted);
+  if (returned && Platform::VirtualDesktop::IsWindowOnDesktop(pending.hwnd, pending.sourceDesktop) && wanted()) {
     Platform::Windows::PlaceWindowChecked(pending.hwnd, true, pending.sourceFrame);
   }
   ReconcileOverflowWindowOwnership(pending.hwnd);
@@ -584,7 +599,7 @@ static bool ImportUntrackedDestinationWindows(
     if (context.trial->HasRecord(candidate)) return TRUE;
     // Its present owner must be reconciled before importing this destination:
     // it can't be admitted here as well.
-    if (Platform::Windows::IsWindowTrackedInAnyState(candidate) || Platform::Windows::IsWindowAwaitingInitialPlacement(candidate)) {
+    if (Platform::Windows::IsWindowTrackedInAnyState(candidate) || IsWindowAwaitingInitialPlacement(candidate)) {
       context.complete = false;
       return TRUE;
     }
@@ -842,7 +857,7 @@ static OverflowRequestResult TryCommitOverflowDestination(
   }
   const bool differentDesktop = !IsEqualGUID(desktop, request.sourceDesktop);
   if (differentDesktop && !Platform::VirtualDesktop::MoveWindowToDesktop(
-          hwnd, processId, request.sourceDesktop, desktop)) {
+          hwnd, processId, request.sourceDesktop, desktop, [&] { return g_wm.HasPendingOverflow(hwnd); })) {
     return rollBackAndFail();
   }
   if (!Platform::VirtualDesktop::IsWindowOnDesktop(hwnd, desktop) ||
@@ -1059,7 +1074,7 @@ static void ProcessWindowOverflow() {
     if (follow.hwnd && Platform::Input::NoInputSince(follow.inputTickMs) && IsWindow(follow.hwnd) &&
         Platform::VirtualDesktop::IsCurrentDesktop(follow.sourceDesktop)) {
       switching = Platform::VirtualDesktop::SwitchToDesktop(
-          follow.hwnd, follow.processId, follow.targetDesktop, follow.sourceDesktop, follow.inputTickMs);
+          follow.targetDesktop, [&] { return IsFollowWanted(follow, g_wm.overflow.follow); });
       if (!switching && Platform::Input::NoInputSince(follow.inputTickMs) &&
           Platform::VirtualDesktop::IsCurrentDesktop(follow.sourceDesktop)) {
         RollbackOverflowMove(follow);

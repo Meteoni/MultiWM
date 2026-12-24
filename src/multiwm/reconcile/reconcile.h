@@ -154,6 +154,15 @@ static bool ReconcileTrackedSnapshotOwnership(
 // Automatic mode (as opposed to an explicit Tile Workspace command). Only that
 // policy honours Float actions and waits for Move actions.
 
+// Discovery waits for initial placement before assigning workspace ownership. Explicit
+// admission bypasses this policy and overrides pending initial placement.
+static bool IsWindowAwaitingInitialPlacement(HWND hwnd) {
+  return g_wm.routing.ready &&
+         (g_wm.Window(hwnd).route ||
+          (!g_wm.Window(hwnd).routeEvaluated &&
+           Platform::Windows::FindMatchingWindowRule(hwnd, WindowRuleTreatment::InitialPlacement)));
+}
+
 // True when `hwnd` is unknown to every workspace and is ready to be admitted.
 static bool IsAdmissionCandidate(
     const Workspace& workspace, HWND hwnd, bool useAutomaticAdmissionPolicy) {
@@ -162,7 +171,7 @@ static bool IsAdmissionCandidate(
     return false;
   }
   // A Move action will move this window first; admit it at its destination.
-  return !(useAutomaticAdmissionPolicy && Platform::Windows::IsWindowAwaitingInitialPlacement(hwnd));
+  return !(useAutomaticAdmissionPolicy && IsWindowAwaitingInitialPlacement(hwnd));
 }
 
 // Returns a Floating record when a window rule says this window starts floating,

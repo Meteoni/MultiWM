@@ -985,18 +985,13 @@ bool RemoveEmptyOverflowDesktop(const GUID& desktopId, const GUID& fallbackDeskt
 }
 
 bool MoveWindowToDesktop(HWND hwnd, DWORD processId, const GUID& sourceDesktop, const GUID& desktopId,
-                         WindowMovePurpose purpose) {
-  auto requestPending = [&] {
-    if (purpose == WindowMovePurpose::Overflow) return g_wm.IsOverflowMoveWanted(hwnd);
-    const auto& route = g_wm.Window(hwnd).route;
-    return route && route->processId == processId && IsEqualGUID(route->sourceDesktop, sourceDesktop) &&
-        IsEqualGUID(route->targetDesktop, desktopId) && !Gestures::IsMoveSizeGestureInProgress(hwnd);
-  };
-  if (!requestPending() || !g_vd.serviceProvider) return false;
+                         const std::function<bool()>& mayMove) {
+  if (!mayMove() || !g_vd.serviceProvider) return false;
   ComRef<IVirtualDesktop> desktop = FindLiveDesktop(desktopId);
   if (!desktop) return false;
+  if (!mayMove()) return false;
   IUnknown* const manager = g_vd.managerInternal;
-  if (!manager || !g_vd.serviceProvider || !requestPending()) return false;
+  if (!manager || !g_vd.serviceProvider) return false;
   const IID viewCollectionIid =
       {0x1841C6D7, 0x4F9D, 0x42C0, {0xAF, 0x41, 0x87, 0x47, 0x53, 0x8F, 0x10, 0xE5}};
   ComRef<IUnknown> collection;
@@ -1032,12 +1027,8 @@ bool MoveWindowToDesktop(HWND hwnd, DWORD processId, const GUID& sourceDesktop, 
   }
   const bool sourceObserved = SUCCEEDED(hr) && view && canMove &&
       IsWindowOnDesktop(hwnd, sourceDesktop);
-  const bool sourceActive = purpose == WindowMovePurpose::Overflow ||
-      (IsCurrentDesktop(sourceDesktop) &&
-       !Platform::Windows::IsWindowTrackedInAnyState(hwnd) && !Platform::Windows::IsWindowCloaked(hwnd) &&
-       Platform::Windows::GetPhysicalSuspensionReason(hwnd) == SuspensionReason::None);
-  if (sourceObserved && sourceActive && Platform::Windows::IsSameLiveWindow(hwnd, processId) &&
-      requestPending() && manager && g_vd.managerInternal == manager) {
+  if (sourceObserved && Platform::Windows::IsSameLiveWindow(hwnd, processId) && mayMove() &&
+      g_vd.managerInternal == manager) {
     const auto moveView = GetVTableFunction<HRESULT(STDMETHODCALLTYPE*)(void*, IUnknown*, IVirtualDesktop*)>(g_vd.managerInternal, 4);
     hr = moveView(g_vd.managerInternal, view.Get(), desktop.Get());
   } else if (SUCCEEDED(hr)) {
@@ -1049,32 +1040,19 @@ bool MoveWindowToDesktop(HWND hwnd, DWORD processId, const GUID& sourceDesktop, 
   desktop.Reset();
   // A mutation can complete despite a lost COM response. Never blindly repeat it.
   const bool ownerMatches = IsWindowOnDesktop(hwnd, desktopId);
-  const bool moved = Platform::Windows::IsSameLiveWindow(hwnd, processId) && ownerMatches &&
-                     requestPending();
+  const bool moved = Platform::Windows::IsSameLiveWindow(hwnd, processId) && ownerMatches;
   Diagnostics::RecordEvent(L"window desktop move hwnd=%p target=%08X hr=%08X observedSuccess=%d",
                            hwnd, desktopId.Data1, hr, moved ? 1 : 0);
   if (IsDeadVirtualDesktopProxy(hr)) RuntimeLifecycle::RequestMaintenance(true);
   return moved;
 }
 
-bool SwitchToDesktop(HWND hwnd, DWORD processId, const GUID& desktopId, const GUID& sourceDesktop, DWORD inputTickMs,
-                     WindowMovePurpose purpose) {
+bool SwitchToDesktop(const GUID& desktopId, const std::function<bool()>& maySwitch) {
   ComRef<IVirtualDesktop> desktop = FindLiveDesktop(desktopId);
   if (!desktop) return false;
   IUnknown* const manager = g_vd.managerInternal;
-  auto canFollow = [&] {
-    if (!IsWindowOnDesktop(hwnd, desktopId) || !IsCurrentDesktop(sourceDesktop) ||
-        !manager || g_vd.managerInternal != manager) return false;
-    // Owner queries can pump destroy/user-gesture events. Check intent last.
-    const PendingDesktopFollow& follow =
-        purpose == WindowMovePurpose::Overflow ? g_wm.overflow.follow : g_wm.routing.follow;
-    const bool requestPending = follow.hwnd == hwnd && follow.processId == processId &&
-        follow.inputTickMs == inputTickMs && IsEqualGUID(follow.sourceDesktop, sourceDesktop) &&
-        IsEqualGUID(follow.targetDesktop, desktopId) && !Gestures::IsMoveSizeGestureInProgress(hwnd);
-    return Platform::Windows::IsSameLiveWindow(hwnd, processId) && requestPending &&
-           Platform::Input::NoInputSince(inputTickMs);
-  };
-  if (!canFollow()) return false;
+  if (!manager || !maySwitch() || g_vd.managerInternal != manager) return false;
+
   HRESULT hr = E_NOINTERFACE;
   bool animated = false;
   if (g_vd.abi.animatedSwitchIndex >= 0) {
@@ -1085,7 +1063,7 @@ bool SwitchToDesktop(HWND hwnd, DWORD processId, const GUID& desktopId, const GU
         g_vd.managerInternal, g_vd.abi.animationWaitIndex);
     hr = waitForAnimation(g_vd.managerInternal);
     // An existing animation can outlast the user's decision to stay elsewhere.
-    if (!canFollow()) return false;
+    if (!maySwitch() || g_vd.managerInternal != manager) return false;
     if (SUCCEEDED(hr)) {
       const auto switchAnimated = GetVTableFunction<HRESULT(STDMETHODCALLTYPE*)(void*, IVirtualDesktop*)>(
           g_vd.managerInternal, g_vd.abi.animatedSwitchIndex);
@@ -1097,8 +1075,8 @@ bool SwitchToDesktop(HWND hwnd, DWORD processId, const GUID& desktopId, const GU
       }
     }
   }
-  if (g_vd.managerInternal == manager &&
-      (g_vd.abi.animatedSwitchIndex < 0 || hr == E_NOTIMPL || hr == E_NOINTERFACE) && canFollow()) {
+  if ((g_vd.abi.animatedSwitchIndex < 0 || hr == E_NOTIMPL || hr == E_NOINTERFACE) &&
+      g_vd.managerInternal == manager && maySwitch() && g_vd.managerInternal == manager) {
     if (g_vd.abi.usesHMonitor) {
       const auto switchDesktop = GetVTableFunction<HRESULT(STDMETHODCALLTYPE*)(void*, HMONITOR, IVirtualDesktop*)>(
           g_vd.managerInternal, g_vd.abi.switchDesktopIndex);

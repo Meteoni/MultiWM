@@ -158,11 +158,15 @@ bool GetDesktopIdsInOrder(std::vector<GUID>* desktopIds);
 bool CreateDesktopAfter(const GUID& sourceDesktop, GUID* desktopId, int* desktopNumber);
 bool IsDesktopEmptyExcept(const GUID& desktopId, HWND allowedWindow = nullptr);
 bool RemoveEmptyOverflowDesktop(const GUID& desktopId, const GUID& fallbackDesktop);
-enum class WindowMovePurpose { Overflow, InitialPlacement };
+// Moves `hwnd` from `sourceDesktop` to `desktopId`; true when it is seen there
+// afterwards. `mayMove` says whether the caller still wants that. Shell calls can
+// deliver events that change the answer, so it is asked again between them, the
+// last time just before the move; a later change is the caller's to check.
 bool MoveWindowToDesktop(HWND hwnd, DWORD processId, const GUID& sourceDesktop, const GUID& desktopId,
-                         WindowMovePurpose purpose = WindowMovePurpose::Overflow);
-bool SwitchToDesktop(HWND hwnd, DWORD processId, const GUID& desktopId, const GUID& sourceDesktop, DWORD inputTickMs,
-                     WindowMovePurpose purpose = WindowMovePurpose::Overflow);
+                         const std::function<bool()>& mayMove);
+// Makes `desktopId` the current desktop. True when the shell accepted the
+// switch, which can finish later. Asks `maySwitch` as MoveWindowToDesktop does.
+bool SwitchToDesktop(const GUID& desktopId, const std::function<bool()>& maySwitch);
 
 struct DesktopMetadata {
   std::wstring name;

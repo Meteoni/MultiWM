@@ -489,15 +489,6 @@ static const WindowRule* FindMatchingWindowRule(
   return FindMatchingWindowRule(facts, treatment);
 }
 
-// Discovery waits for initial placement before assigning workspace ownership. Explicit
-// admission bypasses this policy and overrides pending initial placement.
-static bool IsWindowAwaitingInitialPlacement(HWND hwnd) {
-  return g_wm.routing.ready &&
-         (g_wm.Window(hwnd).route ||
-          (!g_wm.Window(hwnd).routeEvaluated &&
-           FindMatchingWindowRule(hwnd, WindowRuleTreatment::InitialPlacement)));
-}
-
 // True for the spare frame Windows keeps, shown but cloaked and untitled, for
 // the next Store app to open in: not a window of any app yet.
 static bool IsSpareUwpFrame(HWND hwnd) {

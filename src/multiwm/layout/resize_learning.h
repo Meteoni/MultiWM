@@ -87,6 +87,22 @@ static void MoveRatioToward(double& ratio, double target, const std::function<bo
   }
 }
 
+// Drags the divider of a split of `usableSpan` pixels by `delta`, from where it
+// shows, its first side `firstSpan` long: saves in `ratio` how far it gets. It
+// stops where the accepted layout runs out of room (`fits`), so adaptive fitting
+// never has to move another divider to make the drag fit. False, leaving `ratio`
+// alone, when not even a pixel moves.
+static bool DragSplitDivider(
+    double& ratio, LONG usableSpan, LONG firstSpan, LONG delta, const std::function<bool()>& fits) {
+  const LONG minimumSpan = std::min<LONG>(kMinLearnedResizeSpan, std::max<LONG>(1, (usableSpan - 1) / 2));
+  const LONG newFirstSpan = std::clamp<LONG>(firstSpan + delta, minimumSpan, usableSpan - minimumSpan);
+  const double saved = ratio;
+  MoveRatioToward(ratio, Layout::ClampSplitRatio(static_cast<double>(newFirstSpan) / usableSpan), fits);
+  if (Layout::SplitLeadingSpan(usableSpan, Layout::ClampSplitRatio(ratio)) != firstSpan) return true;
+  ratio = saved;
+  return false;
+}
+
 // Transfer a drag between the adjacent spans from the rendered layout. When
 // minimums displaced the divider, use the constrained allocation's weight scale
 // to remember the new visible spans without changing unrelated preferences.
@@ -378,8 +394,6 @@ bool Workspace::LearnDwindleResize(
     }
   }
 
-  // The dragged divider stops where the accepted layout runs out of room, so
-  // adaptive fitting never has to move another divider to make the drag fit.
   auto fits = [&] {
     std::vector<RECT> rects;
     return PlanSavedCells(*this, workArea, gap, &rects);
@@ -388,20 +402,8 @@ bool Workspace::LearnDwindleResize(
   auto applySelectedDivider = [&](size_t splitIndex, LONG firstSpanDelta) {
     if (splitIndex >= splits.size()) return;
     const Layout::DwindleSplit& split = splits[splitIndex];
-    const LONG minimumSpan = std::min<LONG>(
-        kMinLearnedResizeSpan,
-        std::max<LONG>(1, (split.usableSpan - 1) / 2));
-    const LONG newFirstSpan = std::clamp<LONG>(
-        split.firstSpan + firstSpanDelta,
-        minimumSpan, split.usableSpan - minimumSpan);
-    const double newRatio = Layout::ClampSplitRatio(static_cast<double>(newFirstSpan) / static_cast<double>(split.usableSpan));
     double& ratio = TiledSize(splitIndex);
-    const double shownRatio = ratio;
-    MoveRatioToward(ratio, newRatio, fits);
-    if (Layout::SplitLeadingSpan(split.usableSpan, Layout::ClampSplitRatio(ratio)) == split.firstSpan) {
-      ratio = shownRatio;  // No room: not even a pixel moved.
-      return;
-    }
+    if (!DragSplitDivider(ratio, split.usableSpan, split.firstSpan, firstSpanDelta, fits)) return;
 
     KeepDwindleDivider(splitIndex);  // A dragged divider stays where it was put.
     changed = true;
@@ -501,8 +503,6 @@ bool Workspace::LearnBspResize(
       {Layout::Axis::Y, false, gesture.end.top - gesture.start.top},
       {Layout::Axis::Y, true, gesture.end.bottom - gesture.start.bottom},
   };
-  // The dragged divider stops where the accepted layout runs out of room, so
-  // adaptive fitting never has to move another divider to make the drag fit.
   auto fits = [&] {
     std::vector<RECT> rects;
     return PlanSavedCells(*this, workArea, gap, &rects);
@@ -517,16 +517,9 @@ bool Workspace::LearnBspResize(
     if (match == around.end()) continue;  // An edge of the work area.
     const Layout::BspSplit& split = match->split;
     if (split.usableSpan < 2) continue;
-    const LONG minimumSpan = std::min<LONG>(kMinLearnedResizeSpan, std::max<LONG>(1, (split.usableSpan - 1) / 2));
     // Either edge moving by `delta` grows the first side by it.
-    const LONG newFirstSpan = std::clamp<LONG>(split.firstSpan + edge.delta, minimumSpan, split.usableSpan - minimumSpan);
     double& ratio = state_.bsp.SplitRatio(split.node);
-    const double saved = ratio;
-    MoveRatioToward(ratio, Layout::ClampSplitRatio(static_cast<double>(newFirstSpan) / split.usableSpan), fits);
-    if (Layout::SplitLeadingSpan(split.usableSpan, Layout::ClampSplitRatio(ratio)) == split.firstSpan) {
-      ratio = saved;  // No room: not even a pixel moved.
-      continue;
-    }
+    if (!DragSplitDivider(ratio, split.usableSpan, split.firstSpan, edge.delta, fits)) continue;
     changed = true;
     Diagnostics::RecordEvent(L"bsp divider updated hwnd=%p node=%zu ratio=%.6f",
                              windows[resizedIndex], split.node, ratio);

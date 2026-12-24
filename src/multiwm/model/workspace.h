@@ -253,7 +253,8 @@ struct PlacementObservation {
 // The logical state of one workspace: one virtual desktop on one monitor.
 //
 // A Workspace is a plain value. Copying it is cheap enough, and it never talks
-// to Windows. Typical use:
+// to Windows, except to read what a window carries: its DPI and the app frame the
+// companion published on it. Typical use:
 //
 //   Workspace ws;
 //   if (!g_workspaces.Load(key, &ws)) return;   // a copy
