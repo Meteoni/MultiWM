@@ -257,6 +257,22 @@ static SIZE GetRestoredGhostSize(HWND hwnd) {
 // ERROR_ACCESS_DENIED, even elevated, while messages still get through
 // (measured on 26100). Only the ghost moves itself, when the user drags it.
 
+// An animation mod (iOS App Animations) cloaks a window while it animates the
+// window in, and marks it with this property: for layout the window is
+// already shown, so it is tiled at once and the animation, which follows the
+// window's frame, ends in its slot. The value is GetTickCount() when the mark
+// was set, never 0; a mark older than 10 seconds is ignored, in case it
+// outlived its animation. Only a cloak the app set itself is discounted, so a
+// window on another desktop still reads as cloaked.
+static constexpr wchar_t kAnimationCloakProperty[] = L"MultiWM.AnimationCloak";
+static constexpr DWORD kAnimationCloakMaxAgeMs = 10000;
+
+static DWORD EffectiveCloak(HWND hwnd, DWORD cloaked) {
+  if (cloaked != DWM_CLOAKED_APP) return cloaked;
+  const auto mark = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(GetPropW(hwnd, kAnimationCloakProperty)));
+  return mark && GetTickCount() - mark < kAnimationCloakMaxAgeMs ? 0 : cloaked;
+}
+
 static SuspensionReason GetPhysicalSuspensionReason(HWND hwnd) {
   if (!hwnd || !IsWindow(hwnd)) return SuspensionReason::None;
   if (IsIconic(hwnd)) return SuspensionReason::Minimized;
@@ -274,7 +290,7 @@ static SuspensionReason GetPhysicalSuspensionReason(HWND hwnd) {
   // that can simply be retried, so there a failure means "incomplete".
   DWORD cloaked = 0;
   DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-  if (cloaked & DWM_CLOAKED_APP) return SuspensionReason::Hidden;
+  if (EffectiveCloak(hwnd, cloaked) & DWM_CLOAKED_APP) return SuspensionReason::Hidden;
   if (IsZoomed(hwnd)) return SuspensionReason::Maximized;
 
   // Fullscreen and native maximize have identical suspend/save-slot/restore
@@ -291,7 +307,7 @@ static bool IsSuspendedOrCloaked(HWND hwnd) {
   if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) return true;
   DWORD cloaked = 0;
   DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-  if (cloaked) return true;
+  if (EffectiveCloak(hwnd, cloaked)) return true;
   if (const HWND ghost = GhostWindowOf(hwnd)) return GhostSuspensionReason(ghost) != SuspensionReason::None;
   return IsZoomed(hwnd) || CoversItsMonitor(hwnd);
 }
@@ -451,9 +467,9 @@ static std::vector<WorkspaceGeometryItem> CaptureWorkspaceGeometry(
 }
 
 bool IsWindowCloaked(HWND hwnd) {
-  BOOL cloaked = FALSE;
+  DWORD cloaked = 0;
   DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-  return cloaked;
+  return EffectiveCloak(hwnd, cloaked) != 0;
 }
 
 // True for the Alt+Tab task switcher: Windows 11's (whose class Task View and

@@ -585,7 +585,7 @@ static bool ImportUntrackedDestinationWindows(
       context.complete = false;
       return TRUE;
     }
-    if (cloaked) return TRUE; // Only source-desktop monitors are scanned.
+    if (Platform::Windows::EffectiveCloak(candidate, cloaked)) return TRUE; // Only source-desktop monitors are scanned.
     GUID desktop{};
     if (!Platform::VirtualDesktop::GetWindowDesktopIdSafe(candidate, &desktop)) {
       context.complete = false;
