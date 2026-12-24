@@ -4384,12 +4384,13 @@ static void RunRandomLeaseTests() {
           const ULONGLONG wait = static_cast<ULONGLONG>(pick(1500));
           AdvanceLeaseClockTo(Placement::g_leaseClock() + wait);
           CheckTestThreadMessages();
+          // Read before the timer runs: the clock goes on, and a lease that
+          // ends after it is for the next timer.
+          const ULONGLONG timerRan = Placement::g_leaseClock();
           Placement::ProcessConformanceTimer();
           trace += "  " + std::to_string(wait) + " ms pass and the lease timer runs\n";
           verify(std::ranges::none_of(TestLeases(),
-                                      [](const auto& entry) {
-                                        return entry.second.expiresAtTickMs <= Placement::g_leaseClock();
-                                      }),
+                                      [&](const auto& entry) { return entry.second.expiresAtTickMs <= timerRan; }),
                  "the lease timer ends every lease past its deadline");
           break;
         }
