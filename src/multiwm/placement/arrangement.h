@@ -992,12 +992,7 @@ static void ArrangeWorkspace(
   if (!monitor) return;  // Detached monitor: keep workspace state dormant.
 
   Platform::Monitors::WorkspaceMetrics metrics;
-  const bool measured = Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics);
-  // Also when the insets leave no room: a taskbar moving away may make some.
-  if (g_settings.autoHideTaskbarSpace && !IsRectEmpty(&metrics.workAreaBeforeInsets)) {
-    Platform::Monitors::RememberTaskbarClip(monitor, metrics.workAreaBeforeInsets);
-  }
-  if (!measured) return;
+  if (!Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) return;
   const RECT& workArea = metrics.workArea;
   const LONG gap = metrics.gap;
 

@@ -405,13 +405,11 @@ static WmMessageDisposition DispatchWmThreadMessage(const MSG& msg) {
 
     case WM_APP_TASKBAR_CHANGED:
       Platform::Monitors::g_taskbarChangeQueued = false;
-      if (Platform::Monitors::TaskbarClipsChanged()) {
-        Diagnostics::RecordEvent(L"a taskbar moved the area tiles keep clear of it");
+      // Every monitor's dock is measured, so an unchanged one needs nothing,
+      // tiled or not (the companion places new windows on untiled ones).
+      if (Platform::Monitors::ObserveTaskbarDocks()) {
+        Diagnostics::RecordEvent(L"a taskbar docked elsewhere: tiles keep clear of where it docks now");
         RuntimeLifecycle::NotifyDisplayTopologyChanged();
-      } else {
-        // A monitor with nothing tiled isn't watched, but the companion still
-        // places new windows in its area. A rebuild publishes only a change.
-        CompanionSnapshot::NotifyDisplayChanged();
       }
       return WmMessageDisposition::Handled;
 

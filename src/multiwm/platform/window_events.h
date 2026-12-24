@@ -103,14 +103,13 @@ static void OnTaskSwitcherCloak(DWORD event, HWND hwnd) {
   }
 }
 
-// A taskbar moving or resizing can move the area tiles keep clear of it, and
-// one showing, hiding or cloaking can add or remove it. Its slides fire these
-// too, so one check at a time is queued, and the WM thread lays out again only
-// when an area moved (Platform::Monitors::TaskbarClipsChanged).
+// A taskbar moving, resizing, showing or uncloaking can show it docked
+// elsewhere. Hiding or cloaking can't: a bar no longer seen keeps its dock. Its
+// slides fire these too, so one check at a time is queued, and the WM thread
+// lays out again only when a dock changed (Platform::Monitors::ObserveTaskbarDocks).
 static void OnTaskbarEvent(DWORD event, HWND hwnd) {
   if (!g_settings.autoHideTaskbarSpace || Platform::Monitors::g_taskbarChangeQueued) return;
-  if (event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_HIDE &&
-      event != EVENT_OBJECT_CLOAKED && event != EVENT_OBJECT_UNCLOAKED) {
+  if (event != EVENT_OBJECT_LOCATIONCHANGE && event != EVENT_OBJECT_SHOW && event != EVENT_OBJECT_UNCLOAKED) {
     return;
   }
   if (!Platform::Monitors::IsTaskbarWindow(hwnd)) return;

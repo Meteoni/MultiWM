@@ -5,7 +5,6 @@ namespace Platform::Monitors {
 
 static void ClearMonitorIdentityCache() {
   g_monitorIdentityCache.clear();
-  g_taskbarClips.clear();
 }
 
 static bool IsLiveMonitorHandle(HMONITOR monitor) {
@@ -108,7 +107,6 @@ struct WorkspaceMetrics {
   RECT workArea{};
   UINT dpi = 96;
   LONG gap = 0;
-  RECT workAreaBeforeInsets{};  // After any taskbar clipping. Set even when the insets leave no room.
 };
 
 // Moves in the edge of `workArea` that a taskbar shows at, so tiles stay clear
@@ -191,12 +189,12 @@ static void ClipAutoHideBars(const std::vector<RECT>& bars, const std::vector<RE
   }
 }
 
-// Clips the taskbars on this monitor out of `workArea` (ClipAutoHideBars). They
-// are found by class, as Explorer's answers about auto-hidden bars can be
-// wrong (the same bar for any monitor and edge), stale, or empty, and asking
-// runs a nested message loop on this thread. A bar hidden from view (cloaked,
-// as "Disable taskbar per monitor" does) never shows, so it is skipped.
-static void ClipAutoHideTaskbars(const RECT& monitorRect, RECT* workArea) {
+// The taskbars' window rectangles now. They are found by class, as Explorer's
+// answers about auto-hidden bars can be wrong (the same bar for any monitor and
+// edge), stale, or empty, and asking runs a nested message loop on this thread.
+// A bar hidden from view (cloaked, as "Disable taskbar per monitor" does) never
+// shows, so it is skipped.
+static std::vector<RECT> FindTaskbars() {
   std::vector<RECT> bars;
   for (const wchar_t* taskbarClass : kTaskbarClasses) {
     for (HWND bar = nullptr; (bar = FindWindowExW(nullptr, bar, taskbarClass, nullptr)) != nullptr;) {
@@ -210,37 +208,93 @@ static void ClipAutoHideTaskbars(const RECT& monitorRect, RECT* workArea) {
       bars.push_back(barRect);
     }
   }
-  if (bars.empty()) return;
-  std::vector<RECT> monitors;
-  EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT rect, LPARAM data) WINAPI -> BOOL {
-    reinterpret_cast<std::vector<RECT>*>(data)->push_back(*rect);
+  return bars;
+}
+
+struct LiveMonitors {
+  std::vector<HMONITOR> handles;
+  std::vector<RECT> rects;
+};
+
+static LiveMonitors EnumLiveMonitors() {
+  LiveMonitors monitors;
+  EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT rect, LPARAM data) WINAPI -> BOOL {
+    auto* live = reinterpret_cast<LiveMonitors*>(data);
+    live->handles.push_back(monitor);
+    live->rects.push_back(*rect);
     return TRUE;
   }, reinterpret_cast<LPARAM>(&monitors));
-  ClipAutoHideBars(bars, monitors, monitorRect, workArea);
+  return monitors;
 }
 
-// The area each monitor was last tiled in, after taskbars were clipped from
-// it, so that a taskbar change can tell whether it moved (TaskbarClipsChanged).
-static void RememberTaskbarClip(HMONITOR monitor, const RECT& workArea) {
-  const auto known = std::ranges::find(g_taskbarClips, monitor, &TaskbarClip::monitor);
-  if (known != g_taskbarClips.end()) {
-    known->workArea = workArea;
-  } else {
-    g_taskbarClips.push_back({monitor, workArea});
-  }
+// How far in from each edge of the monitor at `monitorRect`, one of `monitors`,
+// `bars` reach (ClipAutoHideBars): 0 at an edge with none.
+static RECT MeasureTaskbarCuts(const std::vector<RECT>& bars, const std::vector<RECT>& monitors,
+                               const RECT& monitorRect) {
+  RECT work = monitorRect;
+  ClipAutoHideBars(bars, monitors, monitorRect, &work);
+  return {work.left - monitorRect.left, work.top - monitorRect.top, monitorRect.right - work.right,
+          monitorRect.bottom - work.bottom};
 }
 
-// True when a taskbar change moved the area any monitor is tiled in. A bar
-// sliding out and back keeps the same area, so only a move or resize counts.
-static bool TaskbarClipsChanged() {
-  for (const TaskbarClip& clip : g_taskbarClips) {
-    MONITORINFO monitorInfo{sizeof(monitorInfo)};
-    if (!GetMonitorInfoW(clip.monitor, &monitorInfo)) return true;
-    RECT workArea = monitorInfo.rcWork;
-    ClipAutoHideTaskbars(monitorInfo.rcMonitor, &workArea);
-    if (!EqualRect(&workArea, &clip.workArea)) return true;
+// Takes the bars seen on a monitor now (`seen`, from MeasureTaskbarCuts) into
+// its dock. True when the dock's cuts changed:
+// - no bar seen keeps the dock: a bar hidden, cloaked or gone far off screen,
+//   as in games, still docks where it did;
+// - bars seen at other edges (moved) replace it, and so do any bars seen once
+//   it is stale;
+// - otherwise each edge keeps the larger cut, so a floating bar's gap, seen
+//   only while it shows, outlasts its slides.
+static bool MergeTaskbarDock(TaskbarDock* dock, const RECT& seen) {
+  auto edges = [](const RECT& cuts) {
+    return std::array{cuts.left > 0, cuts.top > 0, cuts.right > 0, cuts.bottom > 0};
+  };
+  if (edges(seen) == std::array<bool, 4>{}) return false;
+  RECT cuts = seen;
+  if (!dock->stale && edges(seen) == edges(dock->cuts)) {
+    cuts = {std::max(seen.left, dock->cuts.left), std::max(seen.top, dock->cuts.top),
+            std::max(seen.right, dock->cuts.right), std::max(seen.bottom, dock->cuts.bottom)};
   }
-  return false;
+  dock->stale = false;
+  if (EqualRect(&cuts, &dock->cuts)) return false;
+  dock->cuts = cuts;
+  return true;
+}
+
+// Measures every monitor's taskbars into its dock (MergeTaskbarDock), and
+// forgets the docks of monitors gone. True when a dock changed, so tiles must
+// be laid out again.
+static bool ObserveTaskbarDocks() {
+  const std::vector<RECT> bars = FindTaskbars();
+  const LiveMonitors monitors = EnumLiveMonitors();
+  bool changed = false;
+  std::vector<TaskbarDock> docks;
+  for (size_t i = 0; i < monitors.handles.size(); ++i) {
+    const auto known = std::ranges::find(g_taskbarDocks, monitors.handles[i], &TaskbarDock::monitor);
+    TaskbarDock dock = known != g_taskbarDocks.end() ? *known : TaskbarDock{monitors.handles[i]};
+    changed |= MergeTaskbarDock(&dock, MeasureTaskbarCuts(bars, monitors.rects, monitors.rects[i]));
+    docks.push_back(dock);
+  }
+  g_taskbarDocks = std::move(docks);
+  return changed;
+}
+
+// A display, work-area or shell change can leave a bar thinner or gone: the
+// next bars seen replace the docks whole. Until then they stay.
+static void MarkTaskbarDocksStale() {
+  for (TaskbarDock& dock : g_taskbarDocks) dock.stale = true;
+}
+
+// How far in from each edge of `monitor` its taskbars dock. A monitor not yet
+// seen is measured now; only taskbar events measure it again
+// (ObserveTaskbarDocks).
+static RECT TaskbarDockCuts(HMONITOR monitor, const RECT& monitorRect) {
+  const auto known = std::ranges::find(g_taskbarDocks, monitor, &TaskbarDock::monitor);
+  if (known != g_taskbarDocks.end()) return known->cuts;
+  TaskbarDock dock{monitor};
+  MergeTaskbarDock(&dock, MeasureTaskbarCuts(FindTaskbars(), EnumLiveMonitors().rects, monitorRect));
+  g_taskbarDocks.push_back(dock);
+  return dock.cuts;
 }
 
 static bool GetWorkspaceMetrics(HMONITOR monitor, WorkspaceMetrics* out) {
@@ -250,9 +304,14 @@ static bool GetWorkspaceMetrics(HMONITOR monitor, WorkspaceMetrics* out) {
   if (!GetMonitorInfoW(monitor, &monitorInfo)) return false;
   RECT monitorWork = monitorInfo.rcWork;
   if (g_settings.autoHideTaskbarSpace) {
-    ClipAutoHideTaskbars(monitorInfo.rcMonitor, &monitorWork);
+    // Only shrinks it: Windows already keeps a bar that doesn't auto-hide out.
+    const RECT& monitorRect = monitorInfo.rcMonitor;
+    const RECT cuts = TaskbarDockCuts(monitor, monitorRect);
+    monitorWork.left = std::max(monitorWork.left, monitorRect.left + cuts.left);
+    monitorWork.top = std::max(monitorWork.top, monitorRect.top + cuts.top);
+    monitorWork.right = std::min(monitorWork.right, monitorRect.right - cuts.right);
+    monitorWork.bottom = std::min(monitorWork.bottom, monitorRect.bottom - cuts.bottom);
   }
-  out->workAreaBeforeInsets = monitorWork;
 
   const UINT dpi = GetMonitorEffectiveDpi(monitor);
   const WorkspaceInsets insets{

@@ -131,6 +131,7 @@ void NotifyShellRestarted() {
   // A shell replacement can move/recreate windows asynchronously. Never let a
   // pre-restart conformance rectangle fight the replacement shell.
   Placement::DiscardAllPendingProofs();
+  Platform::Monitors::MarkTaskbarDocksStale();  // The new taskbars may dock differently.
   g_wm.lifecycle.forceMonitorReconcile = true;
   if (shellReplaced || PlatformNeedsRecovery()) RequestMaintenance(true);
   Reconcile::ScheduleLifecycleReconcile(nullptr);

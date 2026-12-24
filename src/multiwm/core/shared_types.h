@@ -280,9 +280,9 @@ constexpr UINT WM_APP_FOCUSED_WINDOW_GONE = WM_APP + 18;
 constexpr UINT WM_APP_TASK_SWITCHER_CHANGED = WM_APP + 19;
 // wParam: the shell activation code; lParam: the HWND reported by the shell.
 constexpr UINT WM_APP_SHELL_FOREGROUND_CHANGED = WM_APP + 20;
-// A taskbar moved, resized, showed or hid while Leave Room for Auto-hidden
-// Taskbar is on: workspaces are laid out again if their area moved
-// (Platform::Monitors::TaskbarClipsChanged).
+// A taskbar moved, resized, showed or uncloaked while Leave Room for
+// Auto-hidden Taskbar is on: workspaces are laid out again if a dock changed
+// (Platform::Monitors::ObserveTaskbarDocks).
 constexpr UINT WM_APP_TASKBAR_CHANGED = WM_APP + 21;
 // A suspended window's frame changed: wakes the loop so the companion snapshot
 // is rebuilt (CompanionSnapshot::NotifySuspendedFrameChanged).
@@ -508,7 +508,7 @@ struct SettingsState {
   // User-facing pixel values are logical pixels at 96 DPI; scale only at a
   // concrete monitor/window boundary so stored screen geometry remains physical.
   WorkspaceInsets insetsDip{};
-  // Also keep tiles clear of auto-hidden taskbars (Platform::Monitors::ClipAutoHideTaskbars).
+  // Also keep tiles clear of auto-hidden taskbars (Platform::Monitors::TaskbarDockCuts).
   bool autoHideTaskbarSpace = false;
   LONG gapDip = 6;
   FloatingDefaultSize floatingDefaultSizeDip{};

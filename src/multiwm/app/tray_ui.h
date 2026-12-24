@@ -810,6 +810,7 @@ static LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT message, WPARAM wParam,
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED:
       RebuildIconsIfResized();
+      Platform::Monitors::MarkTaskbarDocksStale();
       RuntimeLifecycle::NotifyDisplayTopologyChanged();
       return 0;
 
@@ -825,6 +826,7 @@ static LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT message, WPARAM wParam,
       }
       if (wParam == SPI_SETWORKAREA) {
         RebuildIconsIfResized();
+        Platform::Monitors::MarkTaskbarDocksStale();
         RuntimeLifecycle::NotifyDisplayTopologyChanged();
       }
       return 0;

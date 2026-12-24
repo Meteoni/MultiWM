@@ -651,14 +651,17 @@ struct MonitorIdentityCacheEntry {
 // generation. DPI and work-area observations deliberately aren't cached here.
 static std::vector<MonitorIdentityCacheEntry> g_monitorIdentityCache;
 
-// The area each monitor was last tiled in, after taskbars were clipped from it,
-// while Leave Room for Auto-hidden Taskbar is on (RememberTaskbarClip). Cleared
-// with the identity cache.
-struct TaskbarClip {
+// Where each monitor's taskbars dock, for Leave Room for Auto-hidden Taskbar:
+// how far in from each edge they reach, 0 where none (MergeTaskbarDock). Tiles
+// keep clear of this, not of where a bar is now, so a bar hiding, sliding or
+// vanishing (as in games) never moves them. `stale` after a display, work-area
+// or shell change: the next bar seen replaces it whole.
+struct TaskbarDock {
   HMONITOR monitor = nullptr;
-  RECT workArea{};
+  RECT cuts{};
+  bool stale = false;
 };
-static std::vector<TaskbarClip> g_taskbarClips;
+static std::vector<TaskbarDock> g_taskbarDocks;
 // A taskbar change is queued to the WM thread and not yet handled
 // (WindowEvents::OnTaskbarEvent).
 static bool g_taskbarChangeQueued = false;

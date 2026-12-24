@@ -3319,22 +3319,36 @@ static void RunAutoHideTaskbarSpaceTests() {
   check(is(clipStacked({sharedBar}, lower), {0, 2020, 3072, 3840}),
         "without a bar of its own, that monitor can't tell, and is clipped too");
 
+  // Docks: where bars dock, kept while they hide, slide or vanish.
+  using Platform::Monitors::MergeTaskbarDock;
+  using Platform::Monitors::TaskbarDock;
+  const RECT shown{0, 0, 0, 120};  // A floating bottom bar, 100 thick with a 20 gap, showing.
+  const RECT hidden{0, 0, 0, 100};
+  TaskbarDock dock;
+  check(MergeTaskbarDock(&dock, hidden) && is(dock.cuts, hidden), "a first bar seen docks");
+  check(MergeTaskbarDock(&dock, shown) && is(dock.cuts, shown), "a floating bar showing adds its gap");
+  check(!MergeTaskbarDock(&dock, hidden) && is(dock.cuts, shown), "hiding again keeps the gap");
+  check(!MergeTaskbarDock(&dock, {}) && is(dock.cuts, shown),
+        "a bar no longer seen (hidden, cloaked, gone in a game) keeps its dock");
+  check(MergeTaskbarDock(&dock, {100, 0, 0, 0}) && is(dock.cuts, {100, 0, 0, 0}),
+        "a bar seen at another edge replaces the dock");
+  dock = {nullptr, shown, true};
+  check(!MergeTaskbarDock(&dock, {}) && dock.stale && is(dock.cuts, shown), "a stale dock stays until a bar is seen");
+  check(MergeTaskbarDock(&dock, {0, 0, 0, 80}) && !dock.stale && is(dock.cuts, {0, 0, 0, 80}),
+        "a bar seen on a stale dock replaces it, so a thinner bar is taken");
+
   const HMONITOR primary = MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO primaryInfo{sizeof(primaryInfo)};
+  GetMonitorInfoW(primary, &primaryInfo);
   const bool savedTaskbarSpace = std::exchange(g_settings.autoHideTaskbarSpace, true);
-  auto savedClips = std::exchange(Platform::Monitors::g_taskbarClips, {});
-  Platform::Monitors::RememberTaskbarClip(primary, {0, 0, 1, 1});
+  const auto savedInsets = std::exchange(g_settings.insetsDip, WorkspaceInsets{});
+  auto savedDocks = std::exchange(Platform::Monitors::g_taskbarDocks, {{primary, {0, 0, 0, 300}}});
   Platform::Monitors::WorkspaceMetrics metrics;
-  check(Platform::Monitors::GetWorkspaceMetrics(primary, &metrics) && Platform::Monitors::TaskbarClipsChanged(),
-        "reading new metrics leaves the taskbar change pending until arrangement");
-  {
-    const auto savedInsets = std::exchange(g_settings.insetsDip, WorkspaceInsets{100000, 0, 0, 0});
-    Platform::Monitors::WorkspaceMetrics crowded;
-    check(!Platform::Monitors::GetWorkspaceMetrics(primary, &crowded) &&
-              EqualRect(&crowded.workAreaBeforeInsets, &metrics.workAreaBeforeInsets),
-          "insets that leave no room still give the area a taskbar change is compared with");
-    g_settings.insetsDip = savedInsets;
-  }
-  Platform::Monitors::g_taskbarClips = std::move(savedClips);
+  check(Platform::Monitors::GetWorkspaceMetrics(primary, &metrics) &&
+            metrics.workArea.bottom <= primaryInfo.rcMonitor.bottom - 300,
+        "tiles keep clear of where the bar docks, wherever it is now");
+  Platform::Monitors::g_taskbarDocks = std::move(savedDocks);
+  g_settings.insetsDip = savedInsets;
   g_settings.autoHideTaskbarSpace = savedTaskbarSpace;
   std::printf("Passed %d auto-hidden taskbar space checks.\n", checks);
 }
