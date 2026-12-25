@@ -100,8 +100,8 @@ together, and a new window animates straight into its tile.
 - maxWait: 5000
   $name: Longest wait for an app (ms)
   $description: >-
-    A new window animates once the app has drawn it, or after this time. 0
-    animates right away.
+    A new window animates once the app has drawn it, or after this time, 8000
+    at most. 0 animates right away.
 - cornerRadius: 8
   $name: Window corner radius
   $description: The Windows 11 default is 8.
@@ -199,7 +199,7 @@ static void LoadSettings() {
   s.moves = Wh_GetIntSetting(L"windowMoves") != 0;
   s.hideAsClose = Wh_GetIntSetting(L"hideAsClose") != 0;
   s.dialogs = Wh_GetIntSetting(L"animateDialogs") != 0;
-  s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 30000);
+  s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 8000);  // MultiWM trusts the cloak mark for 10 s
   s.cornerRadius = ClampInt(Wh_GetIntSetting(L"cornerRadius"), 0, 64);
   PCWSTR preset = Wh_GetStringSetting(L"preset");
   if (wcscmp(preset, L"niri") == 0) {
