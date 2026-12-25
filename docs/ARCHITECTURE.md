@@ -129,7 +129,8 @@ while MultiWM places the window without them.
 
 The snapshot holds each current-desktop workspace's next-admission tile and default
 floating frame, definite overflow-float predictions, known window ownership/treatment, rules and per-window
-restore frames. A BSP workspace adds the tiles an arrival tries, in arrangement's order:
+restore frames. A workspace nothing has used yet is published as its first window will create it
+(`Reconcile::UnusedWorkspace`), without creating it. A BSP workspace adds the tiles an arrival tries, in arrangement's order:
 the split tile, that split turned, then each other tile in its fallback order (ADR 0004) both ways, each with the splits above
 it and the other sides' minimums. The companion fits the window's live minimum to them with the
 planner's own arithmetic (`shared/split_geometry.h`), so its tile and rectangle are MultiWM's. Prediction uses MultiWM's layout planner with the monitor's physical

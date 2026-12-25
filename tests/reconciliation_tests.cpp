@@ -775,6 +775,18 @@ static void ReportLimits(HWND window, SIZE minimum, SIZE maximum = {}) {
   }
 }
 
+// Which of `body`'s workspaces is the primary monitor's. Every connected
+// monitor has one.
+static uint32_t PrimaryWorkspaceIndex(const CompanionAbi::SnapshotBody& body) {
+  MONITORINFO info{sizeof(info)};
+  GetMonitorInfoW(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY), &info);
+  for (uint32_t i = 0; i < body.workspaceCount; ++i) {
+    if (EqualRect(&body.workspaces[i].monitorRect, &info.rcMonitor)) return i;
+  }
+  std::fprintf(stderr, "FAILED: the primary monitor's workspace isn't published\n");
+  std::exit(1);
+}
+
 class FloatingWindowFixture {
  public:
   explicit FloatingWindowFixture(CheckCounter& check)
@@ -1034,7 +1046,7 @@ static void RunPinnedWindowTests() {
   CompanionSnapshot::AppendWorkspaceHints(fixture.key.desktopId, snapshot.get());
   check(hint.treatment == CompanionAbi::WindowTreatment::Floating &&
             IsEqualGUID(hint.desktopId, GUID_NULL) && IsRectEmpty(&hint.monitorRect) &&
-            snapshot->workspaceCount == 1 && snapshot->restoreWindowCount == 0,
+            snapshot->restoreWindowCount == 0,
         "the companion sees a pin as floating with no desktop or restore slot");
   check(Reconcile::RefreshOverflowTrialMembers(fixture.key, monitor, suspended) && suspended.HasRecord(hwnd),
         "an overflow trial keeps the owner's suspended pin");
@@ -2360,8 +2372,8 @@ static void RunPauseWorkspaceTests() {
         "Automatic mode centers a new window while tiling is paused");
   auto snapshot = std::make_unique<CompanionAbi::SnapshotBody>();
   CompanionSnapshot::BuildBody(f.key.desktopId, snapshot.get());
-  check(snapshot->workspaceCount == 1 && snapshot->workspaces[0].floatingLayout &&
-            snapshot->workspaces[0].hasFloatingFrame && !snapshot->workspaces[0].hasTiledFrame,
+  const CompanionAbi::WorkspaceHint& pausedHint = snapshot->workspaces[PrimaryWorkspaceIndex(*snapshot)];
+  check(pausedHint.floatingLayout && pausedHint.hasFloatingFrame && !pausedHint.hasTiledFrame,
         "the companion gets a floating placement hint while tiling is paused");
   g_wm.managementMode = ManagementMode::Manual;
 
@@ -5337,7 +5349,7 @@ static void RunCommandReleaseTests() {
   f.Seed(TileLayout::Bsp);
   auto snapshot = std::make_unique<CompanionAbi::SnapshotBody>();
   CompanionSnapshot::BuildBody(f.key.desktopId, snapshot.get());
-  check(snapshot->workspaceCount == 1 && snapshot->workspaces[0].newWindowFloats &&
+  check(snapshot->workspaces[PrimaryWorkspaceIndex(*snapshot)].newWindowFloats &&
             !(snapshot->flags & CompanionAbi::kFlagOverflowCentersFloat),
         "the companion predicts no local float for a BSP count limit when overflow can create a desktop");
   for (const auto reason : {SpaceFloatReason::CountLimit, SpaceFloatReason::CannotFit}) {

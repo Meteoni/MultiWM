@@ -106,11 +106,18 @@ static TileLayout ResolveInitialWorkspaceLayout(
   return g_settings.defaultLayout;
 }
 
-static Workspace MakeDefaultWorkspace(const DesktopMonitorKey& key) {
+// What `key`'s workspace is before anything creates it: empty, in the layout it
+// will start with. MakeDefaultWorkspace creates it.
+static Workspace UnusedWorkspace(const DesktopMonitorKey& key, int* matchedRuleIndex = nullptr) {
   Workspace workspace;
-  int matchedRuleIndex = 0;
-  workspace.SetLayout(ResolveInitialWorkspaceLayout(key, &matchedRuleIndex));
+  workspace.SetLayout(ResolveInitialWorkspaceLayout(key, matchedRuleIndex));
   workspace.SetMasterRatio(g_settings.masterPercent / 100.0);
+  return workspace;
+}
+
+static Workspace MakeDefaultWorkspace(const DesktopMonitorKey& key) {
+  int matchedRuleIndex = 0;
+  Workspace workspace = UnusedWorkspace(key, &matchedRuleIndex);
   if (matchedRuleIndex != 0) {
     Diagnostics::RecordEvent(
         L"workspace initial layout desktop=%08X monitorId=%ls rule=%d layout=%d",

@@ -1782,6 +1782,18 @@ static void RunOldWindowRuleFormatTests() {
   std::printf("Passed %d old window rule format checks.\n", checks);
 }
 
+// Which of `body`'s workspaces is the primary monitor's. Every connected
+// monitor has one.
+static uint32_t PrimaryWorkspaceIndex(const CompanionAbi::SnapshotBody& body) {
+  MONITORINFO info{sizeof(info)};
+  GetMonitorInfoW(MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY), &info);
+  for (uint32_t i = 0; i < body.workspaceCount; ++i) {
+    if (EqualRect(&body.workspaces[i].monitorRect, &info.rcMonitor)) return i;
+  }
+  std::fprintf(stderr, "FAILED: the primary monitor's workspace isn't published\n");
+  std::exit(1);
+}
+
 static void RunRestorePublicationTests() {
   auto body = std::make_unique<CompanionAbi::SnapshotBody>();
   const GUID desktop{0xAABBC001};
@@ -1818,10 +1830,11 @@ static void RunRestorePublicationTests() {
   };
   Platform::Monitors::WorkspaceMetrics metrics;
   check(Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics), "read the test monitor's metrics");
-  check(body->workspaceCount == 1 && body->restoreWindowCount == 2, "publish only the suspended members");
+  check(body->restoreWindowCount == 2, "publish only the suspended members");
   check(body->restoreWindows[0].hwnd == 0x4000 && body->restoreWindows[1].hwnd == 0x400C,
         "restore hints are published in a stable order");
-  check(body->restoreWindows[0].processId == 7 && body->restoreWindows[0].workspaceIndex == 0,
+  check(body->restoreWindows[0].processId == 7 &&
+            body->restoreWindows[0].workspaceIndex == PrimaryWorkspaceIndex(*body),
         "restore hints retain identity and workspace");
   // Restoring either window gives three columns. The first window returns to the
   // first column (at the work area's left edge), the last to the last column.
@@ -1912,9 +1925,10 @@ static void RunRestorePublicationTests() {
                                                          : AutomaticNewWindowPosition::LastSlot;
     auto bspHints = std::make_unique<CompanionAbi::SnapshotBody>();
     CompanionSnapshot::AppendWorkspaceHints(desktop, bspHints.get());
-    const auto& arrival = bspHints->workspaces[0];
+    const uint32_t index = PrimaryWorkspaceIndex(*bspHints);
+    const auto& arrival = bspHints->workspaces[index];
     const auto& restore = bspHints->restoreWindows[0];
-    check(bspHints->workspaceCount == 1 && bspHints->bspWorkspaces == 1 && !arrival.newWindowFloats &&
+    check(bspHints->bspWorkspaces == 1u << index && !arrival.newWindowFloats &&
               arrival.hasTiledFrame && bspHints->restoreWindowCount == 1 && restore.hasFrame,
           "publish BSP arrival and restore frames");
     Workspace expected = bsp;
@@ -1937,11 +1951,91 @@ static void RunRestorePublicationTests() {
   g_workspaces.Save(key, bsp);
   auto bspFloat = std::make_unique<CompanionAbi::SnapshotBody>();
   CompanionSnapshot::AppendWorkspaceHints(desktop, bspFloat.get());
-  check(bspFloat->bspWorkspaces == 1 && !bspFloat->workspaces[0].hasTiledFrame &&
-            bspFloat->workspaces[0].newWindowFloats,
+  const uint32_t floatIndex = PrimaryWorkspaceIndex(*bspFloat);
+  check(bspFloat->bspWorkspaces == 1u << floatIndex && !bspFloat->workspaces[floatIndex].hasTiledFrame &&
+            bspFloat->workspaces[floatIndex].newWindowFloats,
         "a BSP split that cannot fit even a minimal window publishes an overflow");
   g_settings = SettingsState{};
   std::printf("Passed %d restore publication checks.\n", checks);
+}
+
+// A workspace nothing has created yet is published as its first window will
+// create it, so that window opens in its tile too. Publishing doesn't create it.
+static void RunUnusedWorkspacePublicationTests() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) { std::fprintf(stderr, "FAILED: %s\n", message); std::exit(1); }
+    ++checks;
+  };
+  const HMONITOR monitor = MonitorFromPoint(POINT{}, MONITOR_DEFAULTTOPRIMARY);
+  Platform::Monitors::WorkspaceMetrics metrics;
+  check(Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics), "read the test monitor's metrics");
+  g_settings = SettingsState{};
+  g_settings.automaticWindowLimit = 0;
+  auto publish = [](const GUID& desktop) {
+    auto body = std::make_unique<CompanionAbi::SnapshotBody>();
+    CompanionSnapshot::AppendWorkspaceHints(desktop, body.get());
+    return body;
+  };
+
+  GUID desktop{0xAABBC300};
+  auto expectPublishedAsCreated = [&](TileLayout layout) {
+    ++desktop.Data1;
+    DesktopMonitorKey key{};
+    check(DesktopMonitorKey::FromHMonitor(desktop, monitor, &key) && !g_workspaces.Contains(key),
+          "start from an unused workspace");
+    const uint64_t revision = g_workspaces.Revision();
+    const auto unused = publish(desktop);
+    check(unused->workspaceCount == static_cast<uint32_t>(GetSystemMetrics(SM_CMONITORS)),
+          "every connected monitor's workspace is published");
+    check(!g_workspaces.Contains(key) && g_workspaces.Revision() == revision, "publishing doesn't create it");
+
+    // What its first window really gets.
+    Workspace first = Reconcile::MakeDefaultWorkspace(key);
+    check(first.Layout() == layout, "it starts in the expected layout");
+    const uint32_t index = PrimaryWorkspaceIndex(*unused);
+    const CompanionAbi::WorkspaceHint& hint = unused->workspaces[index];
+    check((hint.floatingLayout != 0) == (layout == TileLayout::Floating) && hint.hasFloatingFrame &&
+              !hint.newWindowFloats && ((unused->bspWorkspaces >> index) & 1) == (layout == TileLayout::Bsp ? 1 : 0),
+          "an unused workspace is published in the layout it starts in");
+    if (layout == TileLayout::Floating) {
+      check(!hint.hasTiledFrame, "one that starts in the Floating layout has no tile");
+    } else {
+      WindowRecord record;
+      record.hwnd = reinterpret_cast<HWND>(0x6000);
+      record.pid = 7;
+      std::vector<RECT> rects;
+      check(first.AdmitTiled(record) &&
+                Layout::BuildWorkspaceLayoutPlan(first, metrics.workArea, metrics.gap, &rects) ==
+                    Layout::LayoutPlanStatus::Success &&
+                hint.hasTiledFrame && EqualRect(&hint.tiledFrame, &rects[0]),
+            "its tile is the one the first window gets");
+    }
+
+    // Once created, and still empty, it publishes the same bytes.
+    g_workspaces.Save(key, Reconcile::MakeDefaultWorkspace(key));
+    const auto created = publish(desktop);
+    check(std::memcmp(unused.get(), created.get(), sizeof(*unused)) == 0, "creating it changes nothing published");
+  };
+  for (int layout = 0; layout < static_cast<int>(TileLayout::COUNT); ++layout) {
+    g_settings.defaultLayout = static_cast<TileLayout>(layout);
+    expectPublishedAsCreated(g_settings.defaultLayout);
+  }
+
+  // An initialization rule decides its layout. The workspace is rebuilt at each
+  // publication, so that isn't an event for the diagnostic report.
+  g_settings.defaultLayout = TileLayout::Dwindle;
+  WorkspaceInitializationRule primary;
+  primary.monitor = RuleMonitor::Primary;
+  primary.layout = TileLayout::Floating;
+  primary.settingsIndex = 1;
+  g_settings.workspaceInitializationRules = {primary};
+  Diagnostics::g_runtime.significantEvents.clear();
+  publish(GUID{0xAABBC3FF});
+  check(Diagnostics::g_runtime.significantEvents.empty(), "publishing an unused workspace records no event");
+  expectPublishedAsCreated(TileLayout::Floating);
+  g_settings = SettingsState{};
+  std::printf("Passed %d unused workspace publication checks.\n", checks);
 }
 
 // Restores of windows on desktops other than the current one: each gets the
@@ -2001,8 +2095,8 @@ static void RunInactiveRestorePublicationTests() {
   g_workspaces.Save(keyOf(bsp), fill(TileLayout::Bsp, 0x8100, 3, 1));
   g_workspaces.Save(keyOf(tiledOnly), fill(TileLayout::Columns, 0x8200, 2, 0));
   const auto body = publish(current);
-  check(body->workspaceCount == 1 && body->restoreWindowCount == 3 && body->restoreWindows[0].hwnd == 0x9004 &&
-            body->restoreWindows[0].workspaceIndex == 0,
+  check(body->restoreWindowCount == 3 && body->restoreWindows[0].hwnd == 0x9004 &&
+            body->restoreWindows[0].workspaceIndex == PrimaryWorkspaceIndex(*body),
         "the current desktop's restores are published first");
   check(body->inactiveWorkspaceCount == 2, "only an inactive workspace with a window to restore is published");
   struct Expected { GUID desktop; uintptr_t hwnd; bool bsp; };
@@ -2018,7 +2112,8 @@ static void RunInactiveRestorePublicationTests() {
           "and names the workspace it returns to");
     const auto own = publish(expected.desktop);
     const auto* ownEntry = entryOf(*own, expected.hwnd);
-    check(ownEntry && ownEntry->workspaceIndex == 0 && EqualRect(&ownEntry->frame, &entry->frame),
+    check(ownEntry && ownEntry->workspaceIndex == PrimaryWorkspaceIndex(*own) &&
+              EqualRect(&ownEntry->frame, &entry->frame),
           "its frame is the one published with its own desktop current");
   }
   check(std::memcmp(&body->inactiveWorkspaces[0].desktopId, &body->inactiveWorkspaces[1].desktopId, sizeof(GUID)) < 0,
@@ -2161,7 +2256,7 @@ static void RunFloatingPublicationTests() {
 
   auto body = publish(floatingDesktop);
   const auto* restoreEntry = entryOf(*body, restored);
-  check(body->workspaces[0].floatingLayout && restoreEntry && restoreEntry->hasFrame &&
+  check(body->workspaces[PrimaryWorkspaceIndex(*body)].floatingLayout && restoreEntry && restoreEntry->hasFrame &&
             restoreEntry->frameKind == RestoreFrameKind::Floating && EqualRect(&restoreEntry->frame, &remembered),
         "a Floating-layout restore publishes its remembered frame");
   const auto* unknownEntry = entryOf(*body, unknownLimits);
@@ -2248,10 +2343,11 @@ static void RunFloatingPublicationTests() {
   admit(masterStack, reinterpret_cast<HWND>(0x5024));
   g_workspaces.Save(keyOf(masterDesktop), masterStack);
   auto masterBody = publish(masterDesktop);
-  check(!masterBody->workspaces[0].hasMasterFrame, "no master frame without a Make master rule");
+  check(!masterBody->workspaces[PrimaryWorkspaceIndex(*masterBody)].hasMasterFrame,
+        "no master frame without a Make master rule");
   g_settings.windowRules = {rule(WindowRuleTreatment::MakeMaster)};
   masterBody = publish(masterDesktop);
-  const auto& masterHint = masterBody->workspaces[0];
+  const auto& masterHint = masterBody->workspaces[PrimaryWorkspaceIndex(*masterBody)];
   check(masterHint.hasMasterFrame && masterHint.hasTiledFrame && masterHint.masterFrame.left == workArea.left &&
             masterHint.masterFrame.top == workArea.top && masterHint.masterFrame.bottom == workArea.bottom &&
             masterHint.tiledFrame.left >= masterHint.masterFrame.right,
@@ -3507,6 +3603,7 @@ int main() {
   RunWindowRuleSettingsTests();
   RunOldWindowRuleFormatTests();  // Old rule format: remove in 1.19.
   RunRestorePublicationTests();
+  RunUnusedWorkspacePublicationTests();
   RunInactiveRestorePublicationTests();
   RunFloatingPublicationTests();
   RunTrackedWindowPublicationTests();

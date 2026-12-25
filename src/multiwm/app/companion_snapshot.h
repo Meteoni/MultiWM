@@ -302,7 +302,11 @@ static void AppendRestoreHints(const Workspace& workspace, uint32_t workspaceInd
   }
 }
 
-// Adds one entry per current monitor that has a workspace on `desktop`.
+// Adds one entry per current monitor, for its workspace on `desktop`. One nothing
+// has created yet is published as its first window will create it, but isn't
+// created here. Its layout can depend on the desktop's name and number: renaming
+// or reordering desktops doesn't publish again, so until the next rebuild that
+// first window can open in the old layout's place, and MultiWM then moves it.
 // Paused workspaces use the same placement hints as the Floating layout.
 static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody* body) {
   std::vector<HMONITOR> monitors;
@@ -320,10 +324,10 @@ static void AppendWorkspaceHints(const GUID& desktop, CompanionAbi::SnapshotBody
     MONITORINFO monitorInfo{sizeof(monitorInfo)};
     Platform::Monitors::WorkspaceMetrics metrics;
     if (!DesktopMonitorKey::FromHMonitor(desktop, monitor, &key) ||
-        !g_workspaces.Load(key, &workspace) ||
         !GetMonitorInfoW(monitor, &monitorInfo) || !Platform::Monitors::GetWorkspaceMetrics(monitor, &metrics)) {
       continue;
     }
+    if (!g_workspaces.Load(key, &workspace)) workspace = Reconcile::UnusedWorkspace(key);
 
     // Same count as enforcement, so a hint is never given for a window that
     // the limit will release. Free when no limit is configured.
