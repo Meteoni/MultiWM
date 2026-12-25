@@ -257,7 +257,7 @@ static SIZE GetRestoredGhostSize(HWND hwnd) {
 // ERROR_ACCESS_DENIED, even elevated, while messages still get through
 // (measured on 26100). Only the ghost moves itself, when the user drags it.
 
-// An animation mod (iOS App Animations) cloaks a window while it animates the
+// An animation mod (Compositor Window Animations) cloaks a window while it animates the
 // window in, and marks it with this property: for layout the window is
 // already shown, so it is tiled at once and the animation, which follows the
 // window's frame, ends in its slot. The value is GetTickCount() when the mark
