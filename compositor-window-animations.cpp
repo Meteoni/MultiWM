@@ -414,6 +414,28 @@ static void WaitForContentRelease(HWND h) {
   }
 }
 
+// When the window in front goes away, Windows focuses the next one behind it
+// but skips cloaked windows, and so one that is only cloaked for its animation.
+// Focuses that one before `h` goes, and returns true; any other choice is left
+// to Windows. A window with an owner is left alone too: its owner is next.
+static bool FocusAnimatingNext(HWND h) {
+  if (GetForegroundWindow() != h || GetWindow(h, GW_OWNER)) return false;
+  for (HWND next = GetWindow(h, GW_HWNDNEXT); next; next = GetWindow(next, GW_HWNDNEXT)) {
+    // The windows Windows skips, and those that go away with `h`.
+    if (!IsWindowVisible(next) || IsIconic(next) || !IsWindowEnabled(next) ||
+        (GetWindowLongW(next, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
+        GetAncestor(next, GA_ROOTOWNER) == h) {
+      continue;
+    }
+    const DWORD cloaked = GetCloakedFlags(next);
+    if (!cloaked) return false;
+    if (cloaked == DWM_CLOAKED_APP && GetPropW(next, kAnimationCloakProperty)) {
+      return SetForegroundWindow(next);
+    }
+  }
+  return false;
+}
+
 // `cloak` is the window's when the close took it over from an open or a move.
 template <typename F>
 static auto RunClose(HWND h, int kind, const Settings& s, Cloak cloak, F&& callOriginal)
@@ -443,6 +465,8 @@ static auto RunClose(HWND h, int kind, const Settings& s, Cloak cloak, F&& callO
   if (!covered) GiveBackWindow(h, cloak);
 
   t_bypass = true;
+  // A plain minimize would have Windows choose again, a moment later.
+  if (FocusAnimatingNext(h) && kind == kMinimize) ShowWindow(h, SW_SHOWMINNOACTIVE);
   auto result = callOriginal();
   t_bypass = false;
 
