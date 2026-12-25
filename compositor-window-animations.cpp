@@ -49,6 +49,13 @@ in place or into and out of the taskbar. Animations never jump: closing a window
 restoring one that is still minimizing, continues from wherever the animation
 is, and a spring keeps its speed.
 
+When another app moves or resizes a window, such as a tiling window manager
+laying out its tiles, the window glides to its new place on the same spring
+(Hyprland's windowsMove, niri's window-movement), and a window that moves
+again on the way turns towards its new place without stopping. The app is
+resized once, at the start; its picture is stretched on the way. A window
+another app drags, as AltSnap's Alt+drag does, follows the pointer as it is.
+
 ## Never slower than without it
 
 The real window is revealed the moment the app has drawn it: a slow app shows
@@ -80,7 +87,11 @@ Windows 11 only.
   tray when minimized then does so for these requests too.
 - With **MultiWM**, opening and restored windows are tiled while they animate,
   so the animation ends in the window's tile and the other windows make room
-  at the same time. With **MultiWM Companion** too, it starts there.
+  at the same time. With **MultiWM Companion** too, it starts there. The
+  other windows glide to their new tiles. Each window MultiWM moves is placed
+  about a frame later than without the mod, while it is covered.
+- Moves are only animated where the mod runs in both apps, and not into or
+  out of elevated apps from apps that are not.
 */
 // ==/WindhawkModReadme==
 
@@ -106,6 +117,12 @@ Windows 11 only.
   $options:
   - inPlace: In place - shrink and grow where the window is, like a close and an open
   - taskbar: Taskbar - shrink into the taskbar and grow back out of it
+- windowMoves: true
+  $name: Animate window moves
+  $description: >-
+    When another app moves or resizes a window, such as a tiling window
+    manager (MultiWM) laying out its tiles, the window glides to its new
+    place.
 - hideAsClose: true
   $name: Animate hidden windows
   $description: Play the close animation when an app hides its window instead of closing it (apps that close to the tray).
@@ -136,9 +153,10 @@ Windows 11 only.
   - easeOutQuad: Ease out (quad)
   - almostLinear: Almost linear
   - linear: Linear
+  - niriSpring: Spring (niri's window movement; critically damped, no overshoot)
 - openDuration: 410
   $name: "Custom: open duration (ms)"
-  $description: Not used by the spring.
+  $description: Not used by the springs.
 - fadeInDuration: 173
   $name: "Custom: fade in (ms)"
   $description: 0 fades in with the motion, as niri does.
@@ -154,14 +172,29 @@ Windows 11 only.
   - easeOutQuad: Ease out (quad)
   - almostLinear: Almost linear
   - linear: Linear
+  - niriSpring: Spring (niri's window movement; critically damped, no overshoot)
 - closeDuration: 149
   $name: "Custom: close duration (ms)"
-  $description: Not used by the spring.
+  $description: Not used by the springs.
 - fadeOutDuration: 146
   $name: "Custom: fade out (ms)"
   $description: >-
     0 fades out with the motion, as niri does. The app's thread waits until
     the window has faded before it really closes.
+- moveCurve: spring
+  $name: "Custom: move curve"
+  $options:
+  - spring: Spring (Hyprland's default; takes as long as it takes)
+  - easeOutQuint: Ease out (quint)
+  - easeOutExpo: Ease out (expo)
+  - easeOutCubic: Ease out (cubic)
+  - easeOutQuad: Ease out (quad)
+  - almostLinear: Almost linear
+  - linear: Linear
+  - niriSpring: Spring (niri's window movement; critically damped, no overshoot)
+- moveDuration: 479
+  $name: "Custom: move duration (ms)"
+  $description: Not used by the springs.
 */
 // ==/WindhawkModSettings==
 
@@ -199,34 +232,40 @@ static void LoadSettings() {
   PCWSTR minimizeStyle = Wh_GetStringSetting(L"minimizeStyle");
   s.viaTaskbar = wcscmp(minimizeStyle, L"taskbar") == 0;
   Wh_FreeStringSetting(minimizeStyle);
+  s.moves = Wh_GetIntSetting(L"windowMoves") != 0;
   s.hideAsClose = Wh_GetIntSetting(L"hideAsClose") != 0;
   s.dialogs = Wh_GetIntSetting(L"animateDialogs") != 0;
   s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 30000);
   s.cornerRadius = ClampInt(Wh_GetIntSetting(L"cornerRadius"), 0, 64);
   PCWSTR preset = Wh_GetStringSetting(L"preset");
   if (wcscmp(preset, L"niri") == 0) {
-    // niri's window-open and window-close defaults.
+    // niri's window-open, window-close and window-movement defaults.
     s.in = {0.5, kEaseOutExpo, 150, 0};
     s.out = {0.8, kEaseOutQuad, 150, 0};
+    s.move = {1.0, kNiriSpring, 0, 0};
   } else if (wcscmp(preset, L"custom") == 0) {
     s.in = CustomMotion(L"openScale", L"openCurve", kSpring, L"openDuration", L"fadeInDuration");
     s.out = CustomMotion(L"closeScale", L"closeCurve", kLinear, L"closeDuration", L"fadeOutDuration");
+    s.move = {1.0, CurveSetting(L"moveCurve", kSpring), ClampInt(Wh_GetIntSetting(L"moveDuration"), 0, 3000), 0};
   } else {
     // Hyprland's defaults: windowsIn (spring "easy", popin 87%), windowsOut
-    // (speed 1.49, linear, popin 87%), fadeIn (1.73) and fadeOut (1.46).
+    // (speed 1.49, linear, popin 87%), fadeIn (1.73), fadeOut (1.46) and
+    // windowsMove (spring "easy"; as a bezier, the windows leaf's speed 4.79,
+    // the Custom move duration's default).
     s.in = {0.87, kSpring, 0, 173};
     s.out = {0.87, kLinear, 149, 146};
+    s.move = {1.0, kSpring, 0, 0};
   }
   Wh_FreeStringSetting(preset);
   // A spring has no duration; what needs one uses its settling time.
-  for (Motion* m : {&s.in, &s.out}) {
-    if (m->curve == kSpring) m->ms = SpringSettleMs();
+  for (Motion* m : {&s.in, &s.out, &s.move}) {
+    if (IsSpring(m->curve)) m->ms = SpringSettleMs(m->curve);
   }
 
   AcquireSRWLockExclusive(&g_settingsLock);
   g_settings = s;
   ReleaseSRWLockExclusive(&g_settingsLock);
-  g_anyEnabled.store(s.open || s.close, std::memory_order_relaxed);
+  g_anyEnabled.store(s.open || s.close || s.moves, std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +293,12 @@ static const wchar_t* const kExcludedClasses[] = {
     kOverlayClass,
 };
 
+// A caption, or a sizing border with minimize or maximize: an app's window.
+static bool HasAppFrame(LONG style) {
+  return (style & WS_CAPTION) == WS_CAPTION ||
+         ((style & WS_THICKFRAME) && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)));
+}
+
 static bool IsCandidate(HWND h, const Settings& s, bool forOpen) {
   DWORD pid = 0;
   if (!GetWindowThreadProcessId(h, &pid) || pid != g_pid) return false;
@@ -261,10 +306,7 @@ static bool IsCandidate(HWND h, const Settings& s, bool forOpen) {
   if (style & WS_CHILD) return false;
   const LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
   if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return false;
-  const bool caption = (style & WS_CAPTION) == WS_CAPTION;
-  const bool framed =
-      (style & WS_THICKFRAME) && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX));
-  if (!caption && !framed) return false;
+  if (!HasAppFrame(style)) return false;
   if (!s.dialogs) {
     HWND owner = GetWindow(h, GW_OWNER);
     if (owner && IsWindowVisible(owner)) return false;
@@ -299,7 +341,7 @@ static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
   Slot* a = ClaimSlot(h, kind, s);
   if (!a) return nullptr;
   // Marked before the cloak, so a window manager reacting to the cloak or the
-  // show already sees the mark. RestoreTargetCloak clears it.
+  // show already sees the mark. GiveBackWindow clears it.
   MarkAnimationCloak(h);
   if (GetCloakedFlags(h) & DWM_CLOAKED_APP) {
     // Chromium and friends cloak their window until the first frame; their
@@ -314,22 +356,14 @@ static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
   return a;
 }
 
-static void AbortOpen(Slot* a) {
-  HWND h = a->target;
-  a->key.store(nullptr);
-  RestoreTargetCloak(a);
-  if (IsWindow(h)) SetTransitionsDisabled(h, false);
-  a->refs.store(1);
-  UnrefSlot(a);
-}
-
-static bool CommitOpen(Slot* a) {
-  if (!g_unloading.load() && EnsureAnimThread()) {
+// Hands the window to the animation thread, or back if it was not shown.
+static void EndOpen(Slot* a, bool shown) {
+  if (shown && !g_unloading.load() && EnsureAnimThread()) {
     PublishSlot(a);
-    return true;
+    return;
   }
-  AbortOpen(a);
-  return false;
+  HandBack(a);
+  UnrefSlot(a);
 }
 
 // ---------------------------------------------------------------------------
@@ -337,38 +371,11 @@ static bool CommitOpen(Slot* a) {
 // its image has faded out, then let it really go away.
 // ---------------------------------------------------------------------------
 
-struct OtherWindowSearch {
-  HWND closing;
-  bool found;
-};
-
-static BOOL CALLBACK FindOtherAppWindow(HWND w, LPARAM lp) {
-  auto* s = (OtherWindowSearch*)lp;
-  if (w == s->closing) return TRUE;
-  DWORD pid = 0;
-  GetWindowThreadProcessId(w, &pid);
-  if (pid != g_pid || !IsWindowVisible(w)) return TRUE;
-  if (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
-  if (GetWindow(w, GW_OWNER) == s->closing) return TRUE;  // goes away with it
-  if (GetCloakedFlags(w)) return TRUE;
-  s->found = true;
-  return FALSE;
-}
-
-// Whether the window being closed is the last one the process shows, in which
-// case the process is about to exit.
-static bool IsLastAppWindow(HWND h) {
-  OtherWindowSearch s = {h, false};
-  EnumWindows(FindOtherAppWindow, (LPARAM)&s);
-  return !s.found;
-}
-
 // Waits for the overlay while still answering messages other threads send to
 // this one (posted messages stay queued). Other apps' broadcasts and DWM never
 // wait on a closing window, and nothing runs that the app did not already
 // allow by making cross-thread calls.
-static void WaitAnsweringSent(HANDLE ev, DWORD timeoutMs) {
-  const ULONGLONG end = GetTickCount64() + timeoutMs;
+static void WaitAnsweringSent(HANDLE ev, ULONGLONG end) {
   for (;;) {
     const ULONGLONG now = GetTickCount64();
     if (now >= end) return;
@@ -380,16 +387,22 @@ static void WaitAnsweringSent(HANDLE ev, DWORD timeoutMs) {
 }
 
 // A window must not die while the overlay shows its live content (see
-// Slot::showingContent). Waits up to budgetMs for the content to fade out,
-// then has it dropped at once.
-static void WaitForContentGone(Slot* a, DWORD budgetMs) {
-  if (!a->showingContent.load() || !a->contentEvent) return;
-  if (budgetMs) WaitAnsweringSent(a->contentEvent, budgetMs);
+// Slot::showingContent). Waits until `deadline` (a tick count) for the content
+// to fade out, then has it dropped at once.
+static void WaitForContentGone(Slot* a, ULONGLONG deadline) {
+  if (!a->showingContent.load()) return;
+  WaitAnsweringSent(a->contentEvent, deadline);
   if (!a->showingContent.load()) return;
   Wh_Log(L"%s: window going away, its content dropped", KindName(a->kind));
   a->dropContent.store(true);
   Wake();
-  WaitAnsweringSent(a->contentEvent, 100);
+  WaitAnsweringSent(a->contentEvent, GetTickCount64() + 100);
+}
+
+// How long a window is held at most: until its image has faded, plus the
+// overlay's setup.
+static ULONGLONG HoldDeadline(const Settings& s) {
+  return GetTickCount64() + 300 + FadeOutMs(s);
 }
 
 // A minimized window can still be on screen in an animation: a minimize lets
@@ -409,104 +422,72 @@ static void WaitForContentRelease(HWND h) {
     } while (!a.refs.compare_exchange_weak(r, r + 1));
     if (r <= 0) continue;
     if (a.state.load() == kActive && a.target == h) {
-      WaitForContentGone(&a, IsOpenKind(a.kind) ? 0 : 300 + (DWORD)FadeOutMs(a.s));
+      WaitForContentGone(&a, HoldsCloak(a.kind) ? 0 : HoldDeadline(a.s));
     }
     UnrefSlot(&a);
   }
 }
 
-// The cloak of a window that is still opening, taken over by a close.
-struct TakenCloak {
-  bool taken = false;
-  bool cloakedByUs = false;
-  int appCloak = -1;
-};
-
-// Ends a cloak this hook holds and the close couldn't use, the way the open
-// would have: as the app wants it.
-static void GiveBackCloak(HWND h, const TakenCloak& t) {
-  if (t.cloakedByUs || t.appCloak != -1) SetCloak(h, t.appCloak == 1);
-  ClearAnimationCloak(h);
-}
-
+// `cloak` is the window's when the close took it over from an open or a move.
 template <typename F>
-static auto RunClose(HWND h, int kind, const Settings& s, const TakenCloak& taken,
-                     F&& callOriginal) -> decltype(callOriginal()) {
+static auto RunClose(HWND h, int kind, const Settings& s, Cloak cloak, F&& callOriginal)
+    -> decltype(callOriginal()) {
   // During process shutdown other threads may already be gone; never wait.
   Slot* a = nullptr;
   if (!(g_shutdownInProgress && g_shutdownInProgress())) a = ClaimSlot(h, kind, s);
   bool covered = false;
-  int appCloak = taken.appCloak;
-  if (a && a->gateEvent && EnsureAnimThread()) {
-    if (taken.taken) {
-      a->cloakedByUs.store(taken.cloakedByUs);
-      a->appCloak.store(taken.appCloak);
-    }
-    // Apps often hide their last window just before exiting, so a hide is
-    // treated like a close there.
-    a->holdToEnd = (kind == kClose || kind == kHide) && IsLastAppWindow(h);
+  if (a && EnsureAnimThread()) {
+    a->cloakedByUs.store(cloak.ours);
+    a->appCloak.store(cloak.app);
     SetTransitionsDisabled(h, true);
-    // How long the window is held at most: until its image has faded (the
-    // animation ends there), plus the overlay's setup.
-    const DWORD budget = 300 + (DWORD)FadeOutMs(s);
-    HANDLE ev = a->gateEvent;
-    a->refs.fetch_add(1);  // keeps the slot ours until the gate has been read
+    const ULONGLONG deadline = HoldDeadline(s);
+    a->refs.fetch_add(1);  // keeps the slot ours until the end of this block
     PublishSlot(a);
-    WaitAnsweringSent(ev, budget);
+    WaitAnsweringSent(a->gateEvent, deadline);
+    // Without an overlay by now, the window goes natively.
     int g = kGateWaiting;
-    if (a->gate.compare_exchange_strong(g, kGateAbandoned)) {
-      covered = false;  // the overlay never showed up; animate natively
-    } else {
-      covered = g == kGateCovered || g == kGateProceed;
-    }
-    // Out of time before the content faded: the window dies or hides next.
-    if (covered && kind != kMinimize) WaitForContentGone(a, 0);
-    appCloak = a->appCloak.load();
+    covered = !a->gate.compare_exchange_strong(g, kGateAbandoned) && g == kGateCovered;
+    // A minimized window can still be shown (see CoverClosing).
+    if (covered && kind != kMinimize) WaitForContentGone(a, deadline);
+    cloak = CloakOf(a);
     UnrefSlot(a);
   } else if (a) {
     UnrefSlot(a);
   }
-  if (!covered) {
-    SetTransitionsDisabled(h, false);
-    if (taken.taken) GiveBackCloak(h, {true, true, appCloak});
-  }
+  if (!covered) GiveBackWindow(h, cloak);
 
   t_bypass = true;
   auto result = callOriginal();
   t_bypass = false;
 
-  if (covered && kind != kClose && IsWindow(h)) {
-    // Hidden or minimized now, so lifting the cloak shows nothing.
-    SetCloak(h, appCloak == 1);
-    ClearAnimationCloak(h);
-    SetTransitionsDisabled(h, false);
-  }
+  // Destroyed, hidden or minimized now, so lifting the cloak shows nothing
+  // (or shows the window again, if the app's call failed).
+  if (covered) GiveBackWindow(h, cloak);
   return result;
 }
 
 template <typename F>
 static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
     -> decltype(callOriginal()) {
-  TakenCloak taken;
+  Cloak cloak;
+  bool taken = false;
   if (Slot* opening = FindSlot(h)) {
-    // Only a close, hide or minimize of a window that is still opening
-    // continues its animation; anything else on an animating window passes.
-    if (IsOpenKind(kind) || !IsOpenKind(opening->kind)) return callOriginal();
+    // Only a close, hide or minimize of a window that is still opening or
+    // moving continues its animation; anything else on an animating window
+    // passes.
+    if (IsOpenKind(kind) || !HoldsCloak(opening->kind)) return callOriginal();
     HWND expected = h;
     if (!opening->key.compare_exchange_strong(expected, nullptr)) return callOriginal();
-    taken = {true, opening->cloakedByUs.exchange(false), opening->appCloak.load()};
-    opening->superseded.store(true);
+    cloak = CloakOf(opening);
+    taken = true;
     Wake();
   }
   // A window taken over is cloaked by this mod, which the open check allows.
-  if (!IsCandidate(h, s, IsOpenKind(kind) || taken.taken)) {
-    if (taken.taken) {
-      GiveBackCloak(h, taken);
-      SetTransitionsDisabled(h, false);
-    }
+  if (!IsCandidate(h, s, IsOpenKind(kind) || taken)) {
+    if (taken) GiveBackWindow(h, cloak);
     return callOriginal();
   }
-  if (!IsOpenKind(kind)) return RunClose(h, kind, s, taken, callOriginal);
+  if (!IsOpenKind(kind)) return RunClose(h, kind, s, cloak, callOriginal);
 
   // The window is cloaked before it is shown, and handed to the animation
   // thread only after the app's ShowWindow has returned: overlay work while
@@ -517,12 +498,68 @@ static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
   g_showsInProgress.fetch_add(1);
   auto result = callOriginal();
   g_showsInProgress.fetch_sub(1);
-  if (IsWindowVisible(h) && !IsIconic(h)) {
-    CommitOpen(a);
-  } else {
-    AbortOpen(a);
-  }
+  EndOpen(a, IsWindowVisible(h) && !IsIconic(h));
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Move: another process (a tiling window manager) is about to move or resize
+// some of this process's windows and says so first (kPrepareMoveMsg,
+// AnnounceMove). The overlay takes a window's place, then the window is
+// cloaked: DWM applies the two in that order, so the move happens out of
+// sight, and the overlay glides to the new frame. Runs on the animation thread.
+// ---------------------------------------------------------------------------
+
+// Puts the overlay over `h`, which is not cloaked yet. Null if the window is
+// not one to animate, or already animates.
+static Slot* StartMove(HWND h, const Settings& s) {
+  if (!IsWindow(h) || FindSlot(h)) return nullptr;
+  if (!IsWindowVisible(h) || IsIconic(h) || IsZoomed(h) || !IsCandidate(h, s, false)) return nullptr;
+  Slot* a = ClaimSlot(h, kMove, s);
+  if (!a) return nullptr;
+  MarkAnimationCloak(h);  // so MultiWM keeps laying the window out
+  a->state.store(kActive);
+  if (StartSlot(a)) return a;
+  FinishSlot(a);
+  return nullptr;
+}
+
+// Covers `h` and every other window announced so far, with one wait for DWM.
+// The others are read from the queue here because a request, which is sent,
+// arrives before the announcements posted ahead of it. It is waiting, so on a
+// busy PC, where each overlay takes long, those not reached in time stay queued
+// for the next call.
+static void CoverForMove(HWND animator, HWND h) {
+  const Settings s = GetSettings();
+  if (!s.moves || g_unloading.load()) return;
+  Slot* started[kMaxSlots];
+  int count = 0;
+  const long long t0 = QpcNow();
+  if (Slot* a = StartMove(h, s)) started[count++] = a;
+  MSG msg;
+  while (QpcToMs(QpcNow() - t0) < 40.0 &&
+         PeekMessageW(&msg, animator, kPrepareMoveMsg, kPrepareMoveMsg, PM_REMOVE)) {
+    if (Slot* a = StartMove((HWND)msg.wParam, s)) started[count++] = a;
+  }
+  if (!count) return;
+  g_dcomp->WaitForCommitCompletion();
+  for (int i = 0; i < count; i++) {
+    Slot* a = started[i];
+    if (!SetCloak(a->target, true)) {
+      FinishSlot(a);  // the window would show twice
+      continue;
+    }
+    a->cloakedByUs.store(true);
+    SetTransitionsDisabled(a->target, true);
+  }
+  Wake();
+}
+
+// Whether `h` can move out of sight: covered for a move, or opening. Either
+// animation follows the window's frame.
+static bool IsCovered(HWND h) {
+  Slot* a = FindSlot(h);
+  return a && HoldsCloak(a->kind);
 }
 
 static bool HooksActive() {
@@ -535,6 +572,8 @@ static bool IsRestoreCmd(int cmd) {
          cmd == SW_SHOWNOACTIVATE || cmd == SW_SHOWDEFAULT;
 }
 
+// The animation a ShowWindow command plays, or -1. The other ways to show,
+// hide, minimize and restore are translated to these commands.
 static int ClassifyShowCmd(HWND h, int cmd, const Settings& s) {
   const bool visible = IsWindowVisible(h) != FALSE;
   switch (cmd) {
@@ -573,11 +612,6 @@ BOOL WINAPI ShowWindow_Hook(HWND h, int cmd) {
 // Windows 7 Window Animations Restorer mod does). Only where the mod runs in
 // that process: elsewhere the app would get the changed request for nothing.
 static bool g_inExplorer = false;
-static HANDLE g_presenceEvent = nullptr;  // tells Explorer the mod runs here
-
-static void PresenceName(wchar_t (&name)[96], DWORD pid) {
-  swprintf_s(name, L"Local\\compositor-window-animations-%lu", pid);
-}
 
 static bool ForwardToOwner(HWND h, int cmd) {
   const bool minimize = cmd == SW_MINIMIZE;
@@ -590,11 +624,7 @@ static bool ForwardToOwner(HWND h, int cmd) {
   const LONG style = GetWindowLongW(h, GWL_STYLE);
   if ((style & (WS_CHILD | WS_CAPTION | WS_MINIMIZEBOX)) != (WS_CAPTION | WS_MINIMIZEBOX)) return false;
   if (!IsWindowVisible(h) || IsHungAppWindow(h)) return false;
-  wchar_t name[96];
-  PresenceName(name, pid);
-  HANDLE presence = OpenEventW(SYNCHRONIZE, FALSE, name);
-  if (!presence) return false;
-  CloseHandle(presence);
+  if (!FindAnimator(pid)) return false;
   // Fails for windows of elevated processes, which then get the original.
   if (!PostMessageW(h, WM_SYSCOMMAND, minimize ? SC_MINIMIZE : SC_RESTORE, 0)) return false;
   Wh_Log(L"%s of another process's window forwarded to it", minimize ? L"minimize" : L"restore");
@@ -622,22 +652,114 @@ BOOL WINAPI SetWindowPlacement_Hook(HWND h, const WINDOWPLACEMENT* wp) {
   return Animated(h, kind, s, [&] { return SetWindowPlacement_Original(h, wp); });
 }
 
+// The window this process is dragging. Tools that drag other apps' windows
+// (AltSnap's Alt+drag) post them WM_ENTERSIZEMOVE first and WM_EXITSIZEMOVE
+// after, as Windows' own move loop sends them; MultiWM's companion counts a
+// drag by the same two messages. Seen here, where they are posted, because
+// the window may read the first one only after the drag's first move.
+static std::atomic<HWND> g_dragged{nullptr};
+
+static void NoteSizeMove(HWND h, UINT msg) {
+  if (msg == WM_ENTERSIZEMOVE) {
+    g_dragged.store(h);
+  } else if (msg == WM_EXITSIZEMOVE) {
+    HWND expected = h;
+    g_dragged.compare_exchange_strong(expected, nullptr);
+  }
+}
+
+using PostMessageW_t = decltype(&PostMessageW);
+static PostMessageW_t PostMessageW_Original = PostMessageW;
+static BOOL WINAPI PostMessageW_Hook(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
+  NoteSizeMove(h, msg);
+  return PostMessageW_Original(h, msg, wParam, lParam);
+}
+
+using PostMessageA_t = decltype(&PostMessageA);
+static PostMessageA_t PostMessageA_Original = PostMessageA;
+static BOOL WINAPI PostMessageA_Hook(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
+  NoteSizeMove(h, msg);
+  return PostMessageA_Original(h, msg, wParam, lParam);
+}
+
+// Asks another process's animation thread to cover its window `h`, and waits
+// until it has, 100 ms at most.
+static bool RequestCover(HWND animator, HWND h) {
+  const ULONGLONG end = GetTickCount64() + 100;
+  HANDLE pause = nullptr;
+  DWORD_PTR answer = kMovePreparing;
+  while (answer == kMovePreparing) {
+    const ULONGLONG now = GetTickCount64();
+    if (now >= end || !SendMessageTimeoutW(animator, kMoveRequestMsg, (WPARAM)h, 0,
+                                           SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, (UINT)(end - now),
+                                           &answer)) {
+      answer = kMoveUncovered;
+    } else if (answer == kMovePreparing) {
+      // Asking again at once would keep that thread answering instead of
+      // preparing. Sleep's shortest pause is up to 16 ms, this timer's is not.
+      if (!pause) {
+        pause = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_ALL_ACCESS);
+      }
+      LARGE_INTEGER due;
+      due.QuadPart = -5000;  // 0.5 ms
+      if (pause && SetWaitableTimer(pause, &due, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(pause, 20);
+      } else {
+        Sleep(1);
+      }
+    }
+  }
+  if (pause) CloseHandle(pause);
+  return answer == kMoveCovered;
+}
+
+// A move or resize of another process's window, about to be made from this
+// one (MultiWM places tiles this way): has the copy of the mod in that process
+// cover the window first (CoverForMove). Where that copy is missing, stuck or
+// elevated, the window just moves. A dragged window follows the pointer as it
+// is.
+static void AnnounceMove(HWND h, int x, int y, int cx, int cy, UINT flags) {
+  if ((flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE)) return;
+  if (h == g_dragged.load()) return;
+  DWORD pid = 0;
+  if (!GetWindowThreadProcessId(h, &pid) || pid == g_pid) return;
+  if (!GetSettings().moves) return;
+  if ((GetWindowLongW(h, GWL_STYLE) & WS_CHILD) || !IsWindowVisible(h) || IsIconic(h) ||
+      IsZoomed(h)) {
+    return;
+  }
+  RECT r;
+  if (!GetWindowRect(h, &r)) return;
+  const bool moves = !(flags & SWP_NOMOVE) && (x != r.left || y != r.top);
+  const bool sizes = !(flags & SWP_NOSIZE) && (cx != r.right - r.left || cy != r.bottom - r.top);
+  if (!moves && !sizes) return;
+  // Already covered, most often because it was prepared (kPrepareMoveMsg): seen
+  // from here, which saves waiting for the other process to say so.
+  if (GetPropW(h, kAnimationCloakProperty) && GetCloakedFlags(h) == DWM_CLOAKED_APP) return;
+  Wh_Log(L"TEMP announce: %ld,%ld %ldx%ld -> %d,%d %dx%d flags %x", r.left, r.top, r.right - r.left, r.bottom - r.top, x, y, cx, cy, flags);
+  HWND animator = FindAnimator(pid);
+  if (!animator) return;
+  const long long t0 = QpcNow();
+  const bool covered = RequestCover(animator, h);
+  Wh_Log(L"move of another process's window: %s in %.2f ms", covered ? L"covered" : L"not covered",
+         QpcToMs(QpcNow() - t0));
+}
+
 using SetWindowPos_t = decltype(&SetWindowPos);
 static SetWindowPos_t SetWindowPos_Original = SetWindowPos;
 
 BOOL WINAPI SetWindowPos_Hook(HWND h, HWND after, int x, int y, int cx, int cy,
                               UINT flags) {
-  if (!(flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) || !HooksActive()) {
+  if (!HooksActive()) return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
+  if (!(flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))) {
+    AnnounceMove(h, x, y, cx, cy, flags);
     return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
   }
   const Settings s = GetSettings();
-  const bool visible = IsWindowVisible(h) != FALSE;
-  int kind = -1;
-  if ((flags & SWP_SHOWWINDOW) && !visible && s.open) {
-    kind = kOpen;
-  } else if ((flags & SWP_HIDEWINDOW) && visible && s.close && s.hideAsClose && !IsIconic(h)) {
-    kind = kHide;
-  }
+  const bool hide =
+      (flags & SWP_HIDEWINDOW) && (!(flags & SWP_SHOWWINDOW) || IsWindowVisible(h));
+  const int kind = ClassifyShowCmd(h, hide ? SW_HIDE : SW_SHOWNA, s);
   if (kind < 0) return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
   return Animated(h, kind, s,
                   [&] { return SetWindowPos_Original(h, after, x, y, cx, cy, flags); });
@@ -650,21 +772,17 @@ static void OnCreatedVisible(HWND h) {
   const Settings s = GetSettings();
   if (!s.open || !IsWindowVisible(h) || IsIconic(h) || FindSlot(h)) return;
   if (!IsCandidate(h, s, true)) return;
-  if (Slot* a = BeginOpen(h, kOpen, s)) CommitOpen(a);
+  if (Slot* a = BeginOpen(h, kOpen, s)) EndOpen(a, true);
 }
 
 // The animation thread is started (and warmed up) as soon as the process
 // creates its first app-like window, which is normally well before it is
-// shown. Processes that never create one never get the thread.
+// shown. Processes that never create one never get the thread; every process
+// with one has it, whichever animations are on, to answer other processes
+// (see FindAnimator).
 static void OnCreated(HWND h, DWORD style, DWORD exStyle) {
-  if (style & WS_CHILD) return;
-  if (style & WS_VISIBLE) {
-    OnCreatedVisible(h);
-    return;
-  }
-  if (g_animThread || (exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return;
-  if ((style & WS_CAPTION) == WS_CAPTION ||
-      ((style & WS_THICKFRAME) && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)))) {
+  if (style & WS_VISIBLE) OnCreatedVisible(h);
+  if (!(exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && HasAppFrame((LONG)style)) {
     EnsureAnimThread();
   }
 }
@@ -716,16 +834,14 @@ BOOL WINAPI DestroyWindow_Hook(HWND h) {
 template <typename F>
 static LRESULT OnSysCommand(HWND h, WPARAM wParam, F&& callOriginal) {
   const UINT cmd = (UINT)(wParam & 0xFFF0);
-  if ((cmd != SC_MINIMIZE && cmd != SC_RESTORE) || !HooksActive()) return callOriginal();
+  const bool minimize = cmd == SC_MINIMIZE;
+  // SC_RESTORE also un-maximizes, which is not animated.
+  if (!minimize && !(cmd == SC_RESTORE && IsIconic(h))) return callOriginal();
+  if (!HooksActive()) return callOriginal();
   const Settings s = GetSettings();
-  if (!s.minimizeRestore) return callOriginal();
-  if (cmd == SC_MINIMIZE && s.close && IsWindowVisible(h) && !IsIconic(h)) {
-    return Animated(h, kMinimize, s, callOriginal);
-  }
-  if (cmd == SC_RESTORE && s.open && IsIconic(h)) {
-    return Animated(h, kRestore, s, callOriginal);
-  }
-  return callOriginal();
+  const int kind = ClassifyShowCmd(h, minimize ? SW_MINIMIZE : SW_RESTORE, s);
+  if (kind < 0) return callOriginal();
+  return Animated(h, kind, s, callOriginal);
 }
 
 using DefWindowProcW_t = decltype(&DefWindowProcW);
@@ -822,9 +938,6 @@ BOOL Wh_ModInit() {
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   const wchar_t* exeName = wcsrchr(exe, L'\\');
   g_inExplorer = _wcsicmp(exeName ? exeName + 1 : exe, L"explorer.exe") == 0;
-  wchar_t presence[96];
-  PresenceName(presence, g_pid);
-  g_presenceEvent = CreateEventW(nullptr, TRUE, FALSE, presence);
 
   WindhawkUtils::SetFunctionHook(ShowWindow, ShowWindow_Hook, &ShowWindow_Original);
   if (g_inExplorer) {
@@ -833,6 +946,8 @@ BOOL Wh_ModInit() {
   WindhawkUtils::SetFunctionHook(SetWindowPlacement, SetWindowPlacement_Hook,
                                  &SetWindowPlacement_Original);
   WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Original);
+  WindhawkUtils::SetFunctionHook(PostMessageW, PostMessageW_Hook, &PostMessageW_Original);
+  WindhawkUtils::SetFunctionHook(PostMessageA, PostMessageA_Hook, &PostMessageA_Original);
   WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,
                                  &CreateWindowExW_Original);
   WindhawkUtils::SetFunctionHook(CreateWindowExA, CreateWindowExA_Hook,
@@ -848,46 +963,50 @@ BOOL Wh_ModInit() {
   return TRUE;
 }
 
+static BOOL CALLBACK FindShownAppWindow(HWND w, LPARAM lp) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(w, &pid);
+  if (pid != g_pid || !IsWindowVisible(w)) return TRUE;
+  if ((GetWindowLongW(w, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return TRUE;
+  *(bool*)lp = true;
+  return FALSE;
+}
+
+// A process that already shows a window when the mod loads, or when its
+// animations are turned on (OnCreated is not called while they are all off),
+// gets its animation thread now, so it can answer other processes before it
+// next creates a window.
+void Wh_ModAfterInit() {
+  if (g_animThread) return;
+  bool found = false;
+  EnumWindows(FindShownAppWindow, (LPARAM)&found);
+  if (found) EnsureAnimThread();
+}
+
 void Wh_ModSettingsChanged() {
   LoadSettings();
+  Wh_ModAfterInit();
 }
 
 void Wh_ModBeforeUninit() {
   g_unloading.store(true);
-  if (g_wakeEvent) SetEvent(g_wakeEvent);
-  if (g_vsyncRun) SetEvent(g_vsyncRun);
+  Wake();
 }
 
 void Wh_ModUninit() {
   g_unloading.store(true);
-  if (g_animThread) {
-    if (g_wakeEvent) SetEvent(g_wakeEvent);
-    WaitForSingleObject(g_animThread, INFINITE);
-    CloseHandle(g_animThread);
-    g_animThread = nullptr;
-  }
-  if (g_vsyncThread) {
-    SetEvent(g_vsyncRun);
-    WaitForSingleObject(g_vsyncThread, INFINITE);
-    CloseHandle(g_vsyncThread);
-    g_vsyncThread = nullptr;
-  }
-  // Anything claimed but never picked up by the thread: give the window back
-  // and release any hook that is still waiting.
+  Wake();
+  if (g_animThread) WaitForSingleObject(g_animThread, INFINITE);
+  CloseHandleAndClear(g_animThread);
+  CloseHandleAndClear(g_wakeEvent);
   for (Slot& a : g_slots) {
     if (a.state.load() != kFree) {
-      if (IsOpenKind(a.kind)) {
-        RestoreTargetCloak(&a);
-        if (IsWindow(a.target)) SetTransitionsDisabled(a.target, false);
-      } else {
-        OpenGate(&a, kGateFailed);
-      }
+      // Claimed but never picked up by the thread: give the window back and
+      // release any hook that is still waiting, on events that must live on.
+      LetGo(&a);
+      continue;
     }
+    CloseHandleAndClear(a.gateEvent);
+    CloseHandleAndClear(a.contentEvent);
   }
-  if (g_overlayClassRegistered) {
-    UnregisterClassW(kOverlayClass, g_module);
-    g_overlayClassRegistered = false;
-  }
-  if (g_presenceEvent) CloseHandle(g_presenceEvent);
-  g_presenceEvent = nullptr;
 }

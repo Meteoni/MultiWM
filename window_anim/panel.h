@@ -23,7 +23,6 @@ __CRT_UUID_DECL(IDCompositionVisual, 0x4d93059d, 0x097b, 0x4651, 0x9a, 0x60, 0xf
 #endif
 
 static const wchar_t kOverlayClass[] = L"WhCompositorWindowAnimationsOverlay";
-static bool g_overlayClassRegistered = false;
 
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                        LPARAM lParam) {
@@ -44,16 +43,6 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     }
   }
   return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-static bool RegisterOverlayClass() {
-  if (g_overlayClassRegistered) return true;
-  WNDCLASSEXW wc = {sizeof(wc)};
-  wc.lpfnWndProc = OverlayWndProc;
-  wc.hInstance = g_module;
-  wc.lpszClassName = kOverlayClass;
-  g_overlayClassRegistered = RegisterClassExW(&wc) != 0;
-  return g_overlayClassRegistered;
 }
 
 // ---------------------------------------------------------------------------
@@ -137,12 +126,14 @@ static void FreeLayer(Layer& l) {
 }
 
 // Shows `src` (a rectangle of window `from`) in the layer, at its own size at
-// the layer's origin; the layer's transform places and scales it.
-static bool SetLayerThumb(HWND host, Layer& l, HWND from, RECT src) {
+// the layer's origin; the layer's transform places and scales it. With `fit`,
+// the whole source instead, stretched by DWM to src's size on every frame,
+// whatever size the source has: the frame a window is resized included.
+static bool SetLayerThumb(HWND host, Layer& l, HWND from, RECT src, bool fit = false) {
   ClearLayerThumb(l);
   DWM_THUMBNAIL_PROPERTIES p = {};
-  p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE |
-              DWM_TNP_SOURCECLIENTAREAONLY;
+  p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE |
+              DWM_TNP_SOURCECLIENTAREAONLY | (fit ? 0 : DWM_TNP_RECTSOURCE);
   p.rcSource = src;
   p.rcDestination = {0, 0, src.right - src.left, src.bottom - src.top};
   p.opacity = 255;
@@ -189,7 +180,8 @@ struct Overlay {
   Layer contentLayer;
 };
 
-static const int kMaxOverlays = 4;
+// Enough for the tiles one app has in a layout. Made when first needed.
+static const int kMaxOverlays = 8;
 static Overlay g_overlays[kMaxOverlays];
 
 static void FreeComposition(Overlay* o) {

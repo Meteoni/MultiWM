@@ -43,8 +43,10 @@ struct Settings {
   bool viaTaskbar = false;  // minimize into the taskbar and restore out of it
   bool hideAsClose = true;
   bool dialogs = false;
+  bool moves = true;  // moves and resizes made from another process
   Motion in;   // open and restore
   Motion out;  // close, hide and minimize
+  Motion move; // scale and fade unused
   int maxWaitMs = 5000;
   int cornerRadius = 8;
 };
@@ -95,8 +97,8 @@ static void SetTransitionsDisabled(HWND hwnd, bool disabled) {
   g_origDwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &v, sizeof(v));
 }
 
-// Tells window managers that the cloak on an opening or restoring window is
-// only this animation's, so they lay the window out as shown rather than
+// Tells window managers that the cloak on an opening, restoring or moving
+// window is only this animation's, so they lay the window out as shown rather than
 // waiting for it to appear: MultiWM tiles it at once, and the animation, which
 // follows the window's frame, ends in its tile. The value is the tick count
 // when the mark was set, never 0; MultiWM ignores a mark older than 10 seconds.

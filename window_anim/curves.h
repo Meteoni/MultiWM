@@ -44,15 +44,17 @@ struct Bezier {
   }
 };
 
-// Order matches the curve options in the settings.
-enum Curve { kSpring, kEaseOutQuint, kEaseOutExpo, kEaseOutCubic, kEaseOutQuad, kAlmostLinear, kLinear };
+// Order matches the curve options in the settings. kNiriSpring is niri's
+// window-movement spring.
+enum Curve { kSpring, kEaseOutQuint, kEaseOutExpo, kEaseOutCubic, kEaseOutQuad, kAlmostLinear, kLinear, kNiriSpring };
 static const wchar_t* const kCurveNames[] = {
     L"spring", L"easeOutQuint", L"easeOutExpo", L"easeOutCubic", L"easeOutQuad", L"almostLinear", L"linear",
+    L"niriSpring",
 };
-static_assert(sizeof(kCurveNames) / sizeof(kCurveNames[0]) == kLinear + 1, "every curve has a name");
+static_assert(sizeof(kCurveNames) / sizeof(kCurveNames[0]) == kNiriSpring + 1, "every curve has a name");
 
 static int CurveIndex(PCWSTR name, int fallback) {
-  for (int i = 0; i <= kLinear; i++) {
+  for (int i = 0; i <= kNiriSpring; i++) {
     if (wcscmp(name, kCurveNames[i]) == 0) return i;
   }
   return fallback;
@@ -75,18 +77,22 @@ static double Ease(int curve, double x) {
   return x;
 }
 
-// Hyprland's default spring ("easy"), advanced exactly as hyprutils does
-// (advanceSpring): value runs from 0 towards 1, velocity in units per second.
-static const double kSpringMass = 1.0;
-static const double kSpringStiffness = 238.1191;
-static const double kSpringDamping = 24.21279333;
+static bool IsSpring(int curve) {
+  return curve == kSpring || curve == kNiriSpring;
+}
 
-static void AdvanceSpring(double* value, double* velocity, double dtS) {
+// Hyprland's default spring ("easy"), and niri's window-movement spring
+// (critically damped, stiffness 800), both unit mass. Advanced exactly as
+// hyprutils does (advanceSpring): value runs from 0 towards 1, velocity in
+// units per second.
+static void AdvanceSpring(int curve, double* value, double* velocity, double dtS) {
   if (dtS <= 0.0) return;
   const double x = *value - 1.0;
   const double v = *velocity;
-  const double w0 = std::sqrt(kSpringStiffness / kSpringMass);
-  const double g = kSpringDamping / (2.0 * kSpringMass);
+  const double stiffness = curve == kNiriSpring ? 800.0 : 238.1191;
+  const double damping = curve == kNiriSpring ? 2.0 * std::sqrt(800.0) : 24.21279333;
+  const double w0 = std::sqrt(stiffness);
+  const double g = damping / 2.0;
   if (g < w0) {
     const double wd = std::sqrt(w0 * w0 - g * g);
     const double e = std::exp(-g * dtS);
@@ -117,10 +123,10 @@ static void AdvanceSpring(double* value, double* velocity, double dtS) {
 // How long the spring takes from rest to within a fraction of a pixel of a
 // typical window's end, for what needs a duration: hold budgets and a late
 // start's catch-up.
-static int SpringSettleMs() {
+static int SpringSettleMs(int curve) {
   double value = 0.0, velocity = 0.0;
   for (int ms = 1; ms < 3000; ms++) {
-    AdvanceSpring(&value, &velocity, 0.001);
+    AdvanceSpring(curve, &value, &velocity, 0.001);
     if (std::fabs(1.0 - value) <= 0.002 && std::fabs(velocity) <= 0.2) return ms;
   }
   return 3000;

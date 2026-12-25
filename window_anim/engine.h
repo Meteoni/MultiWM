@@ -13,10 +13,17 @@
 // app window, so it is warm by the time that window is shown.
 // ---------------------------------------------------------------------------
 
-enum Kind { kOpen, kRestore, kClose, kHide, kMinimize };
+// kMove: a move or resize made from another process (a tiling window manager),
+// which the window makes under the overlay while that glides to the new frame.
+enum Kind { kOpen, kRestore, kClose, kHide, kMinimize, kMove };
 
 static bool IsOpenKind(int kind) {
   return kind == kOpen || kind == kRestore;
+}
+
+// Animations that keep the window cloaked until they hand it back.
+static bool HoldsCloak(int kind) {
+  return IsOpenKind(kind) || kind == kMove;
 }
 
 static const wchar_t* KindName(int kind) {
@@ -26,6 +33,7 @@ static const wchar_t* KindName(int kind) {
     case kClose: return L"close";
     case kHide: return L"hide";
     case kMinimize: return L"minimize";
+    case kMove: return L"move";
   }
   return L"?";
 }
@@ -33,10 +41,10 @@ static const wchar_t* KindName(int kind) {
 enum SlotState { kFree, kClaimed, kPending, kActive };
 // kWaitReady: an open starts when the window is drawn, as on Hyprland, where a
 // window animates in once it has its first frame.
-enum Phase { kWaitShown, kWaitReady, kCover, kAnimate, kHold, kHandoff };
-// Close handshake between the hook (which must not hide the window before the
-// overlay covers it) and the animation thread.
-enum Gate { kGateWaiting, kGateCovered, kGateProceed, kGateAbandoned, kGateFailed };
+enum Phase { kWaitShown, kWaitReady, kCover, kAnimate, kHandoff };
+// Whether the overlay covers a closing window, settled once: by the animation
+// thread (covered, failed) or by a hook that gave up waiting (abandoned).
+enum Gate { kGateWaiting, kGateCovered, kGateAbandoned, kGateFailed };
 enum Step { kStepDone, kStepAnimating, kStepHolding, kStepWaiting };
 
 static const int kMaxSlots = 16;
@@ -47,49 +55,16 @@ struct Look {
   double alpha;
 };
 
-struct Slot {
-  std::atomic<int> state{kFree};
-  // The animation thread holds one reference; a hook holds another while it
-  // may still touch the slot. The slot is free again when both let go.
-  std::atomic<int> refs{0};
-  // What the hooks look the slot up by. Cleared as soon as the animation no
-  // longer needs to intercept anything for the window.
-  std::atomic<HWND> key{nullptr};
+// Who cloaked a window: this mod, and what the app itself last asked for
+// meanwhile (-1 nothing, 0 uncloaked, 1 cloaked).
+struct Cloak {
+  bool ours = false;
+  int app = -1;
+};
 
-  // Written by the claiming hook before the slot is published.
-  HWND target = nullptr;
-  int kind = kOpen;
-  Settings s;
-  long long requestQpc = 0;
-
-  // Shared with the hooks.
-  std::atomic<bool> cancel{false};
-  std::atomic<bool> cloakedByUs{false};
-  std::atomic<int> appCloak{-1};  // the app's own cloak request: -1 none, 0, 1
-  std::atomic<bool> appUncloaked{false};
-  std::atomic<long long> lastPaint{0};
-  std::atomic<bool> paintDone{false};
-  std::atomic<int> gate{kGateWaiting};
-  HANDLE gateEvent = nullptr;
-  // Set by a hook that took this opening window over for a close: the close
-  // continues from where this animation is on screen (see FindDonor).
-  std::atomic<bool> superseded{false};
-  // A close of the process's last window holds the window for the whole
-  // animation: the process usually exits right after, taking the overlay
-  // (which lives in it) along.
-  bool holdToEnd = false;
-  // Whether the overlay shows the window's live content. A window must not be
-  // destroyed while it does: its composition thumbnail would turn into DWM's
-  // placeholder image. contentEvent is set once the content is off screen, and
-  // dropContent asks for that at once. releasePending: taken off, but DWM has
-  // yet to apply it; gateOnRelease: a close's gate opens once it has.
-  std::atomic<bool> showingContent{false};
-  std::atomic<bool> dropContent{false};
-  HANDLE contentEvent = nullptr;
-  bool releasePending = false;
-  bool gateOnRelease = false;
-
-  // Animation thread only.
+// An animation's own state, used by the animation thread alone. A claimed slot
+// starts with these defaults.
+struct Animation {
   int phase = kAnimate;
   Overlay* ov = nullptr;
   POINT hostOrg{};
@@ -102,6 +77,12 @@ struct Slot {
   double srcX = 0.0, srcY = 0.0, srcW = 1.0, srcH = 1.0;
   // The source size the content thumbnail was made for.
   SIZE contentSize{};
+  // A move's thumbnail source (see UpdateSourceScale): its shape and scale,
+  // measured before the move, and drawnW/H, the size in window px of the
+  // window as the app last drew it.
+  bool srcWindowShaped = false;
+  double srcSx = 1.0, srcSy = 1.0;
+  double drawnW = 0.0, drawnH = 0.0;
   double rWin = 0.0;
   // The motion runs from `from` to its target: an opening window's live frame
   // (so it follows the window if it moves), or a closing one's popin rect. A
@@ -119,12 +100,13 @@ struct Slot {
   double springP = 0.0, springV = 0.0;
   double springPx = 1.0;
   bool springDone = false;
-  // The width velocity (px/s) of the animation this one took over, which a
-  // spring continues with.
+  // Continues another animation, from its look and at its width velocity
+  // (px/s), which a spring keeps.
+  bool adopted = false;
   double adoptVelPx = 0.0;
   long long lastStepQpc = 0;
-  bool adopted = false;
-  long long supersededQpc = 0;
+  bool moved = false;  // a move's window has left where it was
+  long long takenOverQpc = 0;
   long long readyQpc = 0;
   int handoffFrames = 0;
   int coverFrames = 0;
@@ -134,6 +116,40 @@ struct Slot {
   long long shownQpc = 0;
   int frames = 0;
   double maxStepMs = 0.0;
+};
+
+struct Slot : Animation {
+  std::atomic<int> state{kFree};
+  // The animation thread holds one reference; a hook holds another while it
+  // may still touch the slot. The slot is free again when both let go.
+  std::atomic<int> refs{0};
+  // The window, for as long as this slot owns its cloak and transitions: the
+  // hooks look the slot up by it. Ownership is given up by clearing it, and
+  // whoever clears it (HandBack, or a close that takes the window over) gives
+  // the window back.
+  std::atomic<HWND> key{nullptr};
+
+  // Written by the claiming hook before the slot is published.
+  HWND target = nullptr;
+  int kind = kOpen;
+  Settings s;
+  long long requestQpc = 0;
+
+  // Shared with the hooks.
+  std::atomic<bool> cloakedByUs{false};  // see Cloak
+  std::atomic<int> appCloak{-1};
+  std::atomic<bool> appUncloaked{false};
+  std::atomic<long long> lastPaint{0};
+  std::atomic<bool> paintDone{false};
+  std::atomic<int> gate{kGateWaiting};
+  HANDLE gateEvent = nullptr;
+  // Whether the overlay shows the window's live content. A window must not be
+  // destroyed while it does: its composition thumbnail would turn into DWM's
+  // placeholder image. contentEvent is set once DWM has taken the content off
+  // screen, and dropContent asks for that at once.
+  std::atomic<bool> showingContent{false};
+  std::atomic<bool> dropContent{false};
+  HANDLE contentEvent = nullptr;
 };
 
 static Slot g_slots[kMaxSlots];
@@ -157,23 +173,19 @@ static Slot* ClaimSlot(HWND hwnd, int kind, const Settings& s) {
   for (Slot& a : g_slots) {
     int expected = kFree;
     if (!a.state.compare_exchange_strong(expected, kClaimed)) continue;
+    static_cast<Animation&>(a) = {};
     a.target = hwnd;
     a.kind = kind;
     a.s = s;
     a.requestQpc = QpcNow();
-    a.cancel.store(false);
     a.cloakedByUs.store(false);
     a.appCloak.store(-1);
     a.appUncloaked.store(false);
     a.lastPaint.store(0);
     a.paintDone.store(false);
     a.gate.store(kGateWaiting);
-    a.superseded.store(false);
-    a.holdToEnd = false;
     a.showingContent.store(false);
     a.dropContent.store(false);
-    a.releasePending = false;
-    a.gateOnRelease = false;
     a.refs.store(1);
     if (!a.gateEvent) a.gateEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (a.gateEvent) ResetEvent(a.gateEvent);
@@ -197,17 +209,33 @@ static void UnrefSlot(Slot* a) {
   if (a->refs.fetch_sub(1) == 1) ReleaseSlot(a);
 }
 
+static Cloak CloakOf(Slot* a) {
+  return {a->cloakedByUs.load(), a->appCloak.load()};
+}
+
 // Puts the window back the way the app wants it: visible unless the app asked
-// for its own cloak while we held ours. Every opening or restoring window's
-// cloak ends here, so the window manager mark (MarkAnimationCloak) goes too,
-// after the uncloak: a window the app keeps cloaked then reads as hidden.
-static void RestoreTargetCloak(Slot* a) {
-  HWND h = a->target;
-  if (!h || !IsWindow(h)) return;
-  const int app = a->appCloak.load();
-  if (a->cloakedByUs.load() || app != -1) SetCloak(h, app == 1);
-  a->cloakedByUs.store(false);
+// for its own cloak while we held ours. Every animated window ends here. The
+// window manager mark (MarkAnimationCloak) goes after the uncloak: a window
+// the app keeps cloaked then reads as hidden.
+static void GiveBackWindow(HWND h, const Cloak& c) {
+  if (!IsWindow(h)) return;
+  if (c.ours || c.app != -1) SetCloak(h, c.app == 1);
   ClearAnimationCloak(h);
+  SetTransitionsDisabled(h, false);
+}
+
+// Gives the window back if this slot still owns it.
+static bool HandBack(Slot* a) {
+  HWND expected = a->target;
+  if (!a->key.compare_exchange_strong(expected, nullptr)) return false;
+  GiveBackWindow(a->target, CloakOf(a));
+  return true;
+}
+
+// An opening or moving window that a close took over. This animation keeps
+// its look until the close continues from it (see FindDonor).
+static bool TakenOver(Slot* a) {
+  return HoldsCloak(a->kind) && a->phase != kHandoff && !a->key.load();
 }
 
 static DWORD WINAPI AnimThreadProc(void*);
@@ -332,9 +360,44 @@ static void UpdateSourceScale(Slot* a) {
     ReleaseContent(a);
     return;
   }
+  if (a->kind == kMove) {
+    // A thumbnail made for one source size shows a resized window's new size
+    // unscaled until it is remade, a frame after the resize. A move's has no
+    // source rectangle instead: DWM stretches the whole source over it on
+    // every frame, so the resize changes nothing here. The source's shape and
+    // scale are the window's own, measured once, before the move.
+    if (!a->contentSize.cx) {
+      const double frameErr = std::fabs(src.cx * fh - src.cy * fw);
+      const double windowErr = std::fabs(src.cx * wh - src.cy * ww);
+      a->srcWindowShaped = windowErr < frameErr;
+      a->srcSx = src.cx / (a->srcWindowShaped ? ww : fw);
+      a->srcSy = src.cy / (a->srcWindowShaped ? wh : fh);
+      if (!SetLayerThumb(a->ov->host, a->ov->contentLayer, a->target, {0, 0, src.cx, src.cy}, true)) {
+        Wh_Log(L"%s: no content, composition thumbnail failed", KindName(a->kind));
+        ReleaseContent(a);
+        return;
+      }
+      a->contentSize = src;
+    }
+    // The window as the app last drew it, in window px: it keeps its old size
+    // until the app draws again.
+    const double insW = a->insets.left + a->insets.right;
+    const double insH = a->insets.top + a->insets.bottom;
+    a->drawnW = src.cx / a->srcSx + (a->srcWindowShaped ? 0.0 : insW);
+    a->drawnH = src.cy / a->srcSy + (a->srcWindowShaped ? 0.0 : insH);
+    // The visible frame in the thumbnail's units: all of it, or the window
+    // without its invisible borders.
+    const double D = a->contentSize.cx, E = a->contentSize.cy;
+    a->srcX = a->srcWindowShaped ? a->insets.left * D / ww : 0.0;
+    a->srcY = a->srcWindowShaped ? a->insets.top * E / wh : 0.0;
+    a->srcW = a->srcWindowShaped ? fw * D / ww : D;
+    a->srcH = a->srcWindowShaped ? fh * E / wh : E;
+    return;
+  }
   const double frameErr = std::fabs(src.cx * fh - src.cy * fw);
   const double windowErr = std::fabs(src.cx * wh - src.cy * ww);
   const bool windowShaped = windowErr < frameErr;
+  Wh_Log(L"TEMP %s source %ldx%ld, window %.0fx%.0f, frame %.0fx%.0f", KindName(a->kind), src.cx, src.cy, ww, wh, fw, fh);
   const double sx = windowShaped ? src.cx / ww : src.cx / fw;
   const double sy = windowShaped ? src.cy / wh : src.cy / fh;
   // A composition thumbnail counts its source from the window rect, invisible
@@ -420,15 +483,20 @@ static void ApplyLook(Slot* a, const Look& k) {
   c->SetBottomRightRadiusX(rr);
   c->SetBottomRightRadiusY(rr);
 
-  // The content fills the rectangle; when the two differ in shape (an
-  // animation that took over another's), it is cropped to it.
+  // The content fills the rectangle. A move stretches it, as Hyprland and
+  // niri draw a window whose size is animating; otherwise, when the two differ
+  // in shape (an animation that took over another's), it is cropped to it.
   if (a->contentLive) {
     const double kx = w / a->srcW;
     const double ky = h / a->srcH;
-    const double kk = kx > ky ? kx : ky;
-    const double cx0 = a->srcX + (a->srcW - w / kk) / 2.0;
-    const double cy0 = a->srcY + (a->srcH - h / kk) / 2.0;
-    SetLayerTransform(o->contentLayer, kk, kk, L - cx0 * kk, T - cy0 * kk);
+    if (a->kind == kMove) {
+      SetLayerTransform(o->contentLayer, kx, ky, L - a->srcX * kx, T - a->srcY * ky);
+    } else {
+      const double kk = kx > ky ? kx : ky;
+      const double cx0 = a->srcX + (a->srcW - w / kk) / 2.0;
+      const double cy0 = a->srcY + (a->srcH - h / kk) / 2.0;
+      SetLayerTransform(o->contentLayer, kk, kk, L - cx0 * kk, T - cy0 * kk);
+    }
   }
   SetBlobAlpha(o, (int)std::lround(255.0 * Clamp01(k.alpha)));
   g_dcomp->Commit();
@@ -456,7 +524,7 @@ static Look LookAt(const RECT& r, double radius, double alpha) {
 }
 
 static const RECT& MotionTarget(Slot* a) {
-  return IsOpenKind(a->kind) ? a->frame : a->closeTarget;
+  return HoldsCloak(a->kind) ? a->frame : a->closeTarget;
 }
 
 static bool ViaTaskbar(Slot* a) {
@@ -464,33 +532,43 @@ static bool ViaTaskbar(Slot* a) {
 }
 
 // Where a fresh animation starts: an open or restore from the window at its
-// popin size (or the taskbar), invisible; a close, hide or minimize from the
-// window itself.
+// popin size (or the taskbar), invisible; a close, hide, minimize or move from
+// the window itself.
 static Look FreshStart(Slot* a) {
   if (!IsOpenKind(a->kind)) return LookAt(a->frame, a->rWin, 1.0);
   if (ViaTaskbar(a)) return LookAt(TaskbarRect(a), 0.0, 0.0);
   return LookAt(ScaleRect(a->frame, a->m.scale), a->rWin, 0.0);
 }
 
-static void BeginMotion(Slot* a) {
-  if (!a->adopted) a->from = FreshStart(a);
+// Starts the motion at `from`, at rest.
+static void StartMotion(Slot* a, const Look& from) {
+  a->from = from;
   const RECT& to = MotionTarget(a);
   a->clockMs = 0.0;
-  a->springP = 0.0;
+  a->springP = a->springV = 0.0;
   a->springDone = false;
   const double travel = std::fmax(std::fmax(std::fabs(a->from.l - to.left), std::fabs(a->from.t - to.top)),
                                   std::fmax(std::fabs(a->from.r - to.right), std::fabs(a->from.b - to.bottom)));
   a->springPx = travel > 1.0 ? travel : 1.0;
+}
+
+static void BeginMotion(Slot* a) {
+  if (!a->adopted) {
+    StartMotion(a, FreshStart(a));
+    return;
+  }
+  StartMotion(a, a->from);
   // A spring carries on at the speed of the animation it took over.
+  const RECT& to = MotionTarget(a);
   const double dw = (to.right - to.left) - (a->from.r - a->from.l);
-  a->springV = std::fabs(dw) >= 1.0 ? a->adoptVelPx / dw : 0.0;
+  if (std::fabs(dw) >= 1.0) a->springV = a->adoptVelPx / dw;
 }
 
 static void AdvanceMotion(Slot* a, double dtMs) {
   const double dt = dtMs * a->speed;
   a->clockMs += dt;
-  if (a->m.curve != kSpring || a->springDone) return;
-  AdvanceSpring(&a->springP, &a->springV, dt / 1000.0);
+  if (!IsSpring(a->m.curve) || a->springDone) return;
+  AdvanceSpring(a->m.curve, &a->springP, &a->springV, dt / 1000.0);
   // At rest within a quarter pixel, moving less than that per frame: the
   // overlay is where the window is, and the window can take over.
   if (std::fabs(1.0 - a->springP) * a->springPx <= 0.25 &&
@@ -502,12 +580,12 @@ static void AdvanceMotion(Slot* a, double dtMs) {
 }
 
 static double MotionProgress(Slot* a) {
-  if (a->m.curve == kSpring) return a->springP;
+  if (IsSpring(a->m.curve)) return a->springP;
   return a->m.ms > 0 ? Ease(a->m.curve, a->clockMs / a->m.ms) : 1.0;
 }
 
 static bool MotionDone(Slot* a) {
-  const bool moved = a->m.curve == kSpring ? a->springDone : a->clockMs >= a->m.ms;
+  const bool moved = IsSpring(a->m.curve) ? a->springDone : a->clockMs >= a->m.ms;
   return moved && (a->m.fadeMs <= 0 || a->clockMs >= a->m.fadeMs);
 }
 
@@ -520,18 +598,41 @@ static Look MotionLook(Slot* a, double radius, double alphaTo) {
           Lerp(a->from.radius, radius, p), Lerp(a->from.alpha, alphaTo, f)};
 }
 
+// How fast the motion's progress is changing, per second.
+static double ProgressRate(Slot* a) {
+  if (IsSpring(a->m.curve)) return a->springV * a->speed;  // 0 once done
+  if (a->m.ms <= 0 || a->clockMs >= a->m.ms) return 0.0;
+  const double x = a->clockMs / a->m.ms;
+  const double h = 0.001;
+  return (Ease(a->m.curve, x + h) - Ease(a->m.curve, x)) / h * 1000.0 / a->m.ms * a->speed;
+}
+
 // How fast the window's width is changing (px/s), for an animation that takes
 // this one over.
 static double WidthVelocity(Slot* a) {
   if (a->phase != kAnimate) return 0.0;
   const RECT& to = MotionTarget(a);
-  const double dw = (to.right - to.left) - (a->from.r - a->from.l);
-  if (a->m.curve == kSpring) return a->springDone ? 0.0 : a->springV * dw;
-  if (a->m.ms <= 0 || a->clockMs >= a->m.ms) return 0.0;
-  const double x = a->clockMs / a->m.ms;
-  const double h = 0.001;
-  const double de = Ease(a->m.curve, x + h) - Ease(a->m.curve, x);
-  return de / h * dw * 1000.0 / a->m.ms * a->speed;
+  return ProgressRate(a) * ((to.right - to.left) - (a->from.r - a->from.l));
+}
+
+// A move whose window got a new frame: the motion continues from where it is
+// on screen towards the new frame, at its current speed, as Hyprland and niri
+// retarget a window that moves again.
+static void Retarget(Slot* a, const RECT& oldTo) {
+  const double rate = ProgressRate(a);
+  const double oldD[4] = {oldTo.left - a->from.l, oldTo.top - a->from.t, oldTo.right - a->from.r,
+                          oldTo.bottom - a->from.b};
+  StartMotion(a, a->cur);
+  a->readyQpc = 0;  // at rest again only at the new frame
+  // The spring's new rate keeps the edge that travels farthest at its speed.
+  const RECT& to = a->frame;
+  const double d[4] = {to.left - a->from.l, to.top - a->from.t, to.right - a->from.r,
+                       to.bottom - a->from.b};
+  int e = 0;
+  for (int i = 1; i < 4; i++) {
+    if (std::fabs(d[i]) > std::fabs(d[e])) e = i;
+  }
+  if (IsSpring(a->m.curve) && std::fabs(d[e]) >= 1.0) a->springV = rate * oldD[e] / d[e];
 }
 
 // Whether the app has drawn its window. Signals, strongest first: the app
@@ -552,28 +653,43 @@ static bool IsReady(Slot* a, long long now) {
   return a->shownQpc && QpcToMs(now - a->shownQpc) >= 40.0;
 }
 
-// For a close: the content has faded, so the window may now really go away.
-// Wakes the hook that is holding it.
-static void OpenGate(Slot* a, int value) {
-  int g = a->gate.load();
-  while ((g == kGateWaiting || g == kGateCovered) &&
-         !a->gate.compare_exchange_weak(g, value)) {
+// The overlay shows a closing window's image: the window is cloaked under it,
+// and the hook goes on. False if the hook has given up waiting.
+static bool CoverClosing(Slot* a) {
+  int expected = kGateWaiting;
+  if (!a->gate.compare_exchange_strong(expected, kGateCovered)) return false;
+  if (SetCloak(a->target, true)) a->cloakedByUs.store(true);
+  a->phase = kAnimate;
+  // DWM keeps drawing a minimized window's last frame in its thumbnails (the
+  // taskbar's previews need it), so a minimize goes ahead now: the app is not
+  // held, and a restore can continue this animation. A hidden window keeps its
+  // frame only for some apps (File Explorer's turns into DWM's placeholder at
+  // once), so a hide waits, as a close does, until the content is gone.
+  if (a->kind == kMinimize) a->key.store(nullptr);
+  SetEvent(a->gateEvent);
+  return true;
+}
+
+// Ends the slot's hold on its window: an opening or moving one is given back,
+// a hook still waiting for a closing one to be covered goes on without.
+static void LetGo(Slot* a) {
+  if (HoldsCloak(a->kind)) {
+    HandBack(a);
+    return;
   }
-  if (a->gateEvent) SetEvent(a->gateEvent);
+  int expected = kGateWaiting;
+  a->gate.compare_exchange_strong(expected, kGateFailed);
+  SetEvent(a->gateEvent);
 }
 
 // Reports the content gone (see Slot::showingContent) once DWM has applied
 // its release. Called a frame after ReleaseContent, by when it has, so the
 // wait costs nothing; at once when the slot ends.
 static void SettleContentRelease(Slot* a) {
-  if (!a->releasePending) return;
-  a->releasePending = false;
-  if (g_dcomp) g_dcomp->WaitForCommitCompletion();
-  if (a->showingContent.exchange(false) && a->contentEvent) SetEvent(a->contentEvent);
-  if (a->gateOnRelease) {
-    a->gateOnRelease = false;
-    OpenGate(a, kGateProceed);
-  }
+  if (a->contentLive || !a->showingContent.load()) return;
+  g_dcomp->WaitForCommitCompletion();
+  a->showingContent.store(false);
+  SetEvent(a->contentEvent);
 }
 
 static void ReleaseContent(Slot* a) {
@@ -583,7 +699,6 @@ static void ReleaseContent(Slot* a) {
   }
   a->contentLive = false;
   a->contentSize = {};
-  a->releasePending = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -595,22 +710,11 @@ static void FinishSlot(Slot* a) {
   SettleContentRelease(a);
   ReleaseOverlay(a->ov);
   a->ov = nullptr;
-  if (IsOpenKind(a->kind)) {
-    // Never revealed (cancelled, failed or unloading): give the window back.
-    // A close that took the window over has already taken the key, and with
-    // it the cloak.
-    if (a->key.exchange(nullptr)) {
-      RestoreTargetCloak(a);
-      if (IsWindow(a->target)) SetTransitionsDisabled(a->target, false);
-    }
-  } else {
-    OpenGate(a, a->gate.load() == kGateCovered ? kGateProceed : kGateFailed);
-  }
+  LetGo(a);
   if (a->startQpc) {
     Wh_Log(L"%s done: %d frames, max step %.2f ms, total %.0f ms", KindName(a->kind),
            a->frames, a->maxStepMs, QpcToMs(QpcNow() - a->requestQpc));
   }
-  a->startQpc = 0;
   a->key.store(nullptr);
   // Parked until any hook still holding the slot lets go; never picked up again.
   a->state.store(kClaimed);
@@ -618,13 +722,13 @@ static void FinishSlot(Slot* a) {
 }
 
 // A running animation of the same window that this one continues from: a
-// close of a window that is still opening (the hook took it over), or an open
-// or restore of one that is still closing, hiding or minimizing.
+// close of a window that is still opening or moving (the hook took it over),
+// or an open or restore of one that is still closing, hiding or minimizing.
 static Slot* FindDonor(Slot* a) {
+  if (a->kind == kMove) return nullptr;
   for (Slot& b : g_slots) {
     if (&b == a || b.state.load() != kActive || b.target != a->target || !b.ov) continue;
-    if (IsOpenKind(a->kind) && !IsOpenKind(b.kind)) return &b;
-    if (!IsOpenKind(a->kind) && IsOpenKind(b.kind) && b.superseded.load()) return &b;
+    if (IsOpenKind(a->kind) ? !HoldsCloak(b.kind) : TakenOver(&b)) return &b;
   }
   return nullptr;
 }
@@ -652,21 +756,8 @@ static void Adopt(Slot* a, Slot* donor) {
 static bool StartSlot(Slot* a) {
   HWND h = a->target;
   const bool opening = IsOpenKind(a->kind);
-  a->phase = opening ? kWaitShown : kCover;
-  a->m = opening ? a->s.in : a->s.out;
-  a->speed = 1.0;
-  a->adoptVelPx = 0.0;
-  a->frames = 0;
-  a->maxStepMs = 0;
-  a->readyQpc = a->shownQpc = 0;
-  a->handoffFrames = a->coverFrames = 0;
-  a->hiddenSince = 0;
-  a->supersededQpc = 0;
-  a->winSize = {};
-  a->contentLive = false;
-  a->contentSize = {};
-  a->adopted = false;
-  a->ov = nullptr;
+  a->phase = opening ? kWaitShown : (a->kind == kMove ? kAnimate : kCover);
+  a->m = opening ? a->s.in : (a->kind == kMove ? a->s.move : a->s.out);
   a->startQpc = QpcNow();
   if (!IsWindow(h)) return false;
   if (!ReadFrame(a, true)) return false;
@@ -717,14 +808,25 @@ static bool StartSlot(Slot* a) {
     // and the window is only cloaked once that is on screen.
     ApplyLook(a, a->from);
   } else if (!opening) {
-    // Taken over from an opening window, which is already cloaked and covered.
-    int expected = kGateWaiting;
-    a->gate.compare_exchange_strong(expected, kGateCovered);
-    a->phase = kAnimate;
+    // Taken over from an opening window, which this overlay already covers.
+    if (!CoverClosing(a)) return false;
   }
   AnswerSentMessages();
-  SetWindowPos(a->ov->host, HWND_TOPMOST, 0, 0, 0, 0,
-               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  if (a->kind == kMove) {
+    // Right above the window, so it stays under the windows that are over it,
+    // and the hand-off changes nothing on screen.
+    HWND above = GetWindow(h, GW_HWNDPREV);
+    if (above == a->ov->host) above = GetWindow(above, GW_HWNDPREV);
+    const bool topmost = (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    if (!topmost) {
+      SetWindowPos(a->ov->host, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    SetWindowPos(a->ov->host, above ? above : HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  } else {
+    SetWindowPos(a->ov->host, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
   wchar_t cls[64] = L"";
   GetClassNameW(h, cls, 64);
   Wh_Log(L"%s start: setup %.2f ms, %ldx%ld, radius %.1f, dpi %u, class %s", KindName(a->kind),
@@ -733,19 +835,17 @@ static bool StartSlot(Slot* a) {
   return true;
 }
 
-static int StepOpen(Slot* a, long long now) {
+// Ends an open or a move: the real window is uncloaked under the overlay,
+// which shows exactly its image, and which StepSlot then takes away. A close
+// that takes the window over at this very moment has it instead.
+static int Reveal(Slot* a) {
+  if (!HandBack(a)) return kStepHolding;
+  a->phase = kHandoff;
+  return kStepAnimating;
+}
+
+static int StepOpen(Slot* a, long long now, double dtMs) {
   HWND h = a->target;
-  SettleContentRelease(a);
-  if (a->cancel.load() || a->dropContent.load() || !IsWindow(h)) return kStepDone;
-  const double dtMs = QpcToMs(now - a->lastStepQpc);
-  a->lastStepQpc = now;
-
-  // Taken over by a close: keep this look until the close continues from it.
-  if (a->superseded.load()) {
-    if (!a->supersededQpc) a->supersededQpc = now;
-    return QpcToMs(now - a->supersededQpc) > 250 ? kStepDone : kStepHolding;
-  }
-
   const bool shown = IsWindowVisible(h) && !IsIconic(h);
   const bool wasAnimating = a->phase == kAnimate;
 
@@ -755,7 +855,7 @@ static int StepOpen(Slot* a, long long now) {
       return kStepWaiting;
     }
     a->shownQpc = now;
-    ReadFrame(a, true);
+    { RECT b = a->frame; ReadFrame(a, true); Wh_Log(L"TEMP shown: frame at start %ld,%ld %ldx%ld, at shown %ld,%ld %ldx%ld", b.left, b.top, b.right - b.left, b.bottom - b.top, a->frame.left, a->frame.top, a->frame.right - a->frame.left, a->frame.bottom - a->frame.top); }
     a->phase = a->kind == kOpen && !a->adopted ? kWaitReady : kAnimate;
     BeginMotion(a);
   }
@@ -769,7 +869,10 @@ static int StepOpen(Slot* a, long long now) {
     return kStepHolding;
   }
   a->hiddenSince = 0;
-  ReadFrame(a, false);
+  { RECT b = a->frame; SIZE c = a->contentSize; ReadFrame(a, false);
+    if (!EqualRect(&b, &a->frame) || c.cx != a->contentSize.cx || c.cy != a->contentSize.cy) {
+      SIZE src = {}; g_queryThumbnailSourceSize(a->target, FALSE, &src);
+      Wh_Log(L"TEMP open t=%.0f phase %d p=%.2f: frame %ld,%ld %ldx%ld -> %ld,%ld %ldx%ld, src %ldx%ld", QpcToMs(now - a->requestQpc), a->phase, MotionProgress(a), b.left, b.top, b.right - b.left, b.bottom - b.top, a->frame.left, a->frame.top, a->frame.right - a->frame.left, a->frame.bottom - a->frame.top, src.cx, src.cy); } }
   if (!a->readyQpc && IsReady(a, now)) a->readyQpc = now;
 
   if (a->phase == kWaitReady) {
@@ -787,72 +890,28 @@ static int StepOpen(Slot* a, long long now) {
     AdvanceMotion(a, dtMs);
   }
 
-  const Look k = MotionLook(a, a->rWin, 1.0);
-  if (a->phase == kAnimate) {
-    if (!MotionDone(a)) {
-      ApplyLook(a, k);
-      return kStepAnimating;
-    }
-    a->phase = kHold;
-  }
-
-  if (a->phase == kHold) {
-    if (!a->readyQpc) {
-      ApplyLook(a, k);  // follows the window if the app moves it
-      return kStepHolding;
-    }
-    // Reveal the real window the moment it is ready. It sits under the
-    // overlay, which shows exactly its image, then the overlay goes away.
-    // A close that took the window over at this very moment has the key.
-    HWND expected = h;
-    if (!a->key.compare_exchange_strong(expected, nullptr)) return kStepHolding;
-    RestoreTargetCloak(a);
-    SetTransitionsDisabled(h, false);
-    a->phase = kHandoff;
-    Wh_Log(L"%s reveal: shown at %.0f ms, ready at %.0f ms, revealed at %.0f ms",
-           KindName(a->kind), QpcToMs(a->shownQpc - a->requestQpc),
-           QpcToMs(a->readyQpc - a->requestQpc), QpcToMs(now - a->requestQpc));
-  }
-
-  // Keep the overlay up for two compositions, so the real window is on screen
-  // underneath it before it goes.
-  if (a->handoffFrames < 2) {
-    a->handoffFrames++;
-    ApplyLook(a, k);
-    return kStepAnimating;
-  }
-  return kStepDone;
+  ApplyLook(a, MotionLook(a, a->rWin, 1.0));
+  if (!MotionDone(a)) return kStepAnimating;
+  if (!a->readyQpc) return kStepHolding;
+  Wh_Log(L"%s reveal: shown at %.0f ms, ready at %.0f ms, revealed at %.0f ms",
+         KindName(a->kind), QpcToMs(a->shownQpc - a->requestQpc),
+         QpcToMs(a->readyQpc - a->requestQpc), QpcToMs(now - a->requestQpc));
+  return Reveal(a);
 }
 
-static int StepClose(Slot* a, long long now) {
-  SettleContentRelease(a);
+static int StepClose(Slot* a, double dtMs) {
   // Asked to by a hook that cannot wait any longer, or destroyed by a path the
   // hooks do not hold: drop the content at once, which ends the animation.
   if (a->contentLive && (a->dropContent.load() || !IsWindow(a->target))) {
     Wh_Log(L"%s: content dropped (%s)", KindName(a->kind), a->dropContent.load() ? L"asked" : L"window gone");
     ReleaseContent(a);
   }
-  if (!a->contentLive) return a->releasePending ? kStepAnimating : kStepDone;
+  if (!a->contentLive) return a->showingContent.load() ? kStepAnimating : kStepDone;
   const bool wasAnimating = a->phase == kAnimate;
   if (a->phase == kCover) {
     if (++a->coverFrames < 2) return kStepAnimating;
-    int expected = kGateWaiting;
-    if (!a->gate.compare_exchange_strong(expected, kGateCovered)) return kStepDone;
-    if (IsWindow(a->target) && SetCloak(a->target, true)) a->cloakedByUs.store(true);
-    a->phase = kAnimate;
-    // DWM keeps drawing a minimized window's last frame in its thumbnails (the
-    // taskbar's previews need it), so a minimize may go ahead as soon as the
-    // overlay covers it: the app is not held, and a restore can continue this
-    // animation. A hidden window keeps its frame only for some apps (File
-    // Explorer's turns into DWM's placeholder at once), so a hide waits, as a
-    // close does, until the content has faded.
-    if (a->kind == kMinimize) {
-      a->key.store(nullptr);
-      OpenGate(a, kGateProceed);
-    }
+    if (!CoverClosing(a)) return kStepDone;
   }
-  const double dtMs = QpcToMs(now - a->lastStepQpc);
-  a->lastStepQpc = now;
   if (wasAnimating) AdvanceMotion(a, dtMs);
   const Look k = MotionLook(a, a->closeRadius, 0.0);
   ApplyLook(a, k);
@@ -860,9 +919,56 @@ static int StepClose(Slot* a, long long now) {
     // Faded out: the window may go once DWM has taken its image off screen.
     ReleaseContent(a);
     a->key.store(nullptr);
-    a->gateOnRelease = !a->holdToEnd;
   }
   return kStepAnimating;
+}
+
+static int StepMove(Slot* a, long long now, double dtMs) {
+  if (!IsWindowVisible(a->target) || IsIconic(a->target)) return kStepDone;
+  const RECT before = a->frame;
+  ReadFrame(a, false);
+  if (!EqualRect(&before, &a->frame)) {
+    Retarget(a, before);
+    a->moved = true;
+  } else {
+    AdvanceMotion(a, dtMs);
+  }
+  // A resized app hands DWM its new size when it next draws.
+  if (a->moved) UpdateSourceScale(a);
+  if (!a->contentLive) return kStepDone;
+  ApplyLook(a, MotionLook(a, a->rWin, 1.0));
+  // The window is moved right after it is covered; one that is not (the move
+  // was refused, or changed nothing) is given back as it is.
+  if (!a->moved) return QpcToMs(now - a->startQpc) > 250 ? Reveal(a) : kStepAnimating;
+  if (!MotionDone(a)) return kStepAnimating;
+  // At rest: handed back once the app has drawn its new size (the real window
+  // would show its old drawing unstretched), or after half a second.
+  if (!a->readyQpc) a->readyQpc = now;
+  const bool drawn = std::fabs(a->drawnW - a->winSize.cx) <= 2.0 &&
+                     std::fabs(a->drawnH - a->winSize.cy) <= 2.0;
+  if (!drawn && QpcToMs(now - a->readyQpc) < 500) return kStepHolding;
+  return Reveal(a);
+}
+
+static int StepSlot(Slot* a, long long now) {
+  SettleContentRelease(a);
+  const double dtMs = QpcToMs(now - a->lastStepQpc);
+  a->lastStepQpc = now;
+  if (!HoldsCloak(a->kind)) return StepClose(a, dtMs);
+
+  if (a->dropContent.load() || !IsWindow(a->target)) return kStepDone;
+  if (a->phase == kHandoff) {
+    // The overlay stays up for two compositions, so the real window is on
+    // screen underneath it before it goes.
+    if (++a->handoffFrames >= 2 || !ReadFrame(a, false)) return kStepDone;
+    ApplyLook(a, LookAt(a->frame, a->rWin, 1.0));
+    return kStepAnimating;
+  }
+  if (TakenOver(a)) {
+    if (!a->takenOverQpc) a->takenOverQpc = now;
+    return QpcToMs(now - a->takenOverQpc) > 250 ? kStepDone : kStepHolding;
+  }
+  return a->kind == kMove ? StepMove(a, now, dtMs) : StepOpen(a, now, dtMs);
 }
 
 static void PumpMessages() {
@@ -959,22 +1065,79 @@ static bool HasPendingSlot() {
 
 // Done once per process, after it creates its first app window: the first
 // window creation on a thread and the composition device are the expensive
-// parts of an animation and would otherwise delay its first frame. It waits for the app to settle first and steps aside whenever the
-// app is showing a window, so it never competes with the app's own startup.
-// If the app shows its window before this has run, that animation simply
-// sets things up itself.
+// parts of an animation and would otherwise delay its first frame. It waits
+// for the app to settle first and steps aside whenever the app is showing a
+// window, so it never competes with the app's own startup. If the app shows
+// its window before this has run, that animation simply sets things up itself.
 static void Prewarm() {
   const long long q0 = QpcNow();
   if (WaitForSingleObject(g_wakeEvent, 50) == WAIT_OBJECT_0) SetEvent(g_wakeEvent);
   if (g_unloading.load() || HasPendingSlot()) return;
   YieldToShows();
-  if (!RegisterOverlayClass()) return;
   Overlay* o = AcquireOverlay();
   if (!o) return;
   ReleaseOverlay(o);
   EnsureVsyncThread();
   Wh_Log(L"prewarm: %.2f ms", QpcToMs(QpcNow() - q0));
 }
+
+// The animation thread's message-only window. Other processes' copies of the
+// mod find it by its class and process (FindAnimator): it tells them that the
+// mod runs here, and they ask it (kMoveRequestMsg, wParam the window, sent) to
+// cover one of this process's windows before they move it.
+//
+// Covering waits for DWM, a frame or so. MultiWM therefore first posts
+// kPrepareMoveMsg (wParam the window) for every window a layout is about to
+// move, so that all apps cover theirs at the same time, each with one wait. It
+// is only a hint: the request that follows decides, and a window that is not
+// moved after all is soon given back (StepMove). MultiWM names the class and
+// the message in its platform/native_windows.h; keep the two the same.
+static const wchar_t kAnimatorClass[] = L"WhCompositorWindowAnimationsAnimator";
+static const UINT kMoveRequestMsg = WM_APP + 1;
+static const UINT kPrepareMoveMsg = WM_APP + 2;
+// The answers to a move request. Preparing: this thread is busy, ask again.
+enum MoveAnswer { kMoveUncovered, kMoveCovered, kMovePreparing };
+// Set while this thread steps or starts animations. A request can arrive then
+// (see AnswerSentMessages); its work must not nest.
+static bool g_inSlotWork = false;
+static void CoverForMove(HWND animator, HWND h);
+static bool IsCovered(HWND h);
+
+static LRESULT CALLBACK AnimatorWndProc(HWND w, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (msg == kMoveRequestMsg || msg == kPrepareMoveMsg) {
+    if (g_inSlotWork) return kMovePreparing;
+    g_inSlotWork = true;
+    CoverForMove(w, (HWND)wParam);
+    g_inSlotWork = false;
+    return IsCovered((HWND)wParam) ? kMoveCovered : kMoveUncovered;
+  }
+  return DefWindowProcW(w, msg, wParam, lParam);
+}
+
+static HWND FindAnimator(DWORD pid) {
+  HWND w = nullptr;
+  while ((w = FindWindowExW(HWND_MESSAGE, w, kAnimatorClass, nullptr))) {
+    DWORD owner = 0;
+    if (GetWindowThreadProcessId(w, &owner) && owner == pid) break;
+  }
+  return w;
+}
+
+static void RegisterWindowClass(PCWSTR name, WNDPROC proc) {
+  WNDCLASSEXW wc = {sizeof(wc)};
+  wc.lpfnWndProc = proc;
+  wc.hInstance = g_module;
+  wc.lpszClassName = name;
+  RegisterClassExW(&wc);
+}
+
+static void CloseHandleAndClear(HANDLE& h) {
+  if (h) CloseHandle(h);
+  h = nullptr;
+}
+
+// Everything this thread makes (window classes, windows, the pacing thread,
+// the composition device) it also takes down before it ends.
 static DWORD WINAPI AnimThreadProc(void*) {
   t_bypass = true;
   // The overlay never takes input. Without this, the thread's first window
@@ -982,8 +1145,11 @@ static DWORD WINAPI AnimThreadProc(void*) {
   // under the loader lock at the very moment the app is showing its window.
   ImmDisableIME(GetCurrentThreadId());
   SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  RegisterWindowClass(kOverlayClass, OverlayWndProc);
+  RegisterWindowClass(kAnimatorClass, AnimatorWndProc);
   Prewarm();
-  RegisterOverlayClass();
+  const HWND animator = CreateWindowExW(0, kAnimatorClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                        nullptr, g_module, nullptr);
 
   bool pacing = false;
   while (!g_unloading.load()) {
@@ -994,11 +1160,12 @@ static DWORD WINAPI AnimThreadProc(void*) {
     // frame will be on screen, so frames stay evenly spaced even when this
     // loop runs late.
     const long long frameTime = PresentTime();
+    g_inSlotWork = true;
     for (Slot& a : g_slots) {
       int st = a.state.load(std::memory_order_acquire);
       if (st == kPending) {
         a.state.store(kActive);
-        if (!g_overlayClassRegistered || !StartSlot(&a)) {
+        if (!StartSlot(&a)) {
           FinishSlot(&a);
           continue;
         }
@@ -1006,7 +1173,7 @@ static DWORD WINAPI AnimThreadProc(void*) {
       }
       if (st != kActive) continue;
       const long long t0 = QpcNow();
-      const int r = IsOpenKind(a.kind) ? StepOpen(&a, frameTime) : StepClose(&a, frameTime);
+      const int r = StepSlot(&a, frameTime);
       const double cost = QpcToMs(QpcNow() - t0);
       if (cost > a.maxStepMs) a.maxStepMs = cost;
       a.frames++;
@@ -1020,9 +1187,10 @@ static DWORD WINAPI AnimThreadProc(void*) {
         holding = true;
       }
     }
+    g_inSlotWork = false;
     PumpMessages();
 
-    if (animating && (g_vsyncThread || EnsureVsyncThread())) {
+    if (animating && EnsureVsyncThread()) {
       if (!pacing) {
         SetEvent(g_vsyncRun);
         pacing = true;
@@ -1055,6 +1223,16 @@ static DWORD WINAPI AnimThreadProc(void*) {
     const int st = a.state.load();
     if (st == kPending || st == kActive) FinishSlot(&a);
   }
+  if (animator) DestroyWindow(animator);
   DestroyOverlays();
+  UnregisterClassW(kAnimatorClass, g_module);
+  UnregisterClassW(kOverlayClass, g_module);
+  if (g_vsyncThread) {
+    SetEvent(g_vsyncRun);  // it sees g_unloading
+    WaitForSingleObject(g_vsyncThread, INFINITE);
+  }
+  CloseHandleAndClear(g_vsyncThread);
+  CloseHandleAndClear(g_vsyncRun);
+  CloseHandleAndClear(g_frameEvent);
   return 0;
 }
