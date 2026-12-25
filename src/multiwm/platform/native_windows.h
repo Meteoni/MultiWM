@@ -257,20 +257,13 @@ static SIZE GetRestoredGhostSize(HWND hwnd) {
 // ERROR_ACCESS_DENIED, even elevated, while messages still get through
 // (measured on 26100). Only the ghost moves itself, when the user drags it.
 
-// An animation mod (Compositor Window Animations) cloaks a window while it animates the
-// window in, and marks it with this property: for layout the window is
-// already shown, so it is tiled at once and the animation, which follows the
-// window's frame, ends in its slot. The value is GetTickCount() when the mark
-// was set, never 0; a mark older than 10 seconds is ignored, in case it
-// outlived its animation. Only a cloak the app set itself is discounted, so a
-// window on another desktop still reads as cloaked.
-static constexpr wchar_t kAnimationCloakProperty[] = L"MultiWM.AnimationCloak";
-static constexpr DWORD kAnimationCloakMaxAgeMs = 10000;
-
+// A window that is only cloaked for its animation counts as shown
+// (AnimationProtocol::kCloakProperty). Only a cloak the app set itself is
+// discounted, so a window on another desktop still reads as cloaked.
 static DWORD EffectiveCloak(HWND hwnd, DWORD cloaked) {
   if (cloaked != DWM_CLOAKED_APP) return cloaked;
-  const auto mark = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(GetPropW(hwnd, kAnimationCloakProperty)));
-  return mark && GetTickCount() - mark < kAnimationCloakMaxAgeMs ? 0 : cloaked;
+  const auto mark = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(GetPropW(hwnd, AnimationProtocol::kCloakProperty)));
+  return mark && GetTickCount() - mark < AnimationProtocol::kCloakMaxAgeMs ? 0 : cloaked;
 }
 
 static SuspensionReason GetPhysicalSuspensionReason(HWND hwnd) {
@@ -621,25 +614,15 @@ static HMONITOR GetCurrentManagedWindowMonitor(HWND hwnd) {
   return GetWindowPhysicalMonitor(hwnd);
 }
 
-// The animation mod's message-only window, one in each process whose windows it
-// animates, and the message that asks it to get `wParam`, a window of that
-// process, ready to move. The mod covers a window before MultiWM's SetWindowPos
-// moves it, which takes a frame or so; asked for a whole layout first, all apps
-// do that at the same time. Only a hint: a window that then doesn't move is
-// given back by the mod within a moment. The mod defines both names in its
-// window_anim/engine.h; keep the two the same.
-static constexpr wchar_t kAnimatorClass[] = L"WhCompositorWindowAnimationsAnimator";
-static constexpr UINT kPrepareMoveMsg = WM_APP + 2;
-
-// Tells the animation mod, where it runs, that MultiWM is about to move `hwnd`.
+// Tells MultiWM Animations, where it runs, that MultiWM is about to move `hwnd`.
 // Posts and returns at once.
 static void AnnounceMove(HWND hwnd) {
   DWORD processId = 0;
   if (!GetWindowThreadProcessId(hwnd, &processId)) return;
-  for (HWND animator = nullptr; (animator = FindWindowExW(HWND_MESSAGE, animator, kAnimatorClass, nullptr));) {
+  for (HWND animator = nullptr; (animator = FindWindowExW(HWND_MESSAGE, animator, AnimationProtocol::kAnimatorClass, nullptr));) {
     DWORD animatorProcessId = 0;
     if (GetWindowThreadProcessId(animator, &animatorProcessId) && animatorProcessId == processId) {
-      PostMessageW(animator, kPrepareMoveMsg, reinterpret_cast<WPARAM>(hwnd), 0);
+      PostMessageW(animator, AnimationProtocol::kPrepareMoveMsg, reinterpret_cast<WPARAM>(hwnd), 0);
       return;
     }
   }

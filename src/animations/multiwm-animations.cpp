@@ -1,7 +1,7 @@
 // ==WindhawkMod==
-// @id              compositor-window-animations
-// @name            Compositor Window Animations
-// @description     Hyprland and niri style open, close, minimize, restore and move animations
+// @id              multiwm-animations
+// @name            MultiWM Animations
+// @description     Hyprland-style animations for opening, closing, minimizing and moving windows. MultiWM not required.
 // @version         1.0.0
 // @author          meteoni
 // @include         *
@@ -33,10 +33,13 @@
 
 // ==WindhawkModReadme==
 /*
-# Compositor Window Animations
+# MultiWM Animations
 
 Animates windows when they open, close, minimize, restore and move, in the style
 of the Linux compositors Hyprland and niri.
+
+Works on its own. With [MultiWM](https://github.com/Meteoni/MultiWM), tiles glide
+together and new windows animate straight into their tile.
 
 An animation that is interrupted continues from where it is: closing a window
 that is still opening doesn't make it jump.
@@ -162,10 +165,12 @@ together, and a new window animates straight into its tile.
 */
 // ==/WindhawkModSettings==
 
-#include "window_anim/common.h"
-#include "window_anim/curves.h"
-#include "window_anim/panel.h"
-#include "window_anim/engine.h"
+#include "../shared/animation_protocol.h"
+
+#include "common.h"
+#include "curves.h"
+#include "panel.h"
+#include "engine.h"
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -199,7 +204,7 @@ static void LoadSettings() {
   s.moves = Wh_GetIntSetting(L"windowMoves") != 0;
   s.hideAsClose = Wh_GetIntSetting(L"hideAsClose") != 0;
   s.dialogs = Wh_GetIntSetting(L"animateDialogs") != 0;
-  s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 8000);  // MultiWM trusts the cloak mark for 10 s
+  s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 8000);  // below AnimationProtocol::kCloakMaxAgeMs
   s.cornerRadius = ClampInt(Wh_GetIntSetting(L"cornerRadius"), 0, 64);
   PCWSTR preset = Wh_GetStringSetting(L"preset");
   if (wcscmp(preset, L"niri") == 0) {
@@ -429,7 +434,7 @@ static bool FocusAnimatingNext(HWND h) {
     }
     const DWORD cloaked = GetCloakedFlags(next);
     if (!cloaked) return false;
-    if (cloaked == DWM_CLOAKED_APP && GetPropW(next, kAnimationCloakProperty)) {
+    if (cloaked == DWM_CLOAKED_APP && GetPropW(next, AnimationProtocol::kCloakProperty)) {
       return SetForegroundWindow(next);
     }
   }
@@ -555,7 +560,8 @@ static void CoverForMove(HWND animator, HWND h) {
   if (Slot* a = StartMove(h, s)) started[count++] = a;
   MSG msg;
   while (QpcToMs(QpcNow() - t0) < 40.0 &&
-         PeekMessageW(&msg, animator, kPrepareMoveMsg, kPrepareMoveMsg, PM_REMOVE)) {
+         PeekMessageW(&msg, animator, AnimationProtocol::kPrepareMoveMsg,
+                      AnimationProtocol::kPrepareMoveMsg, PM_REMOVE)) {
     if (Slot* a = StartMove((HWND)msg.wParam, s)) started[count++] = a;
   }
   if (!count) return;
@@ -753,7 +759,7 @@ static void AnnounceMove(HWND h, int x, int y, int cx, int cy, UINT flags) {
   if (!moves && !sizes) return;
   // Already covered, most often because it was prepared (kPrepareMoveMsg): seen
   // from here, which saves waiting for the other process to say so.
-  if (GetPropW(h, kAnimationCloakProperty) && GetCloakedFlags(h) == DWM_CLOAKED_APP) return;
+  if (GetPropW(h, AnimationProtocol::kCloakProperty) && GetCloakedFlags(h) == DWM_CLOAKED_APP) return;
   HWND animator = FindAnimator(pid);
   if (!animator) return;
   const long long t0 = QpcNow();

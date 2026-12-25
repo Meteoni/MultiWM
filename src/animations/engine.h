@@ -1086,11 +1086,8 @@ static void Prewarm() {
 // kPrepareMoveMsg (wParam the window) for every window a layout is about to
 // move, so that all apps cover theirs at the same time, each with one wait. It
 // is only a hint: the request that follows decides, and a window that is not
-// moved after all is soon given back (StepMove). MultiWM names the class and
-// the message in its platform/native_windows.h; keep the two the same.
-static const wchar_t kAnimatorClass[] = L"WhCompositorWindowAnimationsAnimator";
+// moved after all is soon given back (StepMove).
 static const UINT kMoveRequestMsg = WM_APP + 1;
-static const UINT kPrepareMoveMsg = WM_APP + 2;
 // The answers to a move request. Preparing: this thread is busy, ask again.
 enum MoveAnswer { kMoveUncovered, kMoveCovered, kMovePreparing };
 // Set while this thread steps or starts animations. A request can arrive then
@@ -1100,7 +1097,7 @@ static void CoverForMove(HWND animator, HWND h);
 static bool IsCovered(HWND h);
 
 static LRESULT CALLBACK AnimatorWndProc(HWND w, UINT msg, WPARAM wParam, LPARAM lParam) {
-  if (msg == kMoveRequestMsg || msg == kPrepareMoveMsg) {
+  if (msg == kMoveRequestMsg || msg == AnimationProtocol::kPrepareMoveMsg) {
     if (g_inSlotWork) return kMovePreparing;
     g_inSlotWork = true;
     CoverForMove(w, (HWND)wParam);
@@ -1112,7 +1109,7 @@ static LRESULT CALLBACK AnimatorWndProc(HWND w, UINT msg, WPARAM wParam, LPARAM 
 
 static HWND FindAnimator(DWORD pid) {
   HWND w = nullptr;
-  while ((w = FindWindowExW(HWND_MESSAGE, w, kAnimatorClass, nullptr))) {
+  while ((w = FindWindowExW(HWND_MESSAGE, w, AnimationProtocol::kAnimatorClass, nullptr))) {
     DWORD owner = 0;
     if (GetWindowThreadProcessId(w, &owner) && owner == pid) break;
   }
@@ -1142,9 +1139,9 @@ static DWORD WINAPI AnimThreadProc(void*) {
   ImmDisableIME(GetCurrentThreadId());
   SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   RegisterWindowClass(kOverlayClass, OverlayWndProc);
-  RegisterWindowClass(kAnimatorClass, AnimatorWndProc);
+  RegisterWindowClass(AnimationProtocol::kAnimatorClass, AnimatorWndProc);
   Prewarm();
-  const HWND animator = CreateWindowExW(0, kAnimatorClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+  const HWND animator = CreateWindowExW(0, AnimationProtocol::kAnimatorClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
                                         nullptr, g_module, nullptr);
 
   bool pacing = false;
@@ -1221,7 +1218,7 @@ static DWORD WINAPI AnimThreadProc(void*) {
   }
   if (animator) DestroyWindow(animator);
   DestroyOverlays();
-  UnregisterClassW(kAnimatorClass, g_module);
+  UnregisterClassW(AnimationProtocol::kAnimatorClass, g_module);
   UnregisterClassW(kOverlayClass, g_module);
   if (g_vsyncThread) {
     SetEvent(g_vsyncRun);  // it sees g_unloading

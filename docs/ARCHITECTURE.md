@@ -24,9 +24,9 @@ Consequences you will run into:
 
 ## Folders and owners
 
-The roots `src/multiwm/`, `src/companion/`, and `src/shared/` separate the two
-mods from their shared code. Chapter paths below are relative to `src/multiwm/`,
-except the sibling `shared/` and `companion/` roots.
+The roots `src/multiwm/`, `src/companion/`, `src/animations/`, and `src/shared/`
+separate the three mods from their shared code. Chapter paths below are relative to `src/multiwm/`,
+except the sibling `shared/`, `companion/` and `animations/` roots.
 
 | Folder | Namespace | Owns |
 | --- | --- | --- |
@@ -39,8 +39,9 @@ except the sibling `shared/` and `companion/` roots.
 | `platform/` | `Platform::*` | The only code that talks to Windows: windows, monitors, WinEvent hooks, private virtual-desktop COM |
 | `app/` | `Configuration`, `TrayUi`, `Diagnostics`, `RuntimeLifecycle`, `CompanionSnapshot`, `DragPreview`, `Overlay`, `WindowBorders` | Settings loading, tray icon and the toasts' text and theme, diagnostic reports, the WM thread and its message loop, publishing the companion snapshot, the drag session and what its preview shows (`DragPreview`, WM thread), drawing every overlay (`Overlay`, see below), and the focused and pinned windows' border colors (`WindowBorders`, WM thread) |
 | `windhawk/` | — | Windhawk's stock tool-mod launcher. Not MultiWM logic. |
-| `shared/` | `SharedRules`, `CompanionAbi`, `SharedGeometry` | Code compiled by both mods, so both decide alike: window-rule matching, the window-shape checks and process-name read behind it, the companion snapshot layout, geometry/size-limit and frame-border arithmetic, and the split arithmetic both mods fit BSP minimum sizes with (`SharedSplits`). Windows and the standard library only. |
+| `shared/` | `SharedRules`, `CompanionAbi`, `SharedGeometry`, `AnimationProtocol` | Code compiled by MultiWM and another of the mods, so both decide alike: window-rule matching, the window-shape checks and process-name read behind it, the companion snapshot layout, geometry/size-limit and frame-border arithmetic, and the split arithmetic both mods fit BSP minimum sizes with (`SharedSplits`). Windows and the standard library only. |
 | `companion/` | `Companion` | The separate MultiWM Companion mod (`src/companion/multiwm-companion.cpp`). Never included by MultiWM. |
+| `animations/` | (global) | The separate MultiWM Animations mod (`src/animations/multiwm-animations.cpp`), which works without MultiWM. The two meet only in `shared/animation_protocol.h`. |
 
 ## Overlays: drag preview and toasts
 

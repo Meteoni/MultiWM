@@ -46,6 +46,7 @@ src/
                   diagnostics, WM thread lifecycle
     windhawk/     Windhawk's standard tool-mod launcher
   companion/      MultiWM Companion entry point, snapshot reader and show hooks
+  animations/     MultiWM Animations, a separate mod that also works without MultiWM
   shared/         rule matching, companion snapshot layout, geometry and size limits
 tests/            regression suites (run with tests/run.ps1)
 ```
@@ -82,6 +83,13 @@ same border. Windows may refuse an elevated window's border unless MultiWM runs 
 With the companion installed, apps can't replace these colors.
 
 A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
+
+## Optional MultiWM Animations
+
+[MultiWM Animations](src/animations/multiwm-animations.cpp) is a separate mod with
+Hyprland-style animations for opening, closing, minimizing and moving windows. It
+doesn't need MultiWM; with it, tiles glide together and new windows animate
+straight into their tile.
 
 ## Optional MultiWM Companion
 

@@ -6,7 +6,8 @@ compile `src/multiwm/multiwm.cpp` (or run the tests) rather than a header on its
 
 ## File and namespace ownership
 
-The source roots are `src/multiwm/`, `src/companion/`, and `src/shared/`. Each
+The source roots are `src/multiwm/`, `src/companion/`, `src/animations/`, and
+`src/shared/`. Each
 chapter folder under `src/multiwm/` has one owner namespace (see ARCHITECTURE.md).
 Put new code in the folder whose owner it belongs to. A new file does not need a
 new namespace or manager class; split a file when its responsibilities differ,

@@ -2914,7 +2914,7 @@ static size_t g_announcedBeforePlacing = 0;
 
 static void DrainAnnouncedMoves(HWND animator) {
   MSG message;
-  while (PeekMessageW(&message, animator, Platform::Windows::kPrepareMoveMsg, Platform::Windows::kPrepareMoveMsg,
+  while (PeekMessageW(&message, animator, AnimationProtocol::kPrepareMoveMsg, AnimationProtocol::kPrepareMoveMsg,
                       PM_REMOVE)) {
     g_announcedMoves.push_back(reinterpret_cast<HWND>(message.wParam));
   }
@@ -2925,7 +2925,7 @@ static void RunAnnouncedMoveTests() {
   WNDCLASSW animatorClass{};
   animatorClass.lpfnWndProc = DefWindowProcW;
   animatorClass.hInstance = GetModuleHandleW(nullptr);
-  animatorClass.lpszClassName = Platform::Windows::kAnimatorClass;
+  animatorClass.lpszClassName = AnimationProtocol::kAnimatorClass;
   check(RegisterClassW(&animatorClass) != 0, "register a stand-in for the animation mod's window class");
   static HWND animator = nullptr;
   animator = CreateWindowExW(0, animatorClass.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,

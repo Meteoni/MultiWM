@@ -1,7 +1,7 @@
 param(
   [string]$CompilerRoot,
   [string]$ClangTidy,
-  [ValidateSet('all', 'multiwm', 'companion')][string]$Mod = 'all'
+  [ValidateSet('all', 'multiwm', 'companion', 'animations')][string]$Mod = 'all'
 )
 # Advisory function-size and complexity review (.clang-tidy). Prints the
 # functions over the thresholds, most complex first. Never fails the build.
@@ -56,8 +56,9 @@ $repository = Split-Path -Parent $PSScriptRoot
 $sources = @{
   multiwm = 'src/multiwm/multiwm.cpp'
   companion = 'src/companion/multiwm-companion.cpp'
+  animations = 'src/animations/multiwm-animations.cpp'
 }
-$mods = if ($Mod -eq 'all') { @('multiwm', 'companion') } else { @($Mod) }
+$mods = if ($Mod -eq 'all') { @('multiwm', 'companion', 'animations') } else { @($Mod) }
 $findings = @{}
 foreach ($name in $mods) {
   $output = & $ClangTidy (Join-Path $repository $sources[$name]) --quiet -- @arguments 2>&1 | ForEach-Object { "$_" }

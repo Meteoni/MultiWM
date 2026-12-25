@@ -22,7 +22,7 @@ __CRT_UUID_DECL(IDCompositionVisual, 0x4d93059d, 0x097b, 0x4651, 0x9a, 0x60, 0xf
                 0x16, 0xe2, 0xf3)
 #endif
 
-static const wchar_t kOverlayClass[] = L"WhCompositorWindowAnimationsOverlay";
+static const wchar_t kOverlayClass[] = L"MultiWMAnimationsOverlay";
 
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                        LPARAM lParam) {
