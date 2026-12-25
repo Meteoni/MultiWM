@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              compositor-window-animations
 // @name            Compositor Window Animations
-// @description     Hyprland and niri style open, close, minimize and restore animations
+// @description     Hyprland and niri style open, close, minimize, restore and move animations
 // @version         1.0.0
 // @author          meteoni
 // @include         *
@@ -35,166 +35,130 @@
 /*
 # Compositor Window Animations
 
-Windows open, close, minimize and restore with the window animations of the
-Linux compositors Hyprland and niri, using their default curves and timings:
+Animates windows when they open, close, minimize, restore and move, in the style
+of the Linux compositors Hyprland and niri.
 
-- **Hyprland** (default): the window grows from 87% of its size on a spring
-  and fades in when it opens, and shrinks to 87% and fades out when it closes.
-- **niri**: the window grows from 50% and fades in, and shrinks to 80% and
-  fades out, in 150 ms each.
-- **Custom**: your own sizes, curves and durations.
-
-Minimizing plays the close animation and restoring plays the open animation,
-in place or into and out of the taskbar. Animations never jump: closing a window that is still opening, or
-restoring one that is still minimizing, continues from wherever the animation
-is, and a spring keeps its speed.
-
-When another app moves or resizes a window, such as a tiling window manager
-laying out its tiles, the window glides to its new place on the same spring
-(Hyprland's windowsMove, niri's window-movement), and a window that moves
-again on the way turns towards its new place without stopping. The app is
-resized once, at the start; its picture is stretched on the way. A window
-another app drags, as AltSnap's Alt+drag does, follows the pointer as it is.
-
-## Never slower than without it
-
-The real window is revealed the moment the app has drawn it: a slow app shows
-up exactly when it would have without the mod, and a fast app is covered by
-the animation instead of flashing in half-drawn.
-
-## Lightweight
-
-Each animation is composed by DWM from a live thumbnail of the window,
-clipped to the window's rounded corners so it keeps its shape and border, and
-a frame costs a handful of property updates no matter how large the window
-is. Nothing is copied from the screen, and there is no per-frame drawing.
-Processes only get an animation thread once they create an app window.
+An animation that is interrupted continues from where it is: closing a window
+that is still opening doesn't make it jump.
 
 Windows 11 only.
 
+## Styles
+
+- **Hyprland**: windows grow and shrink slightly, with a springy motion.
+- **niri**: windows grow from half their size, quickly and without a bounce.
+- **Custom**: your own sizes, curves and durations.
+
+## Tiling
+
+When another app moves or resizes a window, it glides to its new place. This
+works best with [MultiWM](https://windhawk.net/mods/multiwm): the tiles move
+together, and a new window animates straight into its tile.
+
 ## Notes
 
-- If you use another mod that changes window corner radius (such as **Custom
-  Window Corner Radius**), set **Window corner radius** to the same value so
-  the hand-off is seamless.
-- Disable the launch and close options of other window animation mods
-  (Windows Animations, Mobile Open Animation) to avoid double animations.
-- UWP apps (Settings, Calculator, ...) have their own system animations and
-  are left alone.
-- When Explorer (the taskbar, Alt+Tab, Task View) minimizes or restores
-  another app's window, the mod hands the request to the app as its own
-  minimize or restore command, so it animates there. An app that hides to the
-  tray when minimized then does so for these requests too.
-- With **MultiWM**, opening and restored windows are tiled while they animate,
-  so the animation ends in the window's tile and the other windows make room
-  at the same time. With **MultiWM Companion** too, it starts there. The
-  other windows glide to their new tiles. Each window MultiWM moves is placed
-  about a frame later than without the mod, while it is covered.
-- Moves are only animated where the mod runs in both apps, and not into or
-  out of elevated apps from apps that are not.
+- If another mod changes the corner radius of your windows, set **Window corner
+  radius** to the same value.
+- Turn off the open and close animations of other window animation mods.
+- Windows have no shadow while they animate.
+- Store apps such as Calculator keep their own animations.
+- Moves aren't animated when a normal app moves the window of an app that runs
+  as administrator.
+- An app that hides to the tray when you minimize it now also does so when you
+  minimize it from the taskbar.
 */
 // ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
 - preset: hyprland
-  $name: Animation
+  $name: Style
   $options:
-  - hyprland: Hyprland - grows from 87% on a spring and fades in; shrinks to 87% and fades out
-  - niri: niri - grows from 50% and fades in; shrinks to 80% and fades out (150 ms)
-  - custom: Custom - the Custom settings below
+  - hyprland: Hyprland
+  - niri: niri
+  - custom: Custom (set below)
 - openAnimation: true
-  $name: Open animation
-  $description: Windows animate in when they appear.
+  $name: Animate opening
 - closeAnimation: true
-  $name: Close animation
-  $description: Windows animate out when they go away.
+  $name: Animate closing
 - minimizeRestore: true
-  $name: Animate minimize and restore
-  $description: Minimizing plays the close animation and restoring plays the open animation.
+  $name: Animate minimizing and restoring
+  $description: Uses the close and open animations, which must be on too.
 - minimizeStyle: inPlace
-  $name: Minimize and restore
+  $name: Minimize style
   $options:
-  - inPlace: In place - shrink and grow where the window is, like a close and an open
-  - taskbar: Taskbar - shrink into the taskbar and grow back out of it
+  - inPlace: In place
+  - taskbar: Into the taskbar
 - windowMoves: true
-  $name: Animate window moves
-  $description: >-
-    When another app moves or resizes a window, such as a tiling window
-    manager (MultiWM) laying out its tiles, the window glides to its new
-    place.
+  $name: Animate moves
+  $description: When another app, such as a tiling window manager, moves or resizes a window.
 - hideAsClose: true
-  $name: Animate hidden windows
-  $description: Play the close animation when an app hides its window instead of closing it (apps that close to the tray).
+  $name: Animate closing to the tray
+  $description: Play the close animation when an app hides its window.
 - animateDialogs: false
   $name: Animate dialogs
-  $description: Also animate dialog boxes and other windows owned by a visible window.
 - maxWait: 5000
-  $name: Wait for slow apps (ms)
+  $name: Longest wait for an app (ms)
   $description: >-
-    An opening window animates in once the app has drawn it. The animation
-    waits for a slow app at most this long, and plays faster to make up for
-    the wait, so the window is never shown later than it would be without
-    the mod. 0 animates right away.
+    A new window animates once the app has drawn it, or after this time. 0
+    animates right away.
 - cornerRadius: 8
   $name: Window corner radius
-  $description: >-
-    Corner radius of your windows at 100% scaling. Windows 11 uses 8. Change
-    it to match if another mod changes the corners.
-- openScale: 87
-  $name: "Custom: open start size (%)"
-- openCurve: spring
-  $name: "Custom: open curve"
-  $options:
-  - spring: Spring (Hyprland's default; takes as long as it takes)
-  - easeOutQuint: Ease out (quint)
-  - easeOutExpo: Ease out (expo)
-  - easeOutCubic: Ease out (cubic)
-  - easeOutQuad: Ease out (quad)
-  - almostLinear: Almost linear
-  - linear: Linear
-  - niriSpring: Spring (niri's window movement; critically damped, no overshoot)
-- openDuration: 410
-  $name: "Custom: open duration (ms)"
-  $description: Not used by the springs.
-- fadeInDuration: 173
-  $name: "Custom: fade in (ms)"
-  $description: 0 fades in with the motion, as niri does.
-- closeScale: 87
-  $name: "Custom: close end size (%)"
-- closeCurve: linear
-  $name: "Custom: close curve"
-  $options:
-  - spring: Spring (Hyprland's default; takes as long as it takes)
-  - easeOutQuint: Ease out (quint)
-  - easeOutExpo: Ease out (expo)
-  - easeOutCubic: Ease out (cubic)
-  - easeOutQuad: Ease out (quad)
-  - almostLinear: Almost linear
-  - linear: Linear
-  - niriSpring: Spring (niri's window movement; critically damped, no overshoot)
-- closeDuration: 149
-  $name: "Custom: close duration (ms)"
-  $description: Not used by the springs.
-- fadeOutDuration: 146
-  $name: "Custom: fade out (ms)"
-  $description: >-
-    0 fades out with the motion, as niri does. The app's thread waits until
-    the window has faded before it really closes.
-- moveCurve: spring
-  $name: "Custom: move curve"
-  $options:
-  - spring: Spring (Hyprland's default; takes as long as it takes)
-  - easeOutQuint: Ease out (quint)
-  - easeOutExpo: Ease out (expo)
-  - easeOutCubic: Ease out (cubic)
-  - easeOutQuad: Ease out (quad)
-  - almostLinear: Almost linear
-  - linear: Linear
-  - niriSpring: Spring (niri's window movement; critically damped, no overshoot)
-- moveDuration: 479
-  $name: "Custom: move duration (ms)"
-  $description: Not used by the springs.
+  $description: The Windows 11 default is 8.
+- custom:
+  - openScale: 87
+    $name: Open size (%)
+    $description: The size a window opens from.
+  - openCurve: spring
+    $name: Open curve
+    $options:
+    - spring: Spring (Hyprland)
+    - niriSpring: Spring without a bounce (niri)
+    - easeOutQuint: Ease out (quint)
+    - easeOutExpo: Ease out (expo)
+    - easeOutCubic: Ease out (cubic)
+    - easeOutQuad: Ease out (quad)
+    - almostLinear: Almost linear
+    - linear: Linear
+  - openDuration: 410
+    $name: Open duration (ms)
+  - fadeInDuration: 173
+    $name: Fade in (ms)
+    $description: 0 fades with the motion.
+  - closeScale: 87
+    $name: Close size (%)
+    $description: The size a window closes to.
+  - closeCurve: linear
+    $name: Close curve
+    $options:
+    - spring: Spring (Hyprland)
+    - niriSpring: Spring without a bounce (niri)
+    - easeOutQuint: Ease out (quint)
+    - easeOutExpo: Ease out (expo)
+    - easeOutCubic: Ease out (cubic)
+    - easeOutQuad: Ease out (quad)
+    - almostLinear: Almost linear
+    - linear: Linear
+  - closeDuration: 149
+    $name: Close duration (ms)
+  - fadeOutDuration: 146
+    $name: Fade out (ms)
+    $description: 0 fades with the motion.
+  - moveCurve: spring
+    $name: Move curve
+    $options:
+    - spring: Spring (Hyprland)
+    - niriSpring: Spring without a bounce (niri)
+    - easeOutQuint: Ease out (quint)
+    - easeOutExpo: Ease out (expo)
+    - easeOutCubic: Ease out (cubic)
+    - easeOutQuad: Ease out (quad)
+    - almostLinear: Almost linear
+    - linear: Linear
+  - moveDuration: 479
+    $name: Move duration (ms)
+  $name: Custom style
+  $description: Used when Style is Custom. Springs ignore the durations.
 */
 // ==/WindhawkModSettings==
 
@@ -244,9 +208,12 @@ static void LoadSettings() {
     s.out = {0.8, kEaseOutQuad, 150, 0};
     s.move = {1.0, kNiriSpring, 0, 0};
   } else if (wcscmp(preset, L"custom") == 0) {
-    s.in = CustomMotion(L"openScale", L"openCurve", kSpring, L"openDuration", L"fadeInDuration");
-    s.out = CustomMotion(L"closeScale", L"closeCurve", kLinear, L"closeDuration", L"fadeOutDuration");
-    s.move = {1.0, CurveSetting(L"moveCurve", kSpring), ClampInt(Wh_GetIntSetting(L"moveDuration"), 0, 3000), 0};
+    s.in = CustomMotion(L"custom.openScale", L"custom.openCurve", kSpring, L"custom.openDuration",
+                        L"custom.fadeInDuration");
+    s.out = CustomMotion(L"custom.closeScale", L"custom.closeCurve", kLinear,
+                         L"custom.closeDuration", L"custom.fadeOutDuration");
+    s.move = {1.0, CurveSetting(L"custom.moveCurve", kSpring),
+              ClampInt(Wh_GetIntSetting(L"custom.moveDuration"), 0, 3000), 0};
   } else {
     // Hyprland's defaults: windowsIn (spring "easy", popin 87%), windowsOut
     // (speed 1.49, linear, popin 87%), fadeIn (1.73), fadeOut (1.46) and
@@ -737,7 +704,6 @@ static void AnnounceMove(HWND h, int x, int y, int cx, int cy, UINT flags) {
   // Already covered, most often because it was prepared (kPrepareMoveMsg): seen
   // from here, which saves waiting for the other process to say so.
   if (GetPropW(h, kAnimationCloakProperty) && GetCloakedFlags(h) == DWM_CLOAKED_APP) return;
-  Wh_Log(L"TEMP announce: %ld,%ld %ldx%ld -> %d,%d %dx%d flags %x", r.left, r.top, r.right - r.left, r.bottom - r.top, x, y, cx, cy, flags);
   HWND animator = FindAnimator(pid);
   if (!animator) return;
   const long long t0 = QpcNow();

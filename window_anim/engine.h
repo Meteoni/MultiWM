@@ -397,7 +397,6 @@ static void UpdateSourceScale(Slot* a) {
   const double frameErr = std::fabs(src.cx * fh - src.cy * fw);
   const double windowErr = std::fabs(src.cx * wh - src.cy * ww);
   const bool windowShaped = windowErr < frameErr;
-  Wh_Log(L"TEMP %s source %ldx%ld, window %.0fx%.0f, frame %.0fx%.0f", KindName(a->kind), src.cx, src.cy, ww, wh, fw, fh);
   const double sx = windowShaped ? src.cx / ww : src.cx / fw;
   const double sy = windowShaped ? src.cy / wh : src.cy / fh;
   // A composition thumbnail counts its source from the window rect, invisible
@@ -855,7 +854,7 @@ static int StepOpen(Slot* a, long long now, double dtMs) {
       return kStepWaiting;
     }
     a->shownQpc = now;
-    { RECT b = a->frame; ReadFrame(a, true); Wh_Log(L"TEMP shown: frame at start %ld,%ld %ldx%ld, at shown %ld,%ld %ldx%ld", b.left, b.top, b.right - b.left, b.bottom - b.top, a->frame.left, a->frame.top, a->frame.right - a->frame.left, a->frame.bottom - a->frame.top); }
+    ReadFrame(a, true);
     a->phase = a->kind == kOpen && !a->adopted ? kWaitReady : kAnimate;
     BeginMotion(a);
   }
@@ -869,10 +868,7 @@ static int StepOpen(Slot* a, long long now, double dtMs) {
     return kStepHolding;
   }
   a->hiddenSince = 0;
-  { RECT b = a->frame; SIZE c = a->contentSize; ReadFrame(a, false);
-    if (!EqualRect(&b, &a->frame) || c.cx != a->contentSize.cx || c.cy != a->contentSize.cy) {
-      SIZE src = {}; g_queryThumbnailSourceSize(a->target, FALSE, &src);
-      Wh_Log(L"TEMP open t=%.0f phase %d p=%.2f: frame %ld,%ld %ldx%ld -> %ld,%ld %ldx%ld, src %ldx%ld", QpcToMs(now - a->requestQpc), a->phase, MotionProgress(a), b.left, b.top, b.right - b.left, b.bottom - b.top, a->frame.left, a->frame.top, a->frame.right - a->frame.left, a->frame.bottom - a->frame.top, src.cx, src.cy); } }
+  ReadFrame(a, false);
   if (!a->readyQpc && IsReady(a, now)) a->readyQpc = now;
 
   if (a->phase == kWaitReady) {
