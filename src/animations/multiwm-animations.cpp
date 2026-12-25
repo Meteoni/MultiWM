@@ -628,17 +628,15 @@ BOOL WINAPI ShowWindow_Hook(HWND h, int cmd) {
   return Animated(h, kind, s, [&] { return ShowWindow_Original(h, cmd); });
 }
 
-// Explorer (the taskbar, Alt+Tab, Task View) minimizes and restores other
-// apps' windows from its own process, where they cannot be animated. It hands
-// such a request to the window as the system command its own minimize button
-// sends, so the copy of the mod in the window's process animates it (as the
-// Windows 7 Window Animations Restorer mod does). Only where the mod runs in
-// that process: elsewhere the app would get the changed request for nothing.
-static bool g_inExplorer = false;
-
+// Explorer (the taskbar, Alt+Tab, Task View) and other tools minimize and
+// restore other apps' windows from their own process, where they cannot be
+// animated. The request is handed to the window as the system command its own
+// minimize button sends, so the copy of the mod in the window's process animates
+// it (as the Windows 7 Window Animations Restorer mod does). Only where the mod
+// runs in that process: elsewhere the app would get the changed request for nothing.
 static bool ForwardToOwner(HWND h, int cmd) {
   const bool minimize = cmd == SW_MINIMIZE;
-  if (!g_inExplorer || (!minimize && cmd != SW_RESTORE)) return false;
+  if (!minimize && cmd != SW_RESTORE) return false;
   const Settings s = GetSettings();
   if (!s.minimizeRestore || !(minimize ? s.close : s.open)) return false;
   if (minimize ? IsIconic(h) : !IsIconic(h)) return false;
@@ -654,11 +652,50 @@ static bool ForwardToOwner(HWND h, int cmd) {
   return true;
 }
 
+// An app can also minimize and restore its own window with ShowWindowAsync, as
+// Zed's and Discord's minimize buttons do. Windows carries that out on the
+// window's thread, inside its next GetMessage, so this does the same with a
+// message hook there. A system command would not do: an app that answers one
+// with ShowWindowAsync would get it again, forever.
+static SRWLOCK g_ownShowLock = SRWLOCK_INIT;
+static HHOOK g_ownShowHook = nullptr;  // on the first such thread; others are not animated
+static DWORD g_ownShowThread = 0;
+static UINT g_ownShowMsg = 0;  // wParam the ShowWindow command
+
+static LRESULT CALLBACK RunOwnShow(int code, WPARAM wParam, LPARAM lParam) {
+  MSG* msg = (MSG*)lParam;
+  if (code == HC_ACTION && wParam == PM_REMOVE && msg->message == g_ownShowMsg) {
+    const HWND h = msg->hwnd;
+    const int cmd = (int)msg->wParam;
+    msg->message = WM_NULL;
+    ShowWindow_Hook(h, cmd);
+  }
+  return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+static bool PostToOwnThread(HWND h, int cmd) {
+  DWORD pid = 0;
+  const DWORD thread = GetWindowThreadProcessId(h, &pid);
+  if (!thread || pid != g_pid) return false;
+  const int kind = ClassifyShowCmd(h, cmd, GetSettings());
+  if (kind != kMinimize && kind != kRestore) return false;
+  AcquireSRWLockExclusive(&g_ownShowLock);
+  if (!g_ownShowHook && !g_unloading.load()) {
+    g_ownShowMsg = RegisterWindowMessageW(L"MultiWMAnimations.OwnShow");
+    if (g_ownShowMsg) g_ownShowHook = SetWindowsHookExW(WH_GETMESSAGE, RunOwnShow, nullptr, thread);
+    g_ownShowThread = thread;
+  }
+  const bool posted = g_ownShowHook && g_ownShowThread == thread &&
+                      PostMessageW(h, g_ownShowMsg, (WPARAM)cmd, 0);
+  ReleaseSRWLockExclusive(&g_ownShowLock);
+  return posted;
+}
+
 using ShowWindowAsync_t = decltype(&ShowWindowAsync);
 static ShowWindowAsync_t ShowWindowAsync_Original = ShowWindowAsync;
 
 BOOL WINAPI ShowWindowAsync_Hook(HWND h, int cmd) {
-  if (HooksActive() && ForwardToOwner(h, cmd)) return TRUE;
+  if (HooksActive() && (PostToOwnThread(h, cmd) || ForwardToOwner(h, cmd))) return TRUE;
   return ShowWindowAsync_Original(h, cmd);
 }
 
@@ -787,6 +824,14 @@ BOOL WINAPI SetWindowPos_Hook(HWND h, HWND after, int x, int y, int cx, int cy,
                   [&] { return SetWindowPos_Original(h, after, x, y, cx, cy, flags); });
 }
 
+using MoveWindow_t = decltype(&MoveWindow);
+static MoveWindow_t MoveWindow_Original = MoveWindow;
+
+BOOL WINAPI MoveWindow_Hook(HWND h, int x, int y, int cx, int cy, BOOL repaint) {
+  if (HooksActive()) AnnounceMove(h, x, y, cx, cy, 0);
+  return MoveWindow_Original(h, x, y, cx, cy, repaint);
+}
+
 // Windows created with WS_VISIBLE are shown inside CreateWindowEx without
 // going through ShowWindow. They have not painted yet when it returns, so
 // cloaking them right then hides them before anything is drawn.
@@ -833,26 +878,30 @@ HWND WINAPI CreateWindowExA_Hook(DWORD ex, LPCSTR cls, LPCSTR name, DWORD style,
   return hwnd;
 }
 
+template <typename F>
+static auto OnDestroy(HWND h, F&& callOriginal) -> decltype(callOriginal()) {
+  if (!HooksActive()) return callOriginal();
+  WaitForContentRelease(h);
+  const LONG style = GetWindowLongW(h, GWL_STYLE);
+  if ((style & (WS_CHILD | WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) return callOriginal();
+  const Settings s = GetSettings();
+  if (!s.close || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId() ||
+      !IsWindowVisible(h)) {
+    return callOriginal();
+  }
+  return Animated(h, kClose, s, callOriginal);
+}
+
 using DestroyWindow_t = decltype(&DestroyWindow);
 static DestroyWindow_t DestroyWindow_Original = DestroyWindow;
 
 BOOL WINAPI DestroyWindow_Hook(HWND h) {
-  if (!HooksActive()) return DestroyWindow_Original(h);
-  WaitForContentRelease(h);
-  const LONG style = GetWindowLongW(h, GWL_STYLE);
-  if ((style & (WS_CHILD | WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) {
-    return DestroyWindow_Original(h);
-  }
-  const Settings s = GetSettings();
-  if (!s.close || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId() ||
-      !IsWindowVisible(h)) {
-    return DestroyWindow_Original(h);
-  }
-  return Animated(h, kClose, s, [&] { return DestroyWindow_Original(h); });
+  return OnDestroy(h, [&] { return DestroyWindow_Original(h); });
 }
 
 // The minimize button and the taskbar both reach the window as WM_SYSCOMMAND,
-// which DefWindowProc carries out without going through ShowWindow.
+// which DefWindowProc carries out without going through ShowWindow. It also
+// destroys a window on WM_CLOSE without going through DestroyWindow.
 template <typename F>
 static LRESULT OnSysCommand(HWND h, WPARAM wParam, F&& callOriginal) {
   const UINT cmd = (UINT)(wParam & 0xFFF0);
@@ -870,18 +919,20 @@ using DefWindowProcW_t = decltype(&DefWindowProcW);
 static DefWindowProcW_t DefWindowProcW_Original = DefWindowProcW;
 
 LRESULT WINAPI DefWindowProcW_Hook(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
-  if (msg != WM_SYSCOMMAND) return DefWindowProcW_Original(h, msg, wParam, lParam);
-  return OnSysCommand(h, wParam,
-                      [&] { return DefWindowProcW_Original(h, msg, wParam, lParam); });
+  auto callOriginal = [&] { return DefWindowProcW_Original(h, msg, wParam, lParam); };
+  if (msg == WM_SYSCOMMAND) return OnSysCommand(h, wParam, callOriginal);
+  if (msg == WM_CLOSE) return OnDestroy(h, callOriginal);
+  return callOriginal();
 }
 
 using DefWindowProcA_t = decltype(&DefWindowProcA);
 static DefWindowProcA_t DefWindowProcA_Original = DefWindowProcA;
 
 LRESULT WINAPI DefWindowProcA_Hook(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
-  if (msg != WM_SYSCOMMAND) return DefWindowProcA_Original(h, msg, wParam, lParam);
-  return OnSysCommand(h, wParam,
-                      [&] { return DefWindowProcA_Original(h, msg, wParam, lParam); });
+  auto callOriginal = [&] { return DefWindowProcA_Original(h, msg, wParam, lParam); };
+  if (msg == WM_SYSCOMMAND) return OnSysCommand(h, wParam, callOriginal);
+  if (msg == WM_CLOSE) return OnDestroy(h, callOriginal);
+  return callOriginal();
 }
 
 // Paint tracking, used to decide when an opening window is ready. Costs one
@@ -956,18 +1007,13 @@ BOOL Wh_ModInit() {
   g_shutdownInProgress = (RtlDllShutdownInProgress_t)GetProcAddress(
       GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress");
   LoadSettings();
-  wchar_t exe[MAX_PATH] = L"";
-  GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  const wchar_t* exeName = wcsrchr(exe, L'\\');
-  g_inExplorer = _wcsicmp(exeName ? exeName + 1 : exe, L"explorer.exe") == 0;
 
   WindhawkUtils::SetFunctionHook(ShowWindow, ShowWindow_Hook, &ShowWindow_Original);
-  if (g_inExplorer) {
-    WindhawkUtils::SetFunctionHook(ShowWindowAsync, ShowWindowAsync_Hook, &ShowWindowAsync_Original);
-  }
+  WindhawkUtils::SetFunctionHook(ShowWindowAsync, ShowWindowAsync_Hook, &ShowWindowAsync_Original);
   WindhawkUtils::SetFunctionHook(SetWindowPlacement, SetWindowPlacement_Hook,
                                  &SetWindowPlacement_Original);
   WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Original);
+  WindhawkUtils::SetFunctionHook(MoveWindow, MoveWindow_Hook, &MoveWindow_Original);
   WindhawkUtils::SetFunctionHook(PostMessageW, PostMessageW_Hook, &PostMessageW_Original);
   WindhawkUtils::SetFunctionHook(PostMessageA, PostMessageA_Hook, &PostMessageA_Original);
   WindhawkUtils::SetFunctionHook(CreateWindowExW, CreateWindowExW_Hook,
@@ -1013,6 +1059,9 @@ void Wh_ModSettingsChanged() {
 void Wh_ModBeforeUninit() {
   g_unloading.store(true);
   Wake();
+  AcquireSRWLockExclusive(&g_ownShowLock);
+  if (g_ownShowHook) UnhookWindowsHookEx(std::exchange(g_ownShowHook, nullptr));
+  ReleaseSRWLockExclusive(&g_ownShowLock);
 }
 
 void Wh_ModUninit() {
