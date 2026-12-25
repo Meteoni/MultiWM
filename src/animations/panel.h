@@ -27,6 +27,9 @@ static const wchar_t kOverlayClass[] = L"MultiWMAnimationsOverlay";
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                        LPARAM lParam) {
   switch (msg) {
+    case WM_NCDESTROY:
+      RemovePropW(hwnd, L"NonRudeHWND");
+      break;
     case WM_NCHITTEST:
       return HTTRANSPARENT;
     case WM_MOUSEACTIVATE:
@@ -234,6 +237,9 @@ static bool CreateOverlay(Overlay* o) {
                             kOverlayClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
                             g_module, nullptr);
   if (!o->host) return false;
+  // It covers the whole monitor. Without this the shell takes it for a fullscreen
+  // app and turns on Do Not Disturb.
+  SetPropW(o->host, L"NonRudeHWND", (HANDLE)TRUE);
   SetLayeredWindowAttributes(o->host, 0, 255, LWA_ALPHA);
   if (!CreateComposition(o)) {
     DestroyOverlay(o);
