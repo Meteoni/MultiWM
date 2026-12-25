@@ -910,6 +910,24 @@ static TiledPlacementOutcome PlaceTiledWindow(
   return outcome;
 }
 
+// Announces to the animation mod the windows PlaceTiledWindow is about to move,
+// all before the first one moves (Platform::Windows::AnnounceMove). One it
+// leaves alone, or finds in place, isn't announced. Changes nothing.
+static void AnnounceTileMoves(
+    const Workspace& workspace, const std::vector<HWND>& active, const std::vector<RECT>& rects) {
+  for (size_t i = 0; i < std::min(active.size(), rects.size()); ++i) {
+    const HWND hwnd = active[i];
+    const WindowRecord* record = workspace.Find(hwnd);
+    RECT frame{};
+    if (!record || record->pinned || !record->canMove || Platform::Windows::IsSuspendedOrCloaked(hwnd) ||
+        Gestures::IsMoveSizeGestureInProgress(hwnd) || Platform::Windows::GhostWindowOf(hwnd) ||
+        !Platform::Windows::GetWindowFrameRect(hwnd, &frame) || Layout::RectsNear(frame, rects[i])) {
+      continue;
+    }
+    Platform::Windows::AnnounceMove(hwnd);
+  }
+}
+
 // Places current targets, observes the application's response, then commits
 // membership changes. A native constraint refresh or rollback requests another
 // pass. Replan after rollback deliberately does not save the rejected candidate.
@@ -922,6 +940,7 @@ static ArrangementStep ApplyWorkspacePlacements(
   std::vector<HWND> toForget;
   const std::vector<HWND> active = workspace.TiledWindows();
   const size_t count = std::min(active.size(), rects.size());
+  AnnounceTileMoves(workspace, active, rects);
   for (size_t i = 0; i < count; ++i) {
     const TiledPlacementOutcome outcome = PlaceTiledWindow(workspace, context, rects, active[i], rects[i]);
     if (outcome.stop == Stop::LayoutRollback) return ArrangementStep::Replan;

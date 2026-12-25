@@ -621,6 +621,30 @@ static HMONITOR GetCurrentManagedWindowMonitor(HWND hwnd) {
   return GetWindowPhysicalMonitor(hwnd);
 }
 
+// The animation mod's message-only window, one in each process whose windows it
+// animates, and the message that asks it to get `wParam`, a window of that
+// process, ready to move. The mod covers a window before MultiWM's SetWindowPos
+// moves it, which takes a frame or so; asked for a whole layout first, all apps
+// do that at the same time. Only a hint: a window that then doesn't move is
+// given back by the mod within a moment. The mod defines both names in its
+// window_anim/engine.h; keep the two the same.
+static constexpr wchar_t kAnimatorClass[] = L"WhCompositorWindowAnimationsAnimator";
+static constexpr UINT kPrepareMoveMsg = WM_APP + 2;
+
+// Tells the animation mod, where it runs, that MultiWM is about to move `hwnd`.
+// Posts and returns at once.
+static void AnnounceMove(HWND hwnd) {
+  DWORD processId = 0;
+  if (!GetWindowThreadProcessId(hwnd, &processId)) return;
+  for (HWND animator = nullptr; (animator = FindWindowExW(HWND_MESSAGE, animator, kAnimatorClass, nullptr));) {
+    DWORD animatorProcessId = 0;
+    if (GetWindowThreadProcessId(animator, &animatorProcessId) && animatorProcessId == processId) {
+      PostMessageW(animator, kPrepareMoveMsg, reinterpret_cast<WPARAM>(hwnd), 0);
+      return;
+    }
+  }
+}
+
 // Positions one observed HWND without mutating logical workspace state. The
 // resulting value object is folded into Workspace separately.
 // WM thread only. Input/output frames are physical screen pixels. A non-success

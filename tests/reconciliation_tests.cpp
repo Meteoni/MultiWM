@@ -2894,6 +2894,86 @@ static void RunDraggedWindowPlacementTests() {
   std::printf("Passed %u dragged window placement checks.\n", check.passed);
 }
 
+// Every window an arrangement moves is announced to the animation mod, before
+// the first one moves; one in place, dragged or cloaked isn't.
+static std::vector<HWND> g_announcedMoves;
+static HWND g_firstPlaced = nullptr;
+static size_t g_announcedBeforePlacing = 0;
+
+static void DrainAnnouncedMoves(HWND animator) {
+  MSG message;
+  while (PeekMessageW(&message, animator, Platform::Windows::kPrepareMoveMsg, Platform::Windows::kPrepareMoveMsg,
+                      PM_REMOVE)) {
+    g_announcedMoves.push_back(reinterpret_cast<HWND>(message.wParam));
+  }
+}
+
+static void RunAnnouncedMoveTests() {
+  CheckCounter check;
+  WNDCLASSW animatorClass{};
+  animatorClass.lpfnWndProc = DefWindowProcW;
+  animatorClass.hInstance = GetModuleHandleW(nullptr);
+  animatorClass.lpszClassName = Platform::Windows::kAnimatorClass;
+  check(RegisterClassW(&animatorClass) != 0, "register a stand-in for the animation mod's window class");
+  static HWND animator = nullptr;
+  animator = CreateWindowExW(0, animatorClass.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                             animatorClass.hInstance, nullptr);
+  check(animator != nullptr, "create the stand-in window");
+  {
+    FloatingWindowFixture fixture(check);
+    const HWND second = fixture.CreateTestWindow(nullptr);
+    const HWND third = fixture.CreateTestWindow(nullptr);
+    fixture.Seed(TileLayout::Columns);
+    Workspace workspace = fixture.Load();
+    for (HWND window : {second, third}) {
+      check(workspace.AdmitTiled(FloatingWindowFixture::Record(window)), "admit another tiled window");
+      workspace.MarkSettled(window);
+    }
+    g_workspaces.Save(fixture.key, workspace);
+
+    // Counts what was announced when the first window is placed.
+    const Placement::WindowPort savedPort = Placement::g_windowPort;
+    Placement::g_windowPort.place = [](HWND hwnd, bool canMove, const RECT& target, bool positionOnly,
+                                       const WindowConstraints* limitsQuery) {
+      if (!g_firstPlaced) {
+        g_firstPlaced = hwnd;
+        DrainAnnouncedMoves(animator);
+        g_announcedBeforePlacing = g_announcedMoves.size();
+      }
+      return Platform::Windows::PlaceWindowChecked(hwnd, canMove, target, positionOnly, limitsQuery);
+    };
+    auto arrange = [&] {
+      g_announcedMoves.clear();
+      g_firstPlaced = nullptr;
+      g_announcedBeforePlacing = 0;
+      Placement::ArrangeWorkspace(fixture.key);
+      DrainAnnouncedMoves(animator);
+    };
+    auto announced = [](HWND window) { return std::ranges::count(g_announcedMoves, window) == 1; };
+
+    arrange();
+    check(announced(fixture.hwnd) && announced(second) && announced(third) && g_announcedMoves.size() == 3,
+          "each window that moves is announced once");
+    check(g_announcedBeforePlacing == 3, "all are announced before the first is placed");
+    arrange();
+    check(g_announcedMoves.empty(), "windows already in place aren't announced");
+
+    FloatingWindowFixture::AppMove(fixture.hwnd, fixture.workArea.left + 300, fixture.workArea.top + 200, 500, 400);
+    FloatingWindowFixture::AppMove(second, fixture.workArea.left + 350, fixture.workArea.top + 200, 500, 400);
+    FloatingWindowFixture::AppMove(third, fixture.workArea.left + 400, fixture.workArea.top + 200, 500, 400);
+    Gestures::g_moveSize.startRects[second] = FloatingWindowFixture::Frame(second);
+    fixture.Cloak(third, true);
+    arrange();
+    check(announced(fixture.hwnd) && g_announcedMoves.size() == 1, "a dragged or cloaked window isn't announced");
+    fixture.Cloak(third, false);
+    Gestures::ClearMoveSizeSamples(second);
+    Placement::g_windowPort = savedPort;
+  }
+  DestroyWindow(animator);
+  UnregisterClassW(animatorClass.lpszClassName, animatorClass.hInstance);
+  std::printf("Passed %u announced move checks.\n", check.passed);
+}
+
 // Exercise completed BSP drags against actual displayed tiles, including
 // the constraint preflight that restores the old layout after a rejected drop.
 static void RunBspDragTests() {
@@ -8360,6 +8440,7 @@ int main() {
   RunOverflowRollbackSpotTests();
   RunDepartureProofTests();
   RunDraggedWindowPlacementTests();
+  RunAnnouncedMoveTests();
   RunOverlaySurfaceReleaseTests();
   RunToastIconTests();
   RunDirtyWindowShellQueryTests();

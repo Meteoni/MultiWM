@@ -278,6 +278,7 @@ WM thread message loop        app/wm_thread.h            HandleWmThreadMessage d
           ▼  model changed: save the Workspace, then
 placement/arrangement.h       ArrangeWorkspace, MarkArrangeDue, ArrangeDueWorkspaces
   │  Layout::BuildWorkspaceLayoutPlan    rectangles from saved ratios + minimum sizes
+  │  AnnounceTileMoves  tells the animation mod, if any, which windows are about to move
   ▼
 placement/leased_placement.h  PlaceUnderLease  place each window (PlaceWindowChecked: SetWindowPos,
   │                                            then observe), record the result, start its lease
