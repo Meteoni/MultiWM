@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
+#include <utility>
 
 #ifndef DWMWA_CLOAK
 #define DWMWA_CLOAK 13

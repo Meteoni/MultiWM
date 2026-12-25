@@ -304,12 +304,8 @@ static RtlDllShutdownInProgress_t g_shutdownInProgress = nullptr;
 // Open: cloak before the window becomes visible, show, hand over.
 // ---------------------------------------------------------------------------
 
-static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
-  Slot* a = ClaimSlot(h, kind, s);
-  if (!a) return nullptr;
-  // Marked before the cloak, so a window manager reacting to the cloak or the
-  // show already sees the mark. GiveBackWindow clears it.
-  MarkAnimationCloak(h);
+static void CloakForOpen(Slot* a) {
+  HWND h = a->target;
   if (GetCloakedFlags(h) & DWM_CLOAKED_APP) {
     // Chromium and friends cloak their window until the first frame; their
     // own uncloak becomes our ready signal.
@@ -319,8 +315,31 @@ static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
   } else {
     ClearAnimationCloak(h);
   }
+}
+
+static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
+  Slot* a = ClaimSlot(h, kind, s);
+  if (!a) return nullptr;
+  // Marked before the cloak, so a window manager reacting to the cloak or the
+  // show already sees the mark. GiveBackWindow clears it.
+  MarkAnimationCloak(h);
+  if (!IsIconic(h)) CloakForOpen(a);  // else see CloakOnRestore
   SetTransitionsDisabled(h, true);
   return a;
+}
+
+// A minimized window is cloaked during the restore, just before it leaves the
+// taskbar. After a display change (plugging in the charger can change the
+// refresh rate), Windows updates a minimized window's position as the restore
+// starts, but puts that off while the window is cloaked. It would then happen
+// at our uncloak, and minimize the window again.
+static thread_local Slot* t_restoring = nullptr;
+
+static LRESULT CALLBACK CloakOnRestore(int code, WPARAM wParam, LPARAM lParam) {
+  if (code == HCBT_MINMAX && t_restoring && (HWND)wParam == t_restoring->target) {
+    CloakForOpen(std::exchange(t_restoring, nullptr));
+  }
+  return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
 // Hands the window to the animation thread, or back if it was not shown.
@@ -463,9 +482,16 @@ static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
   Slot* a = BeginOpen(h, kind, s);
   if (!a) return callOriginal();
   g_showsInProgress.fetch_add(1);
+  HHOOK hook = nullptr;
+  if (IsIconic(h)) {
+    t_restoring = a;
+    hook = SetWindowsHookExW(WH_CBT, CloakOnRestore, nullptr, GetCurrentThreadId());
+  }
   auto result = callOriginal();
+  if (hook) UnhookWindowsHookEx(hook);
+  const bool missed = std::exchange(t_restoring, nullptr) == a;  // shown without the cloak
   g_showsInProgress.fetch_sub(1);
-  EndOpen(a, IsWindowVisible(h) && !IsIconic(h));
+  EndOpen(a, !missed && IsWindowVisible(h) && !IsIconic(h));
   return result;
 }
 
