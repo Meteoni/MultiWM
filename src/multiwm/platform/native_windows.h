@@ -696,16 +696,13 @@ static PlacementObservation PlaceWindowChecked(
     }
   }
 
-  RECT windowRect{}, extendedFrame{};
-  LONG offsetLeft = 0, offsetTop = 0, offsetRight = 0, offsetBottom = 0;
+  RECT windowRect{}, extendedFrame{}, margins{};
   if (GetWindowRect(hwnd, &windowRect) &&
       SUCCEEDED(DwmGetWindowAttribute(
           hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &extendedFrame, sizeof(extendedFrame)))) {
-    offsetLeft = extendedFrame.left - windowRect.left;
-    offsetTop = extendedFrame.top - windowRect.top;
-    offsetRight = windowRect.right - extendedFrame.right;
-    offsetBottom = windowRect.bottom - extendedFrame.bottom;
+    margins = SharedGeometry::FrameMargins(windowRect, extendedFrame);
   }
+  const RECT target = SharedGeometry::AddFrameMargins(targetRect, margins);
 
   // IsHungAppWindow lags behind a stopped message pump. Check that a foreign
   // thread answers before attempting a placement that can call into that thread.
@@ -753,15 +750,9 @@ static PlacementObservation PlaceWindowChecked(
   ++Diagnostics::g_runtime.counters.setWindowPosCalls;
   observation.placementIssued = true;
   BOOL placed = SetWindowPos(
-      hwnd, nullptr,
-      targetRect.left - offsetLeft,
-      targetRect.top - offsetTop,
-      positionOnly
-          ? 0
-          : targetRect.right - targetRect.left + offsetLeft + offsetRight,
-      positionOnly
-          ? 0
-          : targetRect.bottom - targetRect.top + offsetTop + offsetBottom,
+      hwnd, nullptr, target.left, target.top,
+      positionOnly ? 0 : target.right - target.left,
+      positionOnly ? 0 : target.bottom - target.top,
       SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE |
           SWP_NOSENDCHANGING | (positionOnly ? SWP_NOSIZE : 0));
   if (!placed) {

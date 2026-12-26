@@ -2,7 +2,8 @@
 //
 // MultiWM (64-bit, one writer) fills a named shared-memory section; the companion
 // (loaded into every process, 32- or 64-bit, many readers) maps it read-only.
-// Nothing ever flows back to MultiWM.
+// The section is one-way. What the companion tells MultiWM it leaves on the
+// window itself (shared/app_frame.h): the frame the app chose, and its placement.
 //
 // Both mods compile this file: only Windows and the standard library here.
 // Include shared/window_rules.h and shared/split_geometry.h first.

@@ -551,8 +551,6 @@ static void ResetHostSurface(MonitorHost& host) {
   }
 }
 
-static void ClearPreview();
-
 // Frees the hosts of monitors that are gone. Monitor handles change with the
 // display setup, so without this every reconnect would keep another
 // monitor-sized window and surface until shutdown.

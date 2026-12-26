@@ -2,8 +2,8 @@
 // new window is first shown (layout in shared/companion_snapshot.h).
 // Part of MultiWM's single source file; see the include order in src/multiwm/multiwm.cpp.
 //
-// One-way by design: MultiWM writes, the companion reads, and nothing MultiWM
-// does depends on the companion. If the section cannot be created, MultiWM runs
+// One-way by design: MultiWM writes and the companion reads. MultiWM also reads the
+// app frame the companion leaves on a window (AppFrame), but needs none. If the section cannot be created, MultiWM runs
 // exactly as without it.
 
 namespace CompanionSnapshot {

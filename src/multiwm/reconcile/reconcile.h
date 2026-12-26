@@ -875,15 +875,7 @@ static void DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArr
 
 static void EnumerateCurrentMonitors(std::vector<HMONITOR>& monitors) {
   // This helper means "current OS topology", not "merge more monitor handles".
-  monitors.clear();
-  EnumDisplayMonitors(
-      nullptr, nullptr,
-      [](HMONITOR monitor, HDC, LPRECT, LPARAM lParam) WINAPI -> BOOL {
-        auto* list = reinterpret_cast<std::vector<HMONITOR>*>(lParam);
-        AddUniqueMonitor(*list, monitor);
-        return TRUE;
-      },
-      reinterpret_cast<LPARAM>(&monitors));
+  monitors = Platform::Monitors::EnumLiveMonitors().handles;
 }
 
 // Native CurrentVirtualDesktopChanged is the authoritative workspace transition

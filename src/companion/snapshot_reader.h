@@ -171,24 +171,9 @@ static const CompanionAbi::TrackedWindowHint* FindTrackedWindow(const CompanionA
 // writer that stayed busy.
 static bool ReadHintInputs(HWND hwnd, const RECT& monitorRect, HintInputs* out, bool onOwnDesktop = false) {
   return ReadCurrentBody([&](const CompanionAbi::SnapshotBody& body) {
+    *out = {};
     out->flags = body.flags;
-    out->tracked = false;
-    out->intent = PlacementIntent::Admission;
     out->rules = g_reader.rules;
-    out->workspace.reset();
-    out->bspLayout = false;
-    out->bspArrivals.reset();
-    out->restoreFrame.reset();
-    out->restoreKind = CompanionAbi::RestoreFrameKind::Tile;
-    out->alwaysFloatFrame.reset();
-    out->alwaysFloatKind = CompanionAbi::RestoreFrameKind::Floating;
-    out->restoreSizeRule = 0;
-    out->restoreStartsFloating = false;
-    out->floatingArrival = out->canResize = out->hasAppFrame = false;
-    out->rememberedFloatingFrame.reset();
-    out->rememberedFloatingDpi = 0;
-    out->restoreFrameMargins.reset();
-    out->restoreMarginsDpi = 0;
     const auto* window = FindTrackedWindow(body, hwnd);
     const bool elsewhere = onOwnDesktop && window && !IsEqualGUID(window->desktopId, GUID{}) &&
                            !IsEqualGUID(window->desktopId, body.desktopId);
