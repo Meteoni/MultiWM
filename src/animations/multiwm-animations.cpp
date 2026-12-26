@@ -343,10 +343,25 @@ static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
 // refresh rate), Windows updates a minimized window's position as the restore
 // starts, but puts that off while the window is cloaked. It would then happen
 // at our uncloak, and minimize the window again.
+//
+// The update can minimize the window once more before the restore goes on.
+// Windows skips that for a visible window, but for one hidden in the tray it
+// focuses the next window, which then stays in front. So it is refused.
 static thread_local Slot* t_restoring = nullptr;
+static thread_local bool t_minimizeRefused = false;
+
+static bool IsMinimizeCmd(int cmd) {
+  return cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMINNOACTIVE ||
+         cmd == SW_FORCEMINIMIZE;
+}
 
 static LRESULT CALLBACK CloakOnRestore(int code, WPARAM wParam, LPARAM lParam) {
   if (code == HCBT_MINMAX && t_restoring && (HWND)wParam == t_restoring->target) {
+    if (IsMinimizeCmd(LOWORD(lParam))) {
+      Wh_Log(L"restore: refused a minimize inside it (command %d)", LOWORD(lParam));
+      t_minimizeRefused = true;
+      return 1;
+    }
     CloakForOpen(std::exchange(t_restoring, nullptr));
   }
   return CallNextHookEx(nullptr, code, wParam, lParam);
@@ -523,11 +538,15 @@ static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
   HHOOK hook = nullptr;
   if (IsIconic(h)) {
     t_restoring = a;
+    t_minimizeRefused = false;
     hook = SetWindowsHookExW(WH_CBT, CloakOnRestore, nullptr, GetCurrentThreadId());
   }
   auto result = callOriginal();
   if (hook) UnhookWindowsHookEx(hook);
   const bool missed = std::exchange(t_restoring, nullptr) == a;  // shown without the cloak
+  // No restore followed, so the app was showing the window minimized
+  // (SW_SHOWDEFAULT in an app started minimized).
+  if (missed && t_minimizeRefused) result = callOriginal();
   g_showsInProgress.fetch_sub(1);
   int showing = kShowing;
   if (a->state.compare_exchange_strong(showing, kClaimed)) {
@@ -612,15 +631,8 @@ static bool IsRestoreCmd(int cmd) {
 // hide, minimize and restore are translated to these commands.
 static int ClassifyShowCmd(HWND h, int cmd, const Settings& s) {
   const bool visible = IsWindowVisible(h) != FALSE;
-  switch (cmd) {
-    case SW_HIDE:
-      return visible && s.close && s.hideAsClose && !IsIconic(h) ? kHide : -1;
-    case SW_MINIMIZE:
-    case SW_SHOWMINIMIZED:
-    case SW_SHOWMINNOACTIVE:
-    case SW_FORCEMINIMIZE:
-      return visible && !IsIconic(h) && s.close && s.minimizeRestore ? kMinimize : -1;
-  }
+  if (cmd == SW_HIDE) return visible && s.close && s.hideAsClose && !IsIconic(h) ? kHide : -1;
+  if (IsMinimizeCmd(cmd)) return visible && !IsIconic(h) && s.close && s.minimizeRestore ? kMinimize : -1;
   if (!visible) return s.open ? kOpen : -1;
   if (IsIconic(h) && IsRestoreCmd(cmd) && s.open && s.minimizeRestore) return kRestore;
   return -1;
