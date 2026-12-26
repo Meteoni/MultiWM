@@ -92,7 +92,7 @@ struct WorkspaceInspector {
       add(r.constraints.maxWidth), add(r.constraints.maxHeight);
       add(r.ghostSize.cx), add(r.ghostSize.cy), add(r.lastPlacementResult);
       addRect(r.lastRequestedRect), addRect(r.lastObservedRect), add(r.sizeOrigin), add(r.appFrame.has_value());
-      addRect(r.floatingRect), add(r.floatingDpi), add(r.hasFloatingRect);
+      addRect(r.floatingFrame ? r.floatingFrame->rect : RECT{}), add(r.floatingFrame ? r.floatingFrame->dpi : 96), add(r.floatingFrame.has_value());
       add(r.suspensionReason);
     }
     return out;
@@ -122,9 +122,7 @@ WindowRecord NewRecord(int index) {
   WindowRecord record;
   record.hwnd = WindowAt(index);
   record.pid = 1;
-  record.floatingRect = {100 + 20 * index, 100, 500 + 20 * index, 400};
-  record.floatingDpi = 96;
-  record.hasFloatingRect = true;
+  record.floatingFrame = {{100 + 20 * index, 100, 500 + 20 * index, 400}, 96};
   return record;
 }
 
@@ -472,8 +470,8 @@ void CheckStep(const Workspace& before, const Workspace& after, const Op& op, Ve
     const WindowRecord* now = after.Find(hwnd);
     if (!now) continue;
     // Invariant 9: the remembered floating frame survives everything else.
-    verdict.Require(!old.hasFloatingRect || (now->hasFloatingRect && EqualRect(&now->floatingRect, &old.floatingRect) &&
-                                             now->floatingDpi == old.floatingDpi),
+    verdict.Require(!old.floatingFrame || (now->floatingFrame && EqualRect(&now->floatingFrame->rect, &old.floatingFrame->rect) &&
+                                             now->floatingFrame->dpi == old.floatingFrame->dpi),
                     "a remembered floating frame survives");
     if (op.window >= 0 && hwnd == WindowAt(op.window)) continue;
     verdict.Require(now->state == old.state && now->pinned == old.pinned && now->alwaysFloating == old.alwaysFloating &&
@@ -738,8 +736,9 @@ std::vector<HWND> TiledWithout(const Workspace& ws, HWND hwnd) {
 // What a window takes with it to another workspace.
 bool KeepsItself(const WindowRecord& a, const WindowRecord& b) {
   return a.pid == b.pid && a.state == b.state && a.suspensionReason == b.suspensionReason && a.pinned == b.pinned &&
-         a.alwaysFloating == b.alwaysFloating && a.hasFloatingRect == b.hasFloatingRect &&
-         EqualRect(&a.floatingRect, &b.floatingRect) && a.floatingDpi == b.floatingDpi &&
+         a.alwaysFloating == b.alwaysFloating && a.floatingFrame.has_value() == b.floatingFrame.has_value() &&
+         (!a.floatingFrame || (EqualRect(&a.floatingFrame->rect, &b.floatingFrame->rect) &&
+                               a.floatingFrame->dpi == b.floatingFrame->dpi)) &&
          a.constraints.valid == b.constraints.valid && a.constraints.minWidth == b.constraints.minWidth &&
          a.constraints.minHeight == b.constraints.minHeight;
 }

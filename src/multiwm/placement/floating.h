@@ -213,15 +213,15 @@ static std::optional<FloatingTarget> PlanFloatingTarget(
     const RECT& app = record->appFrame->frame;
     request.current = SIZE{SharedGeometry::Width(app), SharedGeometry::Height(app)};
   }
-  if (record->hasFloatingRect) {
-    const int sourceDpi = static_cast<int>(record->floatingDpi ? record->floatingDpi : 96);
+  if (record->floatingFrame) {
+    const int sourceDpi = static_cast<int>(record->floatingFrame->dpi);
     const int dpi = static_cast<int>(targetDpi);
-    request.remembered = SIZE{MulDiv(SharedGeometry::Width(record->floatingRect), dpi, sourceDpi),
-                              MulDiv(SharedGeometry::Height(record->floatingRect), dpi, sourceDpi)};
+    request.remembered = SIZE{MulDiv(SharedGeometry::Width(record->floatingFrame->rect), dpi, sourceDpi),
+                              MulDiv(SharedGeometry::Height(record->floatingFrame->rect), dpi, sourceDpi)};
   }
   // A remembered size wins over rules, so they are only looked up when needed.
   const bool usesRules =
-      request.source != SharedGeometry::FloatingSizeSource::Remembered || !record->hasFloatingRect;
+      request.source != SharedGeometry::FloatingSizeSource::Remembered || !record->floatingFrame;
   if (usesRules && RuntimeLifecycle::IsAutomaticMode()) {
     if (const WindowRule* rule =
             Platform::Windows::FindMatchingWindowRule(hwnd, WindowRuleTreatment::FloatingPlacementOverride)) {
@@ -244,16 +244,16 @@ static std::optional<FloatingTarget> PlanFloatingTarget(
     request.center = hint.anchor;
   } else if ((restoreWorkspaceFrame || hint.intent == FloatingPlacementIntent::PassiveRestore ||
               hint.intent == FloatingPlacementIntent::FailureCenter) &&
-             record->hasFloatingRect &&
-             MonitorFromRect(&record->floatingRect, MONITOR_DEFAULTTONULL) == monitor) {
-    const POINT center = SharedGeometry::RectCenter(record->floatingRect);
+             record->floatingFrame &&
+             MonitorFromRect(&record->floatingFrame->rect, MONITOR_DEFAULTTONULL) == monitor) {
+    const POINT center = SharedGeometry::RectCenter(record->floatingFrame->rect);
     if (!restoresAppSize ||
         CanGrabFloatingFrame(SharedGeometry::CenteredRect(center, request.current->cx, request.current->cy), targetDpi)) {
       request.center = center;
     }
-    if (restoreWorkspaceFrame && !restoresAppSize && record->floatingDpi == targetDpi &&
+    if (restoreWorkspaceFrame && !restoresAppSize && record->floatingFrame->dpi == targetDpi &&
         (request.canResize || hasCurrent)) {
-      savedFrame = record->floatingRect;
+      savedFrame = record->floatingFrame->rect;
     }
   }
 
@@ -648,11 +648,11 @@ static void AwaitRememberedFloatingFrames(Workspace& workspace, UINT dpi) {
   if (workspace.Layout() != TileLayout::Floating) return;
   for (HWND hwnd : workspace.TiledWindows()) {
     const WindowRecord* record = workspace.Find(hwnd);
-    if (record && record->hasFloatingRect) {
+    if (record && record->floatingFrame) {
       workspace.AwaitFloatingPlacement(hwnd, {FloatingPlacementIntent::RestoreWorkspaceFrame});
     } else {
       RememberShownFrame(workspace, hwnd, dpi);
-      if (record && record->hasFloatingRect) workspace.KeepSizeWhenFloating(hwnd);
+      if (record && record->floatingFrame) workspace.KeepSizeWhenFloating(hwnd);
     }
   }
 }

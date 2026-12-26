@@ -158,6 +158,12 @@ static uint64_t NextTilingGeneration() {
 
 enum class SizeOrigin { Tile, App, Chosen };
 
+// A floating frame in physical screen pixels, and the DPI it was captured at.
+struct FloatingFrame {
+  RECT rect{};
+  UINT dpi = 96;
+};
+
 struct WindowRecord {
   HWND hwnd = nullptr;
   DWORD pid = 0;
@@ -210,12 +216,10 @@ struct WindowRecord {
   std::optional<AppFrame::Sample> appFrame;
   DWORD companionAppFrameRevision = 0;
 
-  // Last meaningful floating frame in physical screen pixels. Its monitor is
-  // the one holding the rectangle; the capture DPI lets migration restore its
-  // size sensibly across per-monitor scaling.
-  RECT floatingRect{};
-  UINT floatingDpi = 96;
-  bool hasFloatingRect = false;
+  // Last meaningful floating frame. Its monitor is the one holding the
+  // rectangle; the capture DPI lets migration restore its size sensibly across
+  // per-monitor scaling.
+  std::optional<FloatingFrame> floatingFrame;
 
   // Only meaningful while state == Suspended.
   SuspensionReason suspensionReason = SuspensionReason::None;

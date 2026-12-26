@@ -2124,10 +2124,8 @@ static void RunInactiveRestorePublicationTests() {
   WindowRecord remembered = *floating.Find(hwndOf(0x8000));
   floating.Forget(remembered.hwnd);
   remembered.canResize = true;
-  remembered.floatingRect = {metrics.workArea.left + 100, metrics.workArea.top + 80, metrics.workArea.left + 700,
-                             metrics.workArea.top + 580};
-  remembered.floatingDpi = metrics.dpi;
-  remembered.hasFloatingRect = true;
+  remembered.floatingFrame = {{metrics.workArea.left + 100, metrics.workArea.top + 80, metrics.workArea.left + 700,
+                             metrics.workArea.top + 580}, metrics.dpi};
   remembered.constraints = WindowConstraints{100, 100, metrics.dpi, true};
   floating.AdmitTiled(remembered);
   floating.Suspend(remembered.hwnd, SuspensionReason::Minimized);
@@ -2377,8 +2375,7 @@ static void RunTrackedWindowPublicationTests() {
   WindowRecord floating;
   floating.hwnd = reinterpret_cast<HWND>(0x70001004);
   floating.pid = 654;
-  floating.floatingRect = {100, 100, 700, 500};
-  floating.hasFloatingRect = true;
+  floating.floatingFrame = {{100, 100, 700, 500}};
   workspace.AdmitFloating(floating);
   g_workspaces.Save(source, workspace);
   const auto plans = Diagnostics::g_runtime.counters.layoutPlansBuilt;
@@ -2417,8 +2414,8 @@ static void RunTrackedWindowPublicationTests() {
   Workspace migrated;
   migrated.AdmitMigrated(*workspace.Find(floating.hwnd));
   check(migrated.Find(floating.hwnd)->state == ManageState::Floating && migrated.ActiveCount() == 0 &&
-            migrated.Find(floating.hwnd)->hasFloatingRect &&
-            EqualRect(&migrated.Find(floating.hwnd)->floatingRect, &floating.floatingRect),
+            migrated.Find(floating.hwnd)->floatingFrame &&
+            EqualRect(&migrated.Find(floating.hwnd)->floatingFrame->rect, &floating.floatingFrame->rect),
         "migration retains explicit floating treatment and remembered geometry");
   Workspace outOfDate;
   outOfDate.AdmitTiled(tiled);

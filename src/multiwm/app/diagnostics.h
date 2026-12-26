@@ -536,11 +536,11 @@ static DiagnosticRecordAudit DiagnosticDumpWindowRecord(
   report.Line(L"      lastRequested=%ls", DiagnosticRectString(record.lastRequestedRect).c_str());
   report.Line(L"      lastObserved =%ls", DiagnosticRectString(record.lastObservedRect).c_str());
 
-  if (record.hasFloatingRect) {
+  if (record.floatingFrame) {
     report.Line(
         L"      floatingGeometry=%ls dpi=%u monitor=%p",
-        DiagnosticRectString(record.floatingRect).c_str(), record.floatingDpi,
-        reinterpret_cast<void*>(MonitorFromRect(&record.floatingRect, MONITOR_DEFAULTTONULL)));
+        DiagnosticRectString(record.floatingFrame->rect).c_str(), record.floatingFrame->dpi,
+        reinterpret_cast<void*>(MonitorFromRect(&record.floatingFrame->rect, MONITOR_DEFAULTTONULL)));
   } else {
     report.Line(L"      floatingGeometry=none");
   }

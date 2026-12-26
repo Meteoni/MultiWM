@@ -416,9 +416,9 @@ static void SetFloatingArrival(const WindowRecord& record, TileLayout layout, Co
   hint->floatingArrival = Reconcile::ArrivalNeedsFloatingFrame(layout, record) ? 1 : 0;
   hint->canResize = record.canResize ? 1 : 0;
   hint->hasAppFrame = record.appFrame ? 1 : 0;
-  if (record.hasFloatingRect) {
-    hint->floatingFrame = record.floatingRect;
-    hint->floatingDpi = record.floatingDpi ? record.floatingDpi : 96;  // As PlanFloatingTarget reads it.
+  if (record.floatingFrame) {
+    hint->floatingFrame = record.floatingFrame->rect;
+    hint->floatingDpi = record.floatingFrame->dpi;
   }
 }
 

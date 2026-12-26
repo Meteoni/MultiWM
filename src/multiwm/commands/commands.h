@@ -509,7 +509,6 @@ static void PrepareToTileAgain(const DesktopMonitorKey& key, HMONITOR monitor, W
   if (!layout) return;
   Placement::g_pendingProofs.DiscardLayoutMutation(key);
   Placement::RememberFloatingLayoutFrames(workspace, Platform::Monitors::GetMonitorEffectiveDpi(monitor));
-  for (HWND hwnd : workspace.TiledWindows()) Placement::CancelConformanceLease(hwnd);
   workspace.SetLayout(*layout);
   g_workspaces.Save(key, workspace);
 }

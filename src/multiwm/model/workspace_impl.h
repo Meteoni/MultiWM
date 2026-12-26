@@ -56,10 +56,11 @@ bool Workspace::Validate(
     if (record.hwnd && record.hwnd != hwnd) {
       fail(L"WindowRecord hwnd field disagrees with record-map key", hwnd);
     }
-    if (record.hasFloatingRect &&
-        (record.floatingRect.right <= record.floatingRect.left ||
-         record.floatingRect.bottom <= record.floatingRect.top || !record.floatingDpi)) {
+    if (record.floatingFrame && (IsRectEmpty(&record.floatingFrame->rect) || !record.floatingFrame->dpi)) {
       fail(L"remembered floating geometry is invalid", hwnd);
+    }
+    if ((record.state == ManageState::Suspended) != (record.suspensionReason != SuspensionReason::None)) {
+      fail(L"suspension reason disagrees with the record's state", hwnd);
     }
     if (record.alwaysFloating && record.state != ManageState::Floating) {
       fail(L"Always-floating record is not Floating", hwnd);
@@ -422,14 +423,12 @@ bool Workspace::RememberFloatingGeometry(HWND hwnd, const RECT& frame, UINT dpi)
   if (!record || frame.right <= frame.left || frame.bottom <= frame.top) return false;
 
   const UINT normalizedDpi = dpi ? dpi : 96;
-  if (record->hasFloatingRect && EqualRect(&record->floatingRect, &frame) &&
-      record->floatingDpi == normalizedDpi) {
+  if (record->floatingFrame && EqualRect(&record->floatingFrame->rect, &frame) &&
+      record->floatingFrame->dpi == normalizedDpi) {
     return false;
   }
 
-  record->floatingRect = frame;
-  record->floatingDpi = normalizedDpi;
-  record->hasFloatingRect = true;
+  record->floatingFrame = FloatingFrame{frame, normalizedDpi};
   DebugValidateMutation(L"Workspace::RememberFloatingGeometry");
   return true;
 }

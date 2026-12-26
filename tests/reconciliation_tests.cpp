@@ -1042,7 +1042,7 @@ static void RunPinnedWindowTests() {
         "the remaining tile closes the gap");
   const RECT pinFrame = FloatingWindowFixture::Frame(hwnd);
   const POINT pinCenter{(pinFrame.left + pinFrame.right) / 2, (pinFrame.top + pinFrame.bottom) / 2};
-  check(!record->pendingFloatingPlacement && record->hasFloatingRect && EqualRect(&record->floatingRect, &pinFrame) &&
+  check(!record->pendingFloatingPlacement && record->floatingFrame && EqualRect(&record->floatingFrame->rect, &pinFrame) &&
             std::abs(pinCenter.x - fixture.center.x) <= 1 && std::abs(pinCenter.y - fixture.center.y) <= 1,
         "the pin leaves its tile centered at its floating size, as Float does");
   check(!suspended.ActivateTiled(hwnd) && !suspended.Float(hwnd) && !suspended.Restore(hwnd),
@@ -1094,7 +1094,7 @@ static void RunPinnedWindowTests() {
   const Workspace restored = fixture.Load();
   check(restored.TiledWindows() == home.TiledWindows() && restored.GridWeights() == home.GridWeights() &&
             restored.Find(hwnd) && !restored.Find(hwnd)->pinned, "unpinning at home restores the same slot and weights");
-  check(restored.Find(hwnd)->hasFloatingRect && EqualRect(&restored.Find(hwnd)->floatingRect, &movedFrame),
+  check(restored.Find(hwnd)->floatingFrame && EqualRect(&restored.Find(hwnd)->floatingFrame->rect, &movedFrame),
         "unpinning remembers where the user left the pin as its floating frame");
 
   for (const ManagementMode mode : {ManagementMode::Automatic, ManagementMode::Manual}) {
@@ -1310,7 +1310,7 @@ static void RunFloatingLeaseTests() {
   auto lease = [&] { return FloatingWindowFixture::Lease(hwnd); };
   auto remembered = [&] {
     const WindowRecord* record = f.Load().Find(hwnd);
-    return record && record->hasFloatingRect ? record->floatingRect : RECT{};
+    return record && record->floatingFrame ? record->floatingFrame->rect : RECT{};
   };
   auto appShift = [&](LONG dx) {
     const RECT r = FloatingWindowFixture::Frame(hwnd);
@@ -1629,8 +1629,8 @@ static void RunArrowKeyCommandTests() {
   for (int i = 0; i < 100; ++i) MoveToward(Direction::Right, first);
   const Workspace moved = f.Load();
   const WindowRecord* record = moved.Find(first);
-  check(frame(first).right == f.workArea.right && record && record->hasFloatingRect &&
-            Layout::RectsNear(record->floatingRect, frame(first), 0),
+  check(frame(first).right == f.workArea.right && record && record->floatingFrame &&
+            Layout::RectsNear(record->floatingFrame->rect, frame(first), 0),
         "moves stop at the work area's edge, and the frame is remembered");
   Workspace atEdge = f.Load();
   check(Placement::StepFloatingWindowToward(f.key, atEdge, first, Direction::Right, false) ==
@@ -1825,7 +1825,7 @@ static void RunFirstFloatingSizeTests() {
   const RECT defaultFrame = f.Centered(defaultWidthDip, defaultHeightDip);
 
   WindowRecord record = Platform::Windows::MakeWindowRecord(hwnd);
-  check(!record.hasFloatingRect, "a newly recorded window has no floating frame");
+  check(!record.floatingFrame, "a newly recorded window has no floating frame");
   record.canResize = true;  // The invisible test window has no sizing border.
   Workspace workspace;
   workspace.SetLayout(TileLayout::Columns);
@@ -1920,8 +1920,8 @@ static void RunFirstFloatingSizeTests() {
     check(Reconcile::ReadoptFloatingSnapshot(current, {hwnd}, f.metrics.dpi) && current.IsTiled(hwnd),
           "Tile Workspace re-tiles the floating window");
     const WindowRecord* readopted = current.Find(hwnd);
-    check(readopted && readopted->hasFloatingRect && EqualRect(&readopted->floatingRect, &appFrame) &&
-              readopted->floatingDpi == f.metrics.dpi,
+    check(readopted && readopted->floatingFrame && EqualRect(&readopted->floatingFrame->rect, &appFrame) &&
+              readopted->floatingFrame->dpi == f.metrics.dpi,
           "Tile Workspace remembers the frame the app gave the window, not only a dragged one");
   }
 
@@ -1933,8 +1933,8 @@ static void RunFirstFloatingSizeTests() {
   {
     const Workspace left = f.Load();
     const WindowRecord* member = left.Find(hwnd);
-    check(left.Layout() == TileLayout::Columns && member && member->hasFloatingRect &&
-              EqualRect(&member->floatingRect, &floatingLayoutFrame),
+    check(left.Layout() == TileLayout::Columns && member && member->floatingFrame &&
+              EqualRect(&member->floatingFrame->rect, &floatingLayoutFrame),
           "leaving the Floating layout remembers where the app had put the window");
   }
   FloatingWindowFixture::ClearLeases();
@@ -2019,7 +2019,7 @@ static void RunFreshSizeLimitTests() {
   RunLeaseRepair(hwnd);
   const RECT afterRepair = frame();
   check(EqualRect(&appFrame, &afterRepair) && !FloatingWindowFixture::Lease(hwnd) &&
-            Layout::RectsNear(record().floatingRect, appFrame),
+            Layout::RectsNear(record().floatingFrame->rect, appFrame),
         "a window grown to its raised minimum isn't squeezed back; its frame is remembered");
 
   FloatingWindowFixture::ClearLeases();
@@ -2214,12 +2214,12 @@ static void RunTileWorkspaceToggleTests() {
   {
     Workspace partly = workspace;
     Reconcile::RememberFramesBeforeTiling(partly, {f.hwnd}, f.metrics.dpi);
-    check(!partly.Find(f.hwnd)->hasFloatingRect && partly.Find(second)->hasFloatingRect,
+    check(!partly.Find(f.hwnd)->floatingFrame && partly.Find(second)->floatingFrame,
           "only windows Tile Workspace didn't know have their frames remembered");
   }
   Reconcile::RememberFramesBeforeTiling(workspace, {}, f.metrics.dpi);
-  check(EqualRect(&workspace.Find(f.hwnd)->floatingRect, &firstBefore) &&
-            EqualRect(&workspace.Find(second)->floatingRect, &secondBefore),
+  check(EqualRect(&workspace.Find(f.hwnd)->floatingFrame->rect, &firstBefore) &&
+            EqualRect(&workspace.Find(second)->floatingFrame->rect, &secondBefore),
         "Tile Workspace remembers where each new window was");
   for (HWND window : {f.hwnd, second}) workspace.MarkSettled(window);
   g_workspaces.Save(f.key, workspace);
@@ -2254,7 +2254,7 @@ static void RunTileWorkspaceToggleTests() {
   {
     const Workspace again = f.Load();
     check(again.Layout() == TileLayout::Rows && !again.PausedLayout() &&
-              EqualRect(&again.Find(second)->floatingRect, &moved),
+              EqualRect(&again.Find(second)->floatingFrame->rect, &moved),
           "the next press tiles again in that layout, remembering where each window is now");
   }
 
@@ -2330,8 +2330,8 @@ static void RunPauseWorkspaceTests() {
     const Workspace paused = f.Load();
     check(paused.Layout() == TileLayout::Floating && paused.PausedLayout() == TileLayout::Columns,
           "Pause Tiling pauses the workspace, keeping its layout");
-    check(EqualRect(&paused.Find(f.hwnd)->floatingRect, &firstTile) &&
-              EqualRect(&paused.Find(second)->floatingRect, &secondTile),
+    check(EqualRect(&paused.Find(f.hwnd)->floatingFrame->rect, &firstTile) &&
+              EqualRect(&paused.Find(second)->floatingFrame->rect, &secondTile),
           "and remembers where each window is, for a restore while paused");
     check(paused.WindowsAwaitingFloatingPlacement().empty(), "it moves no window");
   }
@@ -2387,8 +2387,8 @@ static void RunPauseWorkspaceTests() {
   const RECT arrivalWhilePaused = FloatingWindowFixture::Frame(arrival);
   Commands::TogglePauseWorkspace(monitor);
   const Workspace resumedWithArrival = f.Load();
-  check(resumedWithArrival.IsTiled(arrival) && resumedWithArrival.Find(arrival)->hasFloatingRect &&
-            EqualRect(&resumedWithArrival.Find(arrival)->floatingRect, &arrivalWhilePaused),
+  check(resumedWithArrival.IsTiled(arrival) && resumedWithArrival.Find(arrival)->floatingFrame &&
+            EqualRect(&resumedWithArrival.Find(arrival)->floatingFrame->rect, &arrivalWhilePaused),
         "resuming tiles the new window and remembers where it was while paused");
 
   // Choosing the Floating layout for a paused workspace ends the pause.
@@ -2411,8 +2411,8 @@ static void RunPauseWorkspaceTests() {
   g_wm.managementMode = ManagementMode::Automatic;
   Reconcile::DiscoverWorkspaceWindows(monitor, f.key.desktopId, {lateArrival}, {}, true);
   const Workspace joined = f.Load();
-  check(joined.IsTiled(lateArrival) && joined.Find(lateArrival)->hasFloatingRect &&
-            EqualRect(&joined.Find(lateArrival)->floatingRect, &lateArrivalFrame),
+  check(joined.IsTiled(lateArrival) && joined.Find(lateArrival)->floatingFrame &&
+            EqualRect(&joined.Find(lateArrival)->floatingFrame->rect, &lateArrivalFrame),
         "discovery at resume remembers the frame of a window that had yet to be admitted");
   g_wm.managementMode = ManagementMode::Manual;
 
@@ -2460,7 +2460,7 @@ static void RunPauseWorkspaceTests() {
   check(Layout::RectsNear(FloatingWindowFixture::Frame(second), spot, 1),
         "switching to Floating restores a reachable frame wider than the work area");
   check(Layout::RectsNear(FloatingWindowFixture::Frame(f.hwnd), stayingTile, 1) &&
-            EqualRect(&f.Load().Find(f.hwnd)->floatingRect, &stayingTile),
+            EqualRect(&f.Load().Find(f.hwnd)->floatingFrame->rect, &stayingTile),
         "and leaves one without where it is, remembering that, rather than centring it");
 
   // The body is still on this monitor, but the top of the window is above
@@ -2547,7 +2547,7 @@ static void RunFloatAndTileWindowTests() {
     const Workspace floated = f.Load();
     const WindowRecord* record = floated.Find(second);
     check(Layout::RectsNear(FloatingWindowFixture::Frame(second), before, 1) && record &&
-              EqualRect(&record->floatingRect, &before),
+              EqualRect(&record->floatingFrame->rect, &before),
           "in Manual mode Float Focused returns the window to its frame from before tiling, and keeps it");
     g_wm.managementMode = ManagementMode::Automatic;
     check(Commands::FloatFocusedPlacement().intent == Placement::FloatingPlacementIntent::CenterWithFloatingSize,
@@ -2568,8 +2568,8 @@ static void RunFloatAndTileWindowTests() {
   {
     const Workspace marked = f.Load();
     const WindowRecord* record = marked.Find(second);
-    check(record && record->state == ManageState::Floating && record->hasFloatingRect &&
-              EqualRect(&record->floatingRect, &member) &&
+    check(record && record->state == ManageState::Floating && record->floatingFrame &&
+              EqualRect(&record->floatingFrame->rect, &member) &&
               Layout::RectsNear(FloatingWindowFixture::Frame(second), member, 1),
           "in the Floating layout it stays where it is, marked as floating");
   }
@@ -2616,7 +2616,7 @@ static void RunFloatAndTileWindowTests() {
   {
     const Workspace tiled = f.Load();
     const WindowRecord* record = tiled.Find(second);
-    check(record && EqualRect(&record->floatingRect, &spot),
+    check(record && EqualRect(&record->floatingFrame->rect, &spot),
           "tiling a minimized floating window keeps its floating frame");
     check(record && record->state == ManageState::Suspended &&
               record->suspensionReason == SuspensionReason::Minimized &&
@@ -4805,7 +4805,7 @@ static void RunUnresponsiveFloatingPlacementTests() {
   Placement::ArrangeWorkspace(f.key);
   check(lease() != nullptr, "the busy window gets a retry lease");
   runDeadline();
-  check(!lease() && record().pendingFloatingPlacement && !record().hasFloatingRect && !centered(),
+  check(!lease() && record().pendingFloatingPlacement && !record().floatingFrame && !centered(),
         "a deadline while the app doesn't answer keeps it waiting, without adopting where it is");
   check(resume(), "the app answers");
   check(pause(), "pause it once more");
@@ -5447,7 +5447,7 @@ static void RunRuleFloatedSizeTests() {
     RECT now = FloatingWindowFixture::Frame(hwnd);
     check(sizeIs(now, 520, 360) && IsCenteredIn(now, f.center), what);
     check(lease() && Layout::RectsNear(lease()->expectedRect, now) && lease()->expiresAtTickMs == deadline &&
-              Layout::RectsNear(f.Load().Find(hwnd)->floatingRect, now),
+              Layout::RectsNear(f.Load().Find(hwnd)->floatingFrame->rect, now),
           "the lease and the remembered frame follow the app's size; the deadline doesn't move");
     // The companion centres the new size itself: nothing is left to repair.
     const unsigned attempts = lease()->attempts;
@@ -6527,7 +6527,7 @@ static void RunFloatingSizeOriginTests() {
 
   tile();
   // The companion can have put a new window exactly on its first tile.
-  const RECT rememberedBeforeAdmission = f.Load().Find(hwnd)->floatingRect;
+  const RECT rememberedBeforeAdmission = f.Load().Find(hwnd)->floatingFrame.value_or(Model::FloatingFrame{}).rect;
   f.Seed(TileLayout::Columns);
   Workspace workspace = f.Load();
   workspace.RememberFloatingGeometry(hwnd, rememberedBeforeAdmission, f.metrics.dpi);
@@ -6581,7 +6581,7 @@ static void RunFloatingSizeOriginTests() {
   }
 
   tile();
-  const RECT remembered = f.Load().Find(hwnd)->floatingRect;
+  const RECT remembered = f.Load().Find(hwnd)->floatingFrame->rect;
   const RECT tiled = frame();
   {
     ScriptedWindows windows;
@@ -6595,7 +6595,7 @@ static void RunFloatingSizeOriginTests() {
   }
   f.SetWindowDesktop(f.key.desktopId, hwnd);
   Reconcile::ReconcileSettledKnownWindows({hwnd}, false);
-  check(!f.Load().Find(hwnd)->pinned && EqualRect(&f.Load().Find(hwnd)->floatingRect, &remembered),
+  check(!f.Load().Find(hwnd)->pinned && EqualRect(&f.Load().Find(hwnd)->floatingFrame->rect, &remembered),
         "unpinning after an unanswered placement preserves the remembered floating frame");
 
   FloatingWindowFixture::ClearLeases();

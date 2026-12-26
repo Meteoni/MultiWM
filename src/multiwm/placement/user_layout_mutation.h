@@ -324,8 +324,6 @@ static bool CommitUserLayoutMutation(const UserLayoutMutation& mutation, Workspa
   const bool isFloating = candidate.Layout() == TileLayout::Floating;
   if (wasFloating && !isFloating) {
     RememberFloatingLayoutFrames(candidate, Platform::Monitors::GetMonitorEffectiveDpi(mutation.monitor));
-    // Floating leases end with the layout; tiling places every window afresh.
-    for (HWND hwnd : candidate.TiledWindows()) CancelConformanceLease(hwnd);
   } else if (!wasFloating && isFloating) {
     // Placed by the arrangement below.
     AwaitRememberedFloatingFrames(candidate, Platform::Monitors::GetMonitorEffectiveDpi(mutation.monitor));
