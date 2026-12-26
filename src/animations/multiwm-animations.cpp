@@ -318,8 +318,9 @@ static void CloakForOpen(Slot* a) {
   HWND h = a->target;
   if (GetCloakedFlags(h) & DWM_CLOAKED_APP) {
     // Chromium and friends cloak their window until the first frame; their
-    // own uncloak becomes our ready signal.
-    a->appCloak.store(1);
+    // own uncloak becomes our ready signal. It may already have been recorded.
+    int none = -1;
+    a->appCloak.compare_exchange_strong(none, 1);
   } else if (SetCloak(h, true)) {
     a->cloakedByUs.store(true);
   } else {
@@ -511,9 +512,7 @@ static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
     // moving continues its animation; anything else on an animating window
     // passes.
     if (IsOpenKind(kind) || !HoldsCloak(opening->kind)) return callOriginal();
-    HWND expected = h;
-    if (!opening->key.compare_exchange_strong(expected, nullptr)) return callOriginal();
-    cloak = CloakOf(opening);
+    if (!TakeOver(opening, h, &cloak)) return callOriginal();
     taken = true;
     Wake();
   }
@@ -994,12 +993,15 @@ BOOL WINAPI EndPaint_Hook(HWND h, const PAINTSTRUCT* ps) {
 HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND h, DWORD attr, LPCVOID data, DWORD size) {
   if (attr == DWMWA_CLOAK && data && size >= sizeof(BOOL) && !t_bypass) {
     const bool cloak = *(const BOOL*)data != FALSE;
-    if (Slot* a = FindSlot(h)) {
+    EnterCriticalSection(&g_cloakLock);
+    Slot* a = FindSlot(h);
+    if (a) {
       a->appCloak.store(cloak ? 1 : 0);
-      if (!cloak) {
-        a->appUncloaked.store(true);
-        Wake();
-      }
+      if (!cloak) a->appUncloaked.store(true);
+    }
+    LeaveCriticalSection(&g_cloakLock);
+    if (a) {
+      Wake();
       return S_OK;
     }
     if (cloak && HooksActive() && GetWindowThreadProcessId(h, nullptr) == GetCurrentThreadId()) {
@@ -1044,6 +1046,7 @@ BOOL Wh_ModInit() {
       (LPCWSTR)&OverlayWndProc, (HMODULE*)&g_module);
   g_shutdownInProgress = (RtlDllShutdownInProgress_t)GetProcAddress(
       GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress");
+  InitializeCriticalSection(&g_cloakLock);
   LoadSettings();
 
   WindhawkUtils::SetFunctionHook(ShowWindow, ShowWindow_Hook, &ShowWindow_Original);
@@ -1118,4 +1121,5 @@ void Wh_ModUninit() {
     CloseHandleAndClear(a.gateEvent);
     CloseHandleAndClear(a.contentEvent);
   }
+  DeleteCriticalSection(&g_cloakLock);
 }

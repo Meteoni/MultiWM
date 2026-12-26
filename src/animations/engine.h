@@ -226,12 +226,31 @@ static void GiveBackWindow(HWND h, const Cloak& c) {
   SetTransitionsDisabled(h, false);
 }
 
+// Held while a slot gives up its window and while a hook records what the app
+// asks of the cloak. The app's request is then either recorded before the window
+// is given back, or applied after it; between the two it would be undone, and
+// the window could stay invisible. Re-entrant (not an SRWLOCK), because Windows
+// can call the app back on this thread when the cloak changes.
+static CRITICAL_SECTION g_cloakLock;
+
+// Takes window `h` from the slot, if it still owns it, for a close to continue.
+static bool TakeOver(Slot* a, HWND h, Cloak* cloak) {
+  EnterCriticalSection(&g_cloakLock);
+  HWND expected = h;
+  const bool owned = a->key.compare_exchange_strong(expected, nullptr);
+  if (owned) *cloak = CloakOf(a);
+  LeaveCriticalSection(&g_cloakLock);
+  return owned;
+}
+
 // Gives the window back if this slot still owns it.
 static bool HandBack(Slot* a) {
-  HWND expected = a->target;
-  if (!a->key.compare_exchange_strong(expected, nullptr)) return false;
-  GiveBackWindow(a->target, CloakOf(a));
-  return true;
+  EnterCriticalSection(&g_cloakLock);
+  Cloak cloak;
+  const bool owned = TakeOver(a, a->target, &cloak);
+  if (owned) GiveBackWindow(a->target, cloak);
+  LeaveCriticalSection(&g_cloakLock);
+  return owned;
 }
 
 // An opening or moving window that a close took over. This animation keeps
