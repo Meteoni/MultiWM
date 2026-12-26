@@ -38,7 +38,8 @@ static const wchar_t* KindName(int kind) {
   return L"?";
 }
 
-enum SlotState { kFree, kClaimed, kPending, kActive };
+// kShowing: the app is still inside the call that shows the window.
+enum SlotState { kFree, kClaimed, kShowing, kPending, kActive };
 // kWaitReady: an open starts when the window is drawn, as on Hyprland, where a
 // window animates in once it has its first frame.
 enum Phase { kWaitShown, kWaitReady, kCover, kAnimate, kHandoff };
@@ -111,6 +112,7 @@ struct Animation {
   int handoffFrames = 0;
   int coverFrames = 0;
   long long hiddenSince = 0;
+  long long visibleSince = 0;  // while kShowing
   // Diagnostics.
   long long startQpc = 0;
   long long shownQpc = 0;
@@ -1052,6 +1054,17 @@ static void YieldToShows() {
   AnswerSentMessages();
 }
 
+// Whether the app is still busy showing a window that has been visible, though
+// cloaked, for a frame or more. An animation normally waits for the app's call
+// to return, but File Explorer spends 150 ms in it when it shows the window it
+// keeps ready.
+static bool ShowTakesLong(Slot* a, long long now) {
+  if (!IsWindowVisible(a->target) || IsIconic(a->target)) return false;
+  if (!a->cloakedByUs.load() && a->appCloak.load() != 1) return false;
+  if (!a->visibleSince) a->visibleSince = now;
+  return QpcToMs(now - a->visibleSince) >= 16.0;
+}
+
 static bool HasPendingSlot() {
   for (Slot& a : g_slots) {
     if (a.state.load() == kPending) return true;
@@ -1156,6 +1169,11 @@ static DWORD WINAPI AnimThreadProc(void*) {
     g_inSlotWork = true;
     for (Slot& a : g_slots) {
       int st = a.state.load(std::memory_order_acquire);
+      if (st == kShowing) {
+        holding = true;
+        if (!ShowTakesLong(&a, QpcNow()) || !a.state.compare_exchange_strong(st, kPending)) continue;
+        st = kPending;
+      }
       if (st == kPending) {
         a.state.store(kActive);
         if (!StartSlot(&a)) {

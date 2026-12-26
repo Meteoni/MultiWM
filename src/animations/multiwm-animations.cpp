@@ -512,9 +512,13 @@ static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
   // The window is cloaked before it is shown, and handed to the animation
   // thread only after the app's ShowWindow has returned: overlay work while
   // the app is showing a window competes with it for the window manager's
-  // lock and measurably slows the app down.
+  // lock and measurably slows the app down. When the call takes long, that
+  // thread starts without waiting for it (ShowTakesLong).
   Slot* a = BeginOpen(h, kind, s);
   if (!a) return callOriginal();
+  a->refs.fetch_add(1);  // keeps the slot ours until the end of this block
+  a->state.store(kShowing);
+  Wake();
   g_showsInProgress.fetch_add(1);
   HHOOK hook = nullptr;
   if (IsIconic(h)) {
@@ -525,7 +529,11 @@ static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
   if (hook) UnhookWindowsHookEx(hook);
   const bool missed = std::exchange(t_restoring, nullptr) == a;  // shown without the cloak
   g_showsInProgress.fetch_sub(1);
-  EndOpen(a, !missed && IsWindowVisible(h) && !IsIconic(h));
+  int showing = kShowing;
+  if (a->state.compare_exchange_strong(showing, kClaimed)) {
+    EndOpen(a, !missed && IsWindowVisible(h) && !IsIconic(h));
+  }
+  UnrefSlot(a);
   return result;
 }
 
@@ -657,8 +665,8 @@ static bool ForwardToOwner(HWND h, int cmd) {
   return true;
 }
 
-// An app can also minimize and restore its own window with ShowWindowAsync, as
-// Zed's and Discord's minimize buttons do. Windows carries that out on the
+// An app can also show, hide, minimize and restore its own window with
+// ShowWindowAsync, as Zed and Discord do. Windows carries that out on the
 // window's thread, inside its next GetMessage, so this does the same with a
 // message hook there. A system command would not do: an app that answers one
 // with ShowWindowAsync would get it again, forever.
@@ -682,8 +690,8 @@ static bool PostToOwnThread(HWND h, int cmd) {
   DWORD pid = 0;
   const DWORD thread = GetWindowThreadProcessId(h, &pid);
   if (!thread || pid != g_pid) return false;
-  const int kind = ClassifyShowCmd(h, cmd, GetSettings());
-  if (kind != kMinimize && kind != kRestore) return false;
+  // Once one is posted, all of that thread's are, so they stay in order.
+  if (ClassifyShowCmd(h, cmd, GetSettings()) < 0 && g_ownShowThread != thread) return false;
   AcquireSRWLockExclusive(&g_ownShowLock);
   if (!g_ownShowHook && !g_unloading.load()) {
     g_ownShowMsg = RegisterWindowMessageW(L"MultiWMAnimations.OwnShow");
