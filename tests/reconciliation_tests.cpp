@@ -89,6 +89,12 @@ struct TestManager final : Platform::VirtualDesktop::IVirtualDesktopManagerInter
     *result = &desktop;
     return S_OK;
   }
+  // Slot kDesktopsSlot. Succeeds without a list: a failure would connect to the real shell.
+  static constexpr int kDesktopsSlot = 7;
+  virtual HRESULT STDMETHODCALLTYPE Desktops(IObjectArray** result) {
+    *result = nullptr;
+    return S_OK;
+  }
 };
 struct TestWindowDesktops final : IVirtualDesktopManager {
   GUID desktop{};
@@ -8009,6 +8015,77 @@ static void RunFrameMarginCacheTests() {
   if (result) std::exit(1);
 }
 
+// A command on a workspace not saved yet finds its windows as when they arrive
+// by themselves: a Move rule's window waits for its destination. A private
+// desktop, so that it lists no window but the test's own.
+static void RunCommandDiscoveryTests() {
+  wchar_t desktopName[80];
+  swprintf(desktopName, ARRAYSIZE(desktopName), L"MultiWMCommandDiscoveryTests_%lu", GetCurrentProcessId());
+  HDESK desktop = CreateDesktopW(desktopName, nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+  if (!desktop) std::exit(1);
+  HANDLE worker = CreateThread(nullptr, 0, [](void* parameter) -> DWORD {
+    CheckCounter check;
+    check(SetThreadDesktop(static_cast<HDESK>(parameter)), "select the command discovery test desktop");
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    TestWindowDesktops windows;
+    TestManager manager;
+    windows.desktop = manager.desktop.id = GUID{0xC0D};
+    g_vd.initialized = true;
+    g_vd.desktopManager = &windows;
+    g_vd.managerInternal = &manager;
+    g_wm.desktop.reconciled = windows.desktop;
+    g_wm.desktop.state = ReconciledDesktopState::Settled;
+    const auto savedMode = std::exchange(g_wm.managementMode, ManagementMode::Automatic);
+    const auto savedLayout = std::exchange(g_settings.defaultLayout, TileLayout::Floating);
+    const bool savedReady = std::exchange(g_wm.routing.ready, true);
+
+    const HMONITOR monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    DesktopMonitorKey key;
+    RECT workArea{};
+    check(DesktopMonitorKey::FromHMonitor(windows.desktop, monitor, &key) &&
+              Platform::Monitors::GetWorkspaceWorkArea(monitor, &workArea),
+          "resolve the monitor");
+    auto createWindow = [&] {
+      const HWND hwnd = CreateWindowExW(0, L"STATIC", L"MultiWM command discovery test", WS_OVERLAPPEDWINDOW,
+                                        workArea.left + 10, workArea.top + 10, 600, 400, nullptr, nullptr, nullptr, nullptr);
+      ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+      return hwnd;
+    };
+    const HWND plain = createWindow();
+    const HWND moving = createWindow();
+    const RECT opened = FloatingWindowFixture::Frame(plain);
+    g_wm.windows[moving].routeEvaluated = true;
+    // The desktops can't be listed, so the move can't be made yet.
+    const auto savedDesktopsIndex = std::exchange(g_vd.abi.getDesktopsIndex, TestManager::kDesktopsSlot);
+    g_wm.windows[moving].route = PendingWindowRoute{GetCurrentProcessId(), windows.desktop, GUID{0xC0E}};
+
+    Commands::SetCurrentWorkspaceLayout(TileLayout::Floating, monitor);
+    const WindowRecord* record = g_workspaces.RecordOf(plain);
+    check(record && record->state == ManageState::Tiled, "a command admits the windows it discovers");
+    const RECT now = FloatingWindowFixture::Frame(plain);
+    check(EqualRect(&now, &opened), "in the Floating layout, those already open stay where they are");
+    check(!g_workspaces.IsTracked(moving), "one a Move rule will move waits for its destination");
+
+    DestroyWindow(plain);
+    DestroyWindow(moving);
+    g_workspaces = {};
+    g_wm.ResetSession();
+    g_wm.windows.clear();
+    g_wm.managementMode = savedMode;
+    g_settings.defaultLayout = savedLayout;
+    g_wm.routing.ready = savedReady;
+    g_vd.abi.getDesktopsIndex = savedDesktopsIndex;
+    g_vd.desktopManager = nullptr;
+    g_vd.managerInternal = nullptr;
+    g_vd.initialized = false;
+    std::printf("Passed %u command discovery checks.\n", check.passed);
+    return 0;
+  }, desktop, 0, nullptr);
+  if (!worker || WaitForSingleObject(worker, 30000) != WAIT_OBJECT_0) std::exit(1);
+  CloseHandle(worker);
+  CloseDesktop(desktop);
+}
+
 // The probe reads both tracking limits from WM_GETMINMAXINFO in frame geometry.
 // A maximum is recorded only when the app lowered it below the system default.
 // Hidden, never-shown test windows: no window manager or mod reacts to them.
@@ -8416,6 +8493,7 @@ int main() {
   RunConformanceLocationTests();
   RunDiagnosticReportShapeTest();
   // After the report test: these record events the report lists.
+  RunCommandDiscoveryTests();
   RunFloatingLeaseTests();
   RunFloatingSizeCommandTests();
   RunArrowKeyCommandTests();

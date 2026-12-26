@@ -336,10 +336,11 @@ static bool AdoptSnapshotGeometryIfEligible(
   return true;
 }
 
-// Reconciles a monitor snapshot into the current workspace while preserving known
-// order and inactive records. Explicit adoption can re-tile floated windows and
-// learn complete tiled geometry before persisting and arranging the result.
-static bool EnsureWorkspaceFromSnapshot(HMONITOR monitor, bool adoptCurrentGeometry) {
+// Tile Workspace only: admits what `monitor` shows whatever the Float and Move
+// rules say, re-tiles its floating windows and learns their geometry, keeping
+// known order and inactive records, then saves and arranges. Everything else
+// finds windows through DiscoverWorkspaceWindows.
+static bool AdoptMonitorWindows(HMONITOR monitor) {
   DesktopMonitorKey key{};
   if (!Platform::Monitors::GetCurrentWorkspaceKey(monitor, &key)) return false;
   Platform::Monitors::WorkspaceMetrics metrics;
@@ -361,7 +362,7 @@ static bool EnsureWorkspaceFromSnapshot(HMONITOR monitor, bool adoptCurrentGeome
   std::unordered_set<HWND> known;
   for (const auto& [hwnd, record] : workspace.Records()) known.insert(hwnd);
   if (!workspaceExisted) {
-    AdmitSnapshot(workspace, initialSnapshot, RuntimeLifecycle::IsAutomaticMode() && !adoptCurrentGeometry);
+    AdmitSnapshot(workspace, initialSnapshot, false);
   }
 
   // Tile Workspace may readopt current geometry, but it never bypasses native
@@ -369,20 +370,15 @@ static bool EnsureWorkspaceFromSnapshot(HMONITOR monitor, bool adoptCurrentGeome
   // not in the tiling solver.
 
   RestoreSuspendedSnapshot(workspace, snapshot);
-  if (adoptCurrentGeometry) ReadoptFloatingSnapshot(workspace, snapshot, metrics.dpi);
+  ReadoptFloatingSnapshot(workspace, snapshot, metrics.dpi);
   AdmitSnapshot(workspace, snapshot, false);
-  if (adoptCurrentGeometry && RuntimeLifecycle::IsManualMode()) {
-    RememberFramesBeforeTiling(workspace, known, metrics.dpi);
-  }
+  if (RuntimeLifecycle::IsManualMode()) RememberFramesBeforeTiling(workspace, known, metrics.dpi);
 
-  if (adoptCurrentGeometry) {
-    Placement::RefreshWorkspaceNativeConstraints(workspace, true, L"Tile Workspace");
-    AdoptSnapshotGeometryIfEligible(
-        workspace, snapshot, metrics.workArea, metrics.gap, monitor);
-  }
+  Placement::RefreshWorkspaceNativeConstraints(workspace, true, L"Tile Workspace");
+  AdoptSnapshotGeometryIfEligible(workspace, snapshot, metrics.workArea, metrics.gap, monitor);
 
   g_workspaces.Save(key, workspace);
-  Placement::ArrangeWorkspace(key, nullptr, adoptCurrentGeometry);
+  Placement::ArrangeWorkspace(key, nullptr, true);
   return true;
 }
 

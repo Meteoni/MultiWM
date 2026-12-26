@@ -515,9 +515,8 @@ static void PrepareToTileAgain(const DesktopMonitorKey& key, HMONITOR monitor, W
 }
 
 // Tile Workspace (hotkey or tray): reconcile membership and explicitly adopt the
-// user's current geometry. Automatic events never call this with
-// adoptCurrentGeometry=true. Like every user command, the WM thread reports any
-// window it tried to tile but had to float.
+// user's current geometry, which nothing else does. Like every user command, the
+// WM thread reports any window it tried to tile but had to float.
 //
 // With Tile Workspace Toggles in Manual mode, a workspace with tiled windows is
 // paused instead, which puts its windows back where they were before Tile
@@ -540,7 +539,7 @@ void TileWindows(HMONITOR monitor = nullptr) {
   }
 
   Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::All);
-  const bool tiled = Reconcile::EnsureWorkspaceFromSnapshot(monitor, true);
+  const bool tiled = Reconcile::AdoptMonitorWindows(monitor);
   // The other workspaces this changed also lose their stale slots, but only once
   // the target has adopted its windows' geometry, which arranging could overwrite.
   Placement::ArrangeDueWorkspaces();
@@ -579,16 +578,19 @@ static bool CommitWorkspaceLayoutChange(
 }
 
 // Loads `key`, the current workspace on `monitor`, for a workspace command. One
-// not saved yet is made: in Automatic mode by discovering its windows, which
-// saves it; in Manual mode as an empty default, which only `*created`
-// (optional) marks, for the caller to save if it keeps it. False when Automatic
-// discovery can't make it.
+// not saved yet is made: in Automatic mode by discovering its windows, as when
+// they arrive by themselves. With none, and in Manual mode, it is an empty
+// default, which only `*created` (optional) marks, for the caller to save if it
+// keeps it. False when the desktop changed during discovery.
 static bool LoadCommandWorkspace(HMONITOR monitor, const DesktopMonitorKey& key, Workspace* state,
                                  bool* created = nullptr) {
   if (created) *created = false;
   if (g_workspaces.Load(key, state)) return true;
   if (RuntimeLifecycle::IsAutomaticMode()) {
-    return Reconcile::EnsureWorkspaceFromSnapshot(monitor, false) && g_workspaces.Load(key, state);
+    Reconcile::DiscoverCurrentWorkspaceOnMonitor(monitor);
+    if (g_workspaces.Load(key, state)) return true;
+    DesktopMonitorKey current{};
+    if (!Platform::Monitors::GetCurrentWorkspaceKey(monitor, &current) || !(current == key)) return false;
   }
   *state = Reconcile::MakeDefaultWorkspace(key);
   if (created) *created = true;
