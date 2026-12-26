@@ -38,7 +38,7 @@ static const wchar_t* KindName(int kind) {
   return L"?";
 }
 
-// kShowing: the app is still inside the call that shows the window.
+// kShowing: the window is being shown, and not picked up yet (see ShowSettled).
 enum SlotState { kFree, kClaimed, kShowing, kPending, kActive };
 // kWaitReady: an open starts when the window is drawn, as on Hyprland, where a
 // window animates in once it has its first frame.
@@ -152,6 +152,9 @@ struct Slot : Animation {
   std::atomic<bool> showingContent{false};
   std::atomic<bool> dropContent{false};
   HANDLE contentEvent = nullptr;
+  // When the window was let go to be hidden or destroyed (QPC), or 0. It stays
+  // cloaked until it is gone, and the hook's reference with it (Leave).
+  std::atomic<long long> leaving{0};
 };
 
 static Slot g_slots[kMaxSlots];
@@ -159,8 +162,6 @@ static std::atomic<int> g_activeSlots{0};
 static HANDLE g_wakeEvent = nullptr;
 static HANDLE g_animThread = nullptr;
 static SRWLOCK g_threadLock = SRWLOCK_INIT;
-// Number of app threads currently inside a ShowWindow we are animating.
-static std::atomic<int> g_showsInProgress{0};
 static DWORD g_pid = 0;
 
 static Slot* FindSlot(HWND hwnd) {
@@ -188,6 +189,7 @@ static Slot* ClaimSlot(HWND hwnd, int kind, const Settings& s) {
     a.gate.store(kGateWaiting);
     a.showingContent.store(false);
     a.dropContent.store(false);
+    a.leaving.store(0);
     a.refs.store(1);
     if (!a.gateEvent) a.gateEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (a.gateEvent) ResetEvent(a.gateEvent);
@@ -259,6 +261,29 @@ static bool TakenOver(Slot* a) {
   return HoldsCloak(a->kind) && a->phase != kHandoff && !a->key.load();
 }
 
+// Gives a leaving window back now that it is gone (which shows nothing), or is
+// not going after all: an app can refuse a hide. Its thread does so as Windows
+// reports the change, or else the animation thread, a second later.
+static void FinishLeaving(Slot* a) {
+  if (!a->leaving.exchange(0)) return;
+  GiveBackWindow(a->target, CloakOf(a));
+  UnrefSlot(a);
+}
+
+static void FinishLeaving(HWND h) {
+  if (g_activeSlots.load(std::memory_order_relaxed) == 0) return;
+  for (Slot& a : g_slots) {
+    if (a.leaving.load() && a.target == h) FinishLeaving(&a);
+  }
+}
+
+static bool IsLeaving(HWND h) {
+  for (Slot& a : g_slots) {
+    if (a.leaving.load() && a.target == h) return true;
+  }
+  return false;
+}
+
 static DWORD WINAPI AnimThreadProc(void*);
 static void AnswerSentMessages();
 
@@ -278,6 +303,12 @@ static bool EnsureAnimThread() {
 
 static void Wake() {
   if (g_wakeEvent) SetEvent(g_wakeEvent);
+}
+
+// The window of `a` is on its way out. Takes over the caller's reference.
+static void Leave(Slot* a) {
+  a->leaving.store(QpcNow());
+  Wake();
 }
 
 static void PublishSlot(Slot* a) {
@@ -1062,31 +1093,31 @@ static bool EnsureVsyncThread() {
   return g_vsyncThread != nullptr;
 }
 
+static bool HasSlotIn(int state) {
+  for (Slot& a : g_slots) {
+    if (a.state.load() == state) return true;
+  }
+  return false;
+}
+
 // Lets the app finish showing a window before doing any window work.
 static void YieldToShows() {
-  for (int i = 0; i < 500 && g_showsInProgress.load() > 0 && !g_unloading.load(); i++) {
+  for (int i = 0; i < 20 && HasSlotIn(kShowing) && !g_unloading.load(); i++) {
     AnswerSentMessages();
     Sleep(1);
   }
   AnswerSentMessages();
 }
 
-// Whether the app is still busy showing a window that has been visible, though
-// cloaked, for a frame or more. An animation normally waits for the app's call
-// to return, but File Explorer spends 150 ms in it when it shows the window it
-// keeps ready.
-static bool ShowTakesLong(Slot* a, long long now) {
+// Whether a window has been visible, though cloaked, for a frame. Overlay work
+// while the app is showing a window competes with it for the window manager's
+// lock and measurably slows it down, and the app's call has normally returned by
+// then (File Explorer's can take 150 ms).
+static bool ShowSettled(Slot* a, long long now) {
   if (!IsWindowVisible(a->target) || IsIconic(a->target)) return false;
   if (!a->cloakedByUs.load() && a->appCloak.load() != 1) return false;
   if (!a->visibleSince) a->visibleSince = now;
   return QpcToMs(now - a->visibleSince) >= 16.0;
-}
-
-static bool HasPendingSlot() {
-  for (Slot& a : g_slots) {
-    if (a.state.load() == kPending) return true;
-  }
-  return false;
 }
 
 // Done once per process, after it creates its first app window: the first
@@ -1098,7 +1129,7 @@ static bool HasPendingSlot() {
 static void Prewarm() {
   const long long q0 = QpcNow();
   if (WaitForSingleObject(g_wakeEvent, 50) == WAIT_OBJECT_0) SetEvent(g_wakeEvent);
-  if (g_unloading.load() || HasPendingSlot()) return;
+  if (g_unloading.load() || HasSlotIn(kPending)) return;
   YieldToShows();
   Overlay* o = AcquireOverlay();
   if (!o) return;
@@ -1186,10 +1217,19 @@ static DWORD WINAPI AnimThreadProc(void*) {
     g_inSlotWork = true;
     for (Slot& a : g_slots) {
       int st = a.state.load(std::memory_order_acquire);
-      if (st == kShowing) {
+      if (const long long since = a.leaving.load()) {
         holding = true;
-        if (!ShowTakesLong(&a, QpcNow()) || !a.state.compare_exchange_strong(st, kPending)) continue;
-        st = kPending;
+        if (!IsWindow(a.target) || QpcToMs(QpcNow() - since) > 1000) FinishLeaving(&a);
+      }
+      if (st == kShowing) {
+        // Not shown after all (an app can refuse a restore), or taken over by a close.
+        if (!a.key.load() || (!a.visibleSince && QpcToMs(QpcNow() - a.requestQpc) > 1000)) {
+          FinishSlot(&a);
+          continue;
+        }
+        waiting = true;
+        if (!ShowSettled(&a, QpcNow())) continue;
+        a.state.store(st = kPending);
       }
       if (st == kPending) {
         a.state.store(kActive);
@@ -1249,7 +1289,7 @@ static DWORD WINAPI AnimThreadProc(void*) {
 
   for (Slot& a : g_slots) {
     const int st = a.state.load();
-    if (st == kPending || st == kActive) FinishSlot(&a);
+    if (st == kShowing || st == kPending || st == kActive) FinishSlot(&a);
   }
   if (animator) DestroyWindow(animator);
   DestroyOverlays();

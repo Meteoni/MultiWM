@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cwchar>
 #include <utility>
+#include <vector>
 
 #ifndef DWMWA_CLOAK
 #define DWMWA_CLOAK 13
@@ -89,8 +90,8 @@ static Settings GetSettings() {
 static HINSTANCE g_module = nullptr;
 static std::atomic<bool> g_unloading{false};
 
-// Set on the animation thread for its whole life, and around the original
-// calls made from a hook, so that nested calls pass straight through.
+// Set on the animation thread for its whole life, and around the calls a hook
+// makes itself, so that those pass straight through.
 static thread_local bool t_bypass = false;
 
 using DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);

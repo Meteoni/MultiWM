@@ -71,8 +71,6 @@ together, and a new window animates straight into its tile.
 - Store apps such as Calculator keep their own animations.
 - Moves aren't animated when a normal app moves the window of an app that runs
   as administrator.
-- An app that hides to the tray when you minimize it now also does so when you
-  minimize it from the taskbar.
 */
 // ==/WindhawkModReadme==
 
@@ -311,7 +309,8 @@ using RtlDllShutdownInProgress_t = BOOLEAN(NTAPI*)();
 static RtlDllShutdownInProgress_t g_shutdownInProgress = nullptr;
 
 // ---------------------------------------------------------------------------
-// Open: cloak before the window becomes visible, show, hand over.
+// Open: cloak before the window becomes visible. The animation thread takes
+// over once the window has been visible for a frame (ShowSettled).
 // ---------------------------------------------------------------------------
 
 static void CloakForOpen(Slot* a) {
@@ -328,60 +327,21 @@ static void CloakForOpen(Slot* a) {
   }
 }
 
-static Slot* BeginOpen(HWND h, int kind, const Settings& s) {
+// `h` is about to be shown, or restored from minimized.
+static void AnimateOpen(HWND h) {
+  const Settings s = GetSettings();
+  const int kind = IsWindowVisible(h) ? kRestore : kOpen;
+  if (!s.open || (kind == kRestore && !s.minimizeRestore)) return;
+  if (FindSlot(h) || !IsCandidate(h, s, true) || !EnsureAnimThread()) return;
   Slot* a = ClaimSlot(h, kind, s);
-  if (!a) return nullptr;
+  if (!a) return;
   // Marked before the cloak, so a window manager reacting to the cloak or the
   // show already sees the mark. GiveBackWindow clears it.
   MarkAnimationCloak(h);
-  if (!IsIconic(h)) CloakForOpen(a);  // else see CloakOnRestore
+  CloakForOpen(a);
   SetTransitionsDisabled(h, true);
-  return a;
-}
-
-// A minimized window is cloaked during the restore, just before it leaves the
-// taskbar. After a display change (plugging in the charger can change the
-// refresh rate), Windows updates a minimized window's position as the restore
-// starts, but puts that off while the window is cloaked. It would then happen
-// at our uncloak, and minimize the window again.
-//
-// The update can minimize the window once more before the restore goes on.
-// Windows skips that for a visible window, but for one hidden in the tray it
-// focuses the next window, which then stays in front. So it is refused.
-static thread_local Slot* t_restoring = nullptr;
-static thread_local bool t_minimizeRefused = false;
-
-static bool IsMinimizeCmd(int cmd) {
-  return cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMINNOACTIVE ||
-         cmd == SW_FORCEMINIMIZE;
-}
-
-static bool StartedMinimized() {
-  STARTUPINFOW startup = {sizeof(startup)};
-  GetStartupInfoW(&startup);
-  return (startup.dwFlags & STARTF_USESHOWWINDOW) && IsMinimizeCmd(startup.wShowWindow);
-}
-
-static LRESULT CALLBACK CloakOnRestore(int code, WPARAM wParam, LPARAM lParam) {
-  if (code == HCBT_MINMAX && t_restoring && (HWND)wParam == t_restoring->target) {
-    if (IsMinimizeCmd(LOWORD(lParam))) {
-      Wh_Log(L"restore: refused a minimize inside it (command %d)", LOWORD(lParam));
-      t_minimizeRefused = true;
-      return 1;
-    }
-    CloakForOpen(std::exchange(t_restoring, nullptr));
-  }
-  return CallNextHookEx(nullptr, code, wParam, lParam);
-}
-
-// Hands the window to the animation thread, or back if it was not shown.
-static void EndOpen(Slot* a, bool shown) {
-  if (shown && !g_unloading.load() && EnsureAnimThread()) {
-    PublishSlot(a);
-    return;
-  }
-  HandBack(a);
-  UnrefSlot(a);
+  a->state.store(kShowing);
+  Wake();
 }
 
 // ---------------------------------------------------------------------------
@@ -476,40 +436,19 @@ static bool FocusAnimatingNext(HWND h) {
   return false;
 }
 
-// Called right before `h` closes, hides or minimizes, whether that is animated
-// or not: the windows behind it can be animating either way.
-static void PassFocus(HWND h, bool minimize) {
-  if (!FocusAnimatingNext(h) || !minimize) return;
-  // A plain minimize would have Windows choose again, a moment later.
-  const bool bypassed = std::exchange(t_bypass, true);
-  ShowWindow(h, SW_SHOWMINNOACTIVE);
-  t_bypass = bypassed;
-}
-
-// Whether a ShowWindow command takes `h` off the screen.
-static bool GoesAway(HWND h, int cmd) {
-  return (cmd == SW_HIDE || IsMinimizeCmd(cmd)) && IsWindowVisible(h) && !IsIconic(h);
-}
-
-// PassFocus for a ShowWindow command that is not animated.
-static void PassFocusBefore(HWND h, int cmd) {
-  if (GoesAway(h, cmd)) PassFocus(h, cmd != SW_HIDE);
-}
-
-// `cloak` is the window's when the close took it over from an open or a move.
-template <typename F>
-static auto RunClose(HWND h, int kind, const Settings& s, Cloak cloak, F&& callOriginal)
-    -> decltype(callOriginal()) {
-  // During process shutdown other threads may already be gone; never wait.
-  Slot* a = nullptr;
-  if (!(g_shutdownInProgress && g_shutdownInProgress())) a = ClaimSlot(h, kind, s);
+// Plays the animation of `h` going away, up to where it may really go. Returns
+// its slot, with a reference for the caller, who gives the window back once it
+// is gone. Null if nothing animates; the window is as it was then.
+// `cloak` is the window's when this takes it over from an open or a move.
+static Slot* HoldForFade(HWND h, int kind, const Settings& s, Cloak cloak) {
+  Slot* a = ClaimSlot(h, kind, s);
   bool covered = false;
   if (a && EnsureAnimThread()) {
     a->cloakedByUs.store(cloak.ours);
     a->appCloak.store(cloak.app);
     SetTransitionsDisabled(h, true);
     const ULONGLONG deadline = HoldDeadline(s);
-    a->refs.fetch_add(1);  // keeps the slot ours until the end of this block
+    a->refs.fetch_add(1);
     PublishSlot(a);
     WaitAnsweringSent(a->gateEvent, deadline);
     // Without an overlay by now, the window goes natively.
@@ -518,79 +457,28 @@ static auto RunClose(HWND h, int kind, const Settings& s, Cloak cloak, F&& callO
     // A minimized window can still be shown (see CoverClosing).
     if (covered && kind != kMinimize) WaitForContentGone(a, deadline);
     cloak = CloakOf(a);
-    UnrefSlot(a);
-  } else if (a) {
-    UnrefSlot(a);
   }
-  if (!covered) GiveBackWindow(h, cloak);
-
-  t_bypass = true;
-  PassFocus(h, kind == kMinimize);
-  auto result = callOriginal();
-  t_bypass = false;
-
-  // Destroyed, hidden or minimized now, so lifting the cloak shows nothing
-  // (or shows the window again, if the app's call failed).
-  if (covered) GiveBackWindow(h, cloak);
-  return result;
+  if (covered) return a;
+  if (a) UnrefSlot(a);
+  GiveBackWindow(h, cloak);
+  return nullptr;
 }
 
-template <typename F>
-static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
-    -> decltype(callOriginal()) {
-  auto notAnimated = [&] {
-    if (!IsOpenKind(kind)) PassFocus(h, kind == kMinimize);
-    return callOriginal();
-  };
+static Slot* AnimateAway(HWND h, int kind, const Settings& s) {
+  // During process shutdown other threads may already be gone; never wait.
+  if (g_shutdownInProgress && g_shutdownInProgress()) return nullptr;
   Cloak cloak;
   bool taken = false;
   if (Slot* opening = FindSlot(h)) {
-    // Only a close, hide or minimize of a window that is still opening or
-    // moving continues its animation; anything else on an animating window
-    // passes.
-    if (IsOpenKind(kind) || !HoldsCloak(opening->kind)) return notAnimated();
-    if (!TakeOver(opening, h, &cloak)) return notAnimated();
+    // A window that is still opening or moving continues that animation.
+    if (!HoldsCloak(opening->kind) || !TakeOver(opening, h, &cloak)) return nullptr;
     taken = true;
     Wake();
   }
   // A window taken over is cloaked by this mod, which the open check allows.
-  if (!IsCandidate(h, s, IsOpenKind(kind) || taken)) {
-    if (taken) GiveBackWindow(h, cloak);
-    return notAnimated();
-  }
-  if (!IsOpenKind(kind)) return RunClose(h, kind, s, cloak, callOriginal);
-
-  // The window is cloaked before it is shown, and handed to the animation
-  // thread only after the app's ShowWindow has returned: overlay work while
-  // the app is showing a window competes with it for the window manager's
-  // lock and measurably slows the app down. When the call takes long, that
-  // thread starts without waiting for it (ShowTakesLong).
-  Slot* a = BeginOpen(h, kind, s);
-  if (!a) return callOriginal();
-  a->refs.fetch_add(1);  // keeps the slot ours until the end of this block
-  a->state.store(kShowing);
-  Wake();
-  g_showsInProgress.fetch_add(1);
-  HHOOK hook = nullptr;
-  if (IsIconic(h)) {
-    t_restoring = a;
-    t_minimizeRefused = false;
-    hook = SetWindowsHookExW(WH_CBT, CloakOnRestore, nullptr, GetCurrentThreadId());
-  }
-  auto result = callOriginal();
-  if (hook) UnhookWindowsHookEx(hook);
-  const bool missed = std::exchange(t_restoring, nullptr) == a;  // shown without the cloak
-  // No restore followed. In an app started minimized, Windows can turn a show
-  // into a minimize (SW_SHOWDEFAULT), so the refused one was meant. Otherwise
-  // the app blocked the restore (WM_QUERYOPEN), and it stays refused.
-  if (missed && t_minimizeRefused && StartedMinimized()) result = callOriginal();
-  g_showsInProgress.fetch_sub(1);
-  int showing = kShowing;
-  if (a->state.compare_exchange_strong(showing, kClaimed)) {
-    EndOpen(a, !missed && IsWindowVisible(h) && !IsIconic(h));
-  }
-  UnrefSlot(a);
-  return result;
+  if (IsCandidate(h, s, taken)) return HoldForFade(h, kind, s, cloak);
+  if (taken) GiveBackWindow(h, cloak);
+  return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -659,128 +547,207 @@ static bool HooksActive() {
          !g_unloading.load(std::memory_order_relaxed);
 }
 
-static bool IsRestoreCmd(int cmd) {
-  return cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == SW_SHOWMAXIMIZED ||
-         cmd == SW_SHOWNOACTIVATE || cmd == SW_SHOWDEFAULT;
-}
-
-// The animation a ShowWindow command plays, or -1. The other ways to show,
-// hide, minimize and restore are translated to these commands.
-static int ClassifyShowCmd(HWND h, int cmd, const Settings& s) {
-  const bool visible = IsWindowVisible(h) != FALSE;
-  if (cmd == SW_HIDE) return visible && s.close && s.hideAsClose && !IsIconic(h) ? kHide : -1;
-  if (IsMinimizeCmd(cmd)) return visible && !IsIconic(h) && s.close && s.minimizeRestore ? kMinimize : -1;
-  if (!visible) return s.open ? kOpen : -1;
-  if (IsIconic(h) && IsRestoreCmd(cmd) && s.open && s.minimizeRestore) return kRestore;
-  return -1;
-}
-
 // ---------------------------------------------------------------------------
-// Hooks
+// Thread hooks: where windows are seen to come and go
+//
+// Whichever call shows, hides, minimizes, restores or destroys a window, from
+// whichever thread or process, Windows tells the window's own thread before it
+// does. Two hooks on that thread see it: a CBT hook for minimize, restore and
+// destroy, and a message hook for show and hide. (Seen too late: a minimize
+// made by another process with a call that waits, such as ShowWindow.)
+//
+// The app is inside its own call here, or another process waits in one, so
+// nothing may run that the app has not allowed for (WaitAnsweringSent).
 // ---------------------------------------------------------------------------
 
-using ShowWindow_t = decltype(&ShowWindow);
-static ShowWindow_t ShowWindow_Original = ShowWindow;
+static bool IsMinimizeCmd(int cmd) {
+  return cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMINNOACTIVE ||
+         cmd == SW_FORCEMINIMIZE;
+}
 
-BOOL WINAPI ShowWindow_Hook(HWND h, int cmd) {
-  if (!HooksActive()) return ShowWindow_Original(h, cmd);
+static bool IsOnScreen(HWND h) {
+  return IsWindowVisible(h) && !IsIconic(h);
+}
+
+// Windows owned by another are shown, hidden and destroyed along with it, and
+// only their owner animates then: the window being destroyed, and the one being
+// shown or hidden with its owner, from Windows' notice of that to the change.
+static thread_local HWND t_destroying = nullptr;
+static thread_local HWND t_withOwner = nullptr;
+
+static bool GoesWithDestroyed(HWND h) {
+  return IsWindow(t_destroying) && IsOwnedBy(h, t_destroying);
+}
+
+static void OnHiding(HWND h) {
+  // A hide is announced twice; by the second time the window is leaving.
+  if (!IsOnScreen(h) || IsLeaving(h) || GoesWithDestroyed(h)) return;
   const Settings s = GetSettings();
-  const int kind = ClassifyShowCmd(h, cmd, s);
-  if (kind < 0) {
-    PassFocusBefore(h, cmd);
-    return ShowWindow_Original(h, cmd);
+  Slot* a = s.close && s.hideAsClose ? AnimateAway(h, kHide, s) : nullptr;
+  FocusAnimatingNext(h);
+  if (a) Leave(a);
+}
+
+static void OnDestroying(HWND h) {
+  if (GetWindowLongW(h, GWL_STYLE) & WS_CHILD) return;
+  WaitForContentRelease(h);
+  if (!IsOnScreen(h) || IsLeaving(h) || GoesWithDestroyed(h)) return;
+  t_destroying = h;
+  const Settings s = GetSettings();
+  Slot* a = s.close ? AnimateAway(h, kClose, s) : nullptr;
+  FocusAnimatingNext(h);
+  if (a) Leave(a);
+}
+
+// Minimizes `h` here, and returns true, if it animates or if the focus is to go
+// to a window that Windows would skip: Windows' own minimize would choose again,
+// a moment later. The minimize that is under way is then refused.
+static bool OnMinimizing(HWND h, int cmd) {
+  const Settings s = GetSettings();
+  Slot* a = s.close && s.minimizeRestore ? AnimateAway(h, kMinimize, s) : nullptr;
+  const bool passed = FocusAnimatingNext(h);
+  if (!a && !passed) return false;
+  t_bypass = true;
+  ShowWindow(h, passed ? SW_SHOWMINNOACTIVE : cmd);
+  t_bypass = false;
+  if (a) {
+    GiveBackWindow(h, CloakOf(a));
+    UnrefSlot(a);
   }
-  return Animated(h, kind, s, [&] { return ShowWindow_Original(h, cmd); });
-}
-
-// Explorer (the taskbar, Alt+Tab, Task View) and other tools minimize and
-// restore other apps' windows from their own process, where they cannot be
-// animated. The request is handed to the window as the system command its own
-// minimize button sends, so the copy of the mod in the window's process animates
-// it (as the Windows 7 Window Animations Restorer mod does). Only where the mod
-// runs in that process: elsewhere the app would get the changed request for nothing.
-static bool ForwardToOwner(HWND h, int cmd) {
-  const bool minimize = cmd == SW_MINIMIZE;
-  if (!minimize && cmd != SW_RESTORE) return false;
-  const Settings s = GetSettings();
-  if (!s.minimizeRestore || !(minimize ? s.close : s.open)) return false;
-  if (minimize ? IsIconic(h) : !IsIconic(h)) return false;
-  DWORD pid = 0;
-  if (!GetWindowThreadProcessId(h, &pid) || pid == g_pid) return false;
-  const LONG style = GetWindowLongW(h, GWL_STYLE);
-  if ((style & (WS_CHILD | WS_CAPTION | WS_MINIMIZEBOX)) != (WS_CAPTION | WS_MINIMIZEBOX)) return false;
-  if (!IsWindowVisible(h) || IsHungAppWindow(h)) return false;
-  if (!FindAnimator(pid)) return false;
-  // Fails for windows of elevated processes, which then get the original.
-  if (!PostMessageW(h, WM_SYSCOMMAND, minimize ? SC_MINIMIZE : SC_RESTORE, 0)) return false;
-  Wh_Log(L"%s of another process's window forwarded to it", minimize ? L"minimize" : L"restore");
   return true;
 }
 
-// An app can also show, hide, minimize and restore its own window with
-// ShowWindowAsync, as Zed and Discord do. Windows carries that out on the
-// window's thread, inside its next GetMessage, so this does the same with a
-// message hook there. A system command would not do: an app that answers one
-// with ShowWindowAsync would get it again, forever.
-static SRWLOCK g_ownShowLock = SRWLOCK_INIT;
-static HHOOK g_ownShowHook = nullptr;  // on the first such thread; others are not animated
-static DWORD g_ownShowThread = 0;
-static UINT g_ownShowMsg = 0;  // wParam the ShowWindow command
+// After a display change (plugging in the charger can change the refresh rate),
+// Windows updates a minimized window's position as its restore starts, and can
+// minimize it once more before the restore goes on. For a window hidden in the
+// tray, that focuses the next window, which then stays in front. (That update is
+// put off while a window is cloaked, and would minimize it at our uncloak; so a
+// restore is only cloaked once Windows announces it, which is after the update.)
+//
+// A minimize of a window that is hidden and minimized is therefore refused, and
+// asked for again to run after the current call. If the window was restored
+// meanwhile it is dropped then; if not, the app wanted it, and it goes ahead.
+static thread_local HWND t_postponed = nullptr;
+static thread_local bool t_postponedDropped = false;
 
-static LRESULT CALLBACK RunOwnShow(int code, WPARAM wParam, LPARAM lParam) {
-  MSG* msg = (MSG*)lParam;
-  if (code == HC_ACTION && wParam == PM_REMOVE && msg->message == g_ownShowMsg) {
-    const HWND h = msg->hwnd;
-    const int cmd = (int)msg->wParam;
-    msg->message = WM_NULL;
-    ShowWindow_Hook(h, cmd);
+static bool PostponeMinimize(HWND h, int cmd) {
+  if (t_postponed == h) {
+    t_postponed = nullptr;
+    return t_postponedDropped;
+  }
+  if (IsWindowVisible(h) || !IsIconic(h)) return false;
+  t_postponed = h;
+  t_postponedDropped = false;
+  if (!ShowWindowAsync(h, cmd)) t_postponed = nullptr;
+  Wh_Log(L"minimize of a hidden, minimized window put off (command %d)", cmd);
+  return t_postponed == h;
+}
+
+// Counts the threads inside a hook below, so the mod isn't unloaded under them.
+static std::atomic<int> g_inThreadHook{0};
+struct ThreadHookScope {
+  ThreadHookScope() { g_inThreadHook.fetch_add(1); }
+  ~ThreadHookScope() { g_inThreadHook.fetch_sub(1); }
+};
+
+static LRESULT CALLBACK CbtHook(int code, WPARAM wParam, LPARAM lParam) {
+  ThreadHookScope scope;
+  if ((code == HCBT_MINMAX || code == HCBT_DESTROYWND) && HooksActive()) {
+    const HWND h = (HWND)wParam;
+    const int cmd = LOWORD(lParam);
+    if (code == HCBT_DESTROYWND) {
+      OnDestroying(h);
+    } else if (!IsMinimizeCmd(cmd)) {
+      if (t_postponed == h) t_postponedDropped = true;
+      if (IsIconic(h)) AnimateOpen(h);
+    } else if (PostponeMinimize(h, cmd) || (IsOnScreen(h) && OnMinimizing(h, cmd))) {
+      return 1;
+    }
   }
   return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
-static bool PostToOwnThread(HWND h, int cmd) {
-  DWORD pid = 0;
-  const DWORD thread = GetWindowThreadProcessId(h, &pid);
-  if (!thread || pid != g_pid) return false;
-  // Once one is posted, all of that thread's are, so they stay in order.
-  if (ClassifyShowCmd(h, cmd, GetSettings()) < 0 && !GoesAway(h, cmd) && g_ownShowThread != thread) {
+static void OnShowOrHide(HWND h, bool show) {
+  if (t_withOwner == h || (GetWindowLongW(h, GWL_STYLE) & WS_CHILD)) return;
+  if (!show) {
+    OnHiding(h);
+  } else if (!IsWindowVisible(h) && !IsIconic(h)) {
+    AnimateOpen(h);
+  }
+}
+
+static LRESULT CALLBACK SentMessageHook(int code, WPARAM wParam, LPARAM lParam) {
+  const CWPSTRUCT* m = (const CWPSTRUCT*)lParam;
+  // Every message sent to the thread passes here, so the others leave at once.
+  if (code != HC_ACTION || (m->message != WM_WINDOWPOSCHANGING && m->message != WM_WINDOWPOSCHANGED &&
+                            m->message != WM_SHOWWINDOW && m->message != WM_QUERYOPEN)) {
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+  }
+  ThreadHookScope scope;
+  const HWND h = m->hwnd;
+  if (m->message == WM_WINDOWPOSCHANGED) {
+    FinishLeaving(h);
+    if (t_withOwner == h) t_withOwner = nullptr;
+  } else if (HooksActive()) {
+    if (m->message == WM_SHOWWINDOW) {
+      if (m->lParam) {
+        t_withOwner = h;
+      } else {
+        OnShowOrHide(h, m->wParam != 0);
+      }
+    } else if (m->message == WM_WINDOWPOSCHANGING) {
+      const UINT flags = ((const WINDOWPOS*)m->lParam)->flags;
+      if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) OnShowOrHide(h, (flags & SWP_SHOWWINDOW) != 0);
+    } else if (IsIconic(h)) {
+      AnimateOpen(h);  // restored by another process, which the CBT hook does not see
+    }
+  }
+  return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+struct HookedThread {
+  DWORD id;
+  HANDLE thread;  // kept open, so the id isn't used again
+  HHOOK cbt, sent;
+};
+static SRWLOCK g_hookedLock = SRWLOCK_INIT;
+static std::vector<HookedThread> g_hooked;
+
+static void HookThread(DWORD id) {
+  AcquireSRWLockExclusive(&g_hookedLock);
+  bool found = false;
+  // Windows removes the hooks of a thread that ends.
+  std::erase_if(g_hooked, [&](const HookedThread& t) {
+    if (WaitForSingleObject(t.thread, 0) == WAIT_OBJECT_0) {
+      CloseHandle(t.thread);
+      return true;
+    }
+    found = found || t.id == id;
     return false;
+  });
+  if (!found && !g_unloading.load()) {
+    if (HANDLE thread = OpenThread(SYNCHRONIZE, FALSE, id)) {
+      g_hooked.push_back({id, thread, SetWindowsHookExW(WH_CBT, CbtHook, nullptr, id),
+                          SetWindowsHookExW(WH_CALLWNDPROC, SentMessageHook, nullptr, id)});
+    }
   }
-  AcquireSRWLockExclusive(&g_ownShowLock);
-  if (!g_ownShowHook && !g_unloading.load()) {
-    g_ownShowMsg = RegisterWindowMessageW(L"MultiWMAnimations.OwnShow");
-    if (g_ownShowMsg) g_ownShowHook = SetWindowsHookExW(WH_GETMESSAGE, RunOwnShow, nullptr, thread);
-    g_ownShowThread = thread;
-  }
-  const bool posted = g_ownShowHook && g_ownShowThread == thread &&
-                      PostMessageW(h, g_ownShowMsg, (WPARAM)cmd, 0);
-  ReleaseSRWLockExclusive(&g_ownShowLock);
-  return posted;
+  ReleaseSRWLockExclusive(&g_hookedLock);
 }
 
-using ShowWindowAsync_t = decltype(&ShowWindowAsync);
-static ShowWindowAsync_t ShowWindowAsync_Original = ShowWindowAsync;
-
-BOOL WINAPI ShowWindowAsync_Hook(HWND h, int cmd) {
-  if (HooksActive() && (PostToOwnThread(h, cmd) || ForwardToOwner(h, cmd))) return TRUE;
-  return ShowWindowAsync_Original(h, cmd);
+static void UnhookThreads() {
+  AcquireSRWLockExclusive(&g_hookedLock);
+  for (const HookedThread& t : g_hooked) {
+    if (t.cbt) UnhookWindowsHookEx(t.cbt);
+    if (t.sent) UnhookWindowsHookEx(t.sent);
+    CloseHandle(t.thread);
+  }
+  g_hooked.clear();
+  ReleaseSRWLockExclusive(&g_hookedLock);
 }
 
-using SetWindowPlacement_t = decltype(&SetWindowPlacement);
-static SetWindowPlacement_t SetWindowPlacement_Original = SetWindowPlacement;
-
-BOOL WINAPI SetWindowPlacement_Hook(HWND h, const WINDOWPLACEMENT* wp) {
-  if (!HooksActive() || !wp || wp->length != sizeof(WINDOWPLACEMENT)) {
-    return SetWindowPlacement_Original(h, wp);
-  }
-  const Settings s = GetSettings();
-  const int kind = ClassifyShowCmd(h, (int)wp->showCmd, s);
-  if (kind < 0) {
-    PassFocusBefore(h, (int)wp->showCmd);
-    return SetWindowPlacement_Original(h, wp);
-  }
-  return Animated(h, kind, s, [&] { return SetWindowPlacement_Original(h, wp); });
-}
+// ---------------------------------------------------------------------------
+// Function hooks
+// ---------------------------------------------------------------------------
 
 // The window this process is dragging. Tools that drag other apps' windows
 // (AltSnap's Alt+drag) post them WM_ENTERSIZEMOVE first and WM_EXITSIZEMOVE
@@ -880,23 +847,8 @@ static SetWindowPos_t SetWindowPos_Original = SetWindowPos;
 
 BOOL WINAPI SetWindowPos_Hook(HWND h, HWND after, int x, int y, int cx, int cy,
                               UINT flags) {
-  if (!HooksActive()) return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
-  if (!(flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))) {
-    AnnounceMove(h, x, y, cx, cy, flags);
-    return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
-  }
-  const Settings s = GetSettings();
-  const bool hide =
-      (flags & SWP_HIDEWINDOW) && (!(flags & SWP_SHOWWINDOW) || IsWindowVisible(h));
-  const int kind = ClassifyShowCmd(h, hide ? SW_HIDE : SW_SHOWNA, s);
-  if (kind < 0) {
-    // Some window managers pass SWP_SHOWWINDOW with every move.
-    if (hide) PassFocusBefore(h, SW_HIDE);
-    else AnnounceMove(h, x, y, cx, cy, flags);
-    return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
-  }
-  return Animated(h, kind, s,
-                  [&] { return SetWindowPos_Original(h, after, x, y, cx, cy, flags); });
+  if (!(flags & SWP_HIDEWINDOW) && HooksActive()) AnnounceMove(h, x, y, cx, cy, flags);
+  return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
 }
 
 using MoveWindow_t = decltype(&MoveWindow);
@@ -907,14 +859,13 @@ BOOL WINAPI MoveWindow_Hook(HWND h, int x, int y, int cx, int cy, BOOL repaint) 
   return MoveWindow_Original(h, x, y, cx, cy, repaint);
 }
 
-// Windows created with WS_VISIBLE are shown inside CreateWindowEx without
-// going through ShowWindow. They have not painted yet when it returns, so
-// cloaking them right then hides them before anything is drawn.
-static void OnCreatedVisible(HWND h) {
-  const Settings s = GetSettings();
-  if (!s.open || !IsWindowVisible(h) || IsIconic(h) || FindSlot(h)) return;
-  if (!IsCandidate(h, s, true)) return;
-  if (Slot* a = BeginOpen(h, kOpen, s)) EndOpen(a, true);
+// A thread is hooked before it creates its first top-level window, which can be
+// shown while it is created (WS_VISIBLE).
+static void BeforeCreate(DWORD style, HWND parent) {
+  static thread_local bool hooked = false;
+  if (hooked || (style & WS_CHILD) || parent == HWND_MESSAGE || !HooksActive()) return;
+  hooked = true;
+  HookThread(GetCurrentThreadId());
 }
 
 // The animation thread is started (and warmed up) as soon as the process
@@ -923,8 +874,8 @@ static void OnCreatedVisible(HWND h) {
 // with one has it, whichever animations are on, to answer other processes
 // (see FindAnimator).
 static void OnCreated(HWND h, DWORD style, DWORD exStyle) {
-  if (style & WS_VISIBLE) OnCreatedVisible(h);
-  if (!(exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && HasAppFrame((LONG)style)) {
+  if (h && !(style & WS_CHILD) && !(exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) &&
+      HasAppFrame((LONG)style) && HooksActive()) {
     EnsureAnimThread();
   }
 }
@@ -935,9 +886,10 @@ static CreateWindowExW_t CreateWindowExW_Original = CreateWindowExW;
 HWND WINAPI CreateWindowExW_Hook(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD style, int x,
                                  int y, int w, int h, HWND parent, HMENU menu,
                                  HINSTANCE inst, LPVOID param) {
+  BeforeCreate(style, parent);
   HWND hwnd = CreateWindowExW_Original(ex, cls, name, style, x, y, w, h, parent, menu,
                                        inst, param);
-  if (hwnd && !(style & WS_CHILD) && HooksActive()) OnCreated(hwnd, style, ex);
+  OnCreated(hwnd, style, ex);
   return hwnd;
 }
 
@@ -947,74 +899,11 @@ static CreateWindowExA_t CreateWindowExA_Original = CreateWindowExA;
 HWND WINAPI CreateWindowExA_Hook(DWORD ex, LPCSTR cls, LPCSTR name, DWORD style, int x,
                                  int y, int w, int h, HWND parent, HMENU menu,
                                  HINSTANCE inst, LPVOID param) {
+  BeforeCreate(style, parent);
   HWND hwnd = CreateWindowExA_Original(ex, cls, name, style, x, y, w, h, parent, menu,
                                        inst, param);
-  if (hwnd && !(style & WS_CHILD) && HooksActive()) OnCreated(hwnd, style, ex);
+  OnCreated(hwnd, style, ex);
   return hwnd;
-}
-
-template <typename F>
-static auto OnDestroy(HWND h, F&& callOriginal) -> decltype(callOriginal()) {
-  if (!HooksActive()) return callOriginal();
-  WaitForContentRelease(h);
-  const LONG style = GetWindowLongW(h, GWL_STYLE);
-  if ((style & (WS_CHILD | WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) return callOriginal();
-  if (GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId() || !IsWindowVisible(h)) {
-    return callOriginal();
-  }
-  const Settings s = GetSettings();
-  if (!s.close) {
-    PassFocus(h, false);
-    return callOriginal();
-  }
-  return Animated(h, kClose, s, callOriginal);
-}
-
-using DestroyWindow_t = decltype(&DestroyWindow);
-static DestroyWindow_t DestroyWindow_Original = DestroyWindow;
-
-BOOL WINAPI DestroyWindow_Hook(HWND h) {
-  return OnDestroy(h, [&] { return DestroyWindow_Original(h); });
-}
-
-// The minimize button and the taskbar both reach the window as WM_SYSCOMMAND,
-// which DefWindowProc carries out without going through ShowWindow. It also
-// destroys a window on WM_CLOSE without going through DestroyWindow.
-template <typename F>
-static LRESULT OnSysCommand(HWND h, WPARAM wParam, F&& callOriginal) {
-  const UINT cmd = (UINT)(wParam & 0xFFF0);
-  const bool minimize = cmd == SC_MINIMIZE;
-  // SC_RESTORE also un-maximizes, which is not animated.
-  if (!minimize && !(cmd == SC_RESTORE && IsIconic(h))) return callOriginal();
-  if (!HooksActive()) return callOriginal();
-  const Settings s = GetSettings();
-  const int show = minimize ? SW_MINIMIZE : SW_RESTORE;
-  const int kind = ClassifyShowCmd(h, show, s);
-  if (kind < 0) {
-    PassFocusBefore(h, show);
-    return callOriginal();
-  }
-  return Animated(h, kind, s, callOriginal);
-}
-
-using DefWindowProcW_t = decltype(&DefWindowProcW);
-static DefWindowProcW_t DefWindowProcW_Original = DefWindowProcW;
-
-LRESULT WINAPI DefWindowProcW_Hook(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
-  auto callOriginal = [&] { return DefWindowProcW_Original(h, msg, wParam, lParam); };
-  if (msg == WM_SYSCOMMAND) return OnSysCommand(h, wParam, callOriginal);
-  if (msg == WM_CLOSE) return OnDestroy(h, callOriginal);
-  return callOriginal();
-}
-
-using DefWindowProcA_t = decltype(&DefWindowProcA);
-static DefWindowProcA_t DefWindowProcA_Original = DefWindowProcA;
-
-LRESULT WINAPI DefWindowProcA_Hook(HWND h, UINT msg, WPARAM wParam, LPARAM lParam) {
-  auto callOriginal = [&] { return DefWindowProcA_Original(h, msg, wParam, lParam); };
-  if (msg == WM_SYSCOMMAND) return OnSysCommand(h, wParam, callOriginal);
-  if (msg == WM_CLOSE) return OnDestroy(h, callOriginal);
-  return callOriginal();
 }
 
 // Paint tracking, used to decide when an opening window is ready. Costs one
@@ -1043,7 +932,7 @@ BOOL WINAPI EndPaint_Hook(HWND h, const PAINTSTRUCT* ps) {
 // While the mod holds a window's cloak, the app's own cloak requests are
 // recorded instead of applied, and an uncloak means "my first frame is ready".
 // An app that cloaks a window on screen is hiding it: Discord does so right before
-// it calls ShowWindow, which is then too late to animate.
+// it hides it, which is then too late to animate.
 HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND h, DWORD attr, LPCVOID data, DWORD size) {
   if (attr == DWMWA_CLOAK && data && size >= sizeof(BOOL) && !t_bypass) {
     const bool cloak = *(const BOOL*)data != FALSE;
@@ -1060,10 +949,15 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND h, DWORD attr, LPCVOID data, DWOR
     }
     if (cloak && HooksActive() && GetWindowThreadProcessId(h, nullptr) == GetCurrentThreadId()) {
       const Settings s = GetSettings();
-      if (ClassifyShowCmd(h, SW_HIDE, s) == kHide && IsCandidate(h, s, false)) {
-        const Cloak byApp = {false, 1};  // it stays cloaked afterwards
-        return RunClose(h, kHide, s, byApp,
-                        [&] { return g_origDwmSetWindowAttribute(h, attr, data, size); });
+      if (IsOnScreen(h) && s.close && s.hideAsClose && IsCandidate(h, s, false)) {
+        Slot* hiding = HoldForFade(h, kHide, s, {});
+        FocusAnimatingNext(h);
+        const HRESULT result = g_origDwmSetWindowAttribute(h, attr, data, size);
+        if (hiding) {
+          GiveBackWindow(h, {false, 1});  // it stays cloaked
+          UnrefSlot(hiding);
+        }
+        return result;
       }
     }
   }
@@ -1103,10 +997,6 @@ BOOL Wh_ModInit() {
   InitializeCriticalSection(&g_cloakLock);
   LoadSettings();
 
-  WindhawkUtils::SetFunctionHook(ShowWindow, ShowWindow_Hook, &ShowWindow_Original);
-  WindhawkUtils::SetFunctionHook(ShowWindowAsync, ShowWindowAsync_Hook, &ShowWindowAsync_Original);
-  WindhawkUtils::SetFunctionHook(SetWindowPlacement, SetWindowPlacement_Hook,
-                                 &SetWindowPlacement_Original);
   WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Original);
   WindhawkUtils::SetFunctionHook(MoveWindow, MoveWindow_Hook, &MoveWindow_Original);
   WindhawkUtils::SetFunctionHook(PostMessageW, PostMessageW_Hook, &PostMessageW_Original);
@@ -1115,35 +1005,27 @@ BOOL Wh_ModInit() {
                                  &CreateWindowExW_Original);
   WindhawkUtils::SetFunctionHook(CreateWindowExA, CreateWindowExA_Hook,
                                  &CreateWindowExA_Original);
-  WindhawkUtils::SetFunctionHook(DestroyWindow, DestroyWindow_Hook, &DestroyWindow_Original);
-  WindhawkUtils::SetFunctionHook(DefWindowProcW, DefWindowProcW_Hook,
-                                 &DefWindowProcW_Original);
-  WindhawkUtils::SetFunctionHook(DefWindowProcA, DefWindowProcA_Hook,
-                                 &DefWindowProcA_Original);
   WindhawkUtils::SetFunctionHook(EndPaint, EndPaint_Hook, &EndPaint_Original);
   WindhawkUtils::SetFunctionHook(DwmSetWindowAttribute, DwmSetWindowAttribute_Hook,
                                  &g_origDwmSetWindowAttribute);
   return TRUE;
 }
 
-static BOOL CALLBACK FindShownAppWindow(HWND w, LPARAM lp) {
+// The threads that already have an app's window when the mod loads, or when its
+// animations are turned on, are hooked now. With a window on screen, the process
+// also gets its animation thread, so it can answer other processes before it
+// next creates a window.
+static BOOL CALLBACK HookAppWindowThread(HWND w, LPARAM) {
   DWORD pid = 0;
-  GetWindowThreadProcessId(w, &pid);
-  if (pid != g_pid || !IsWindowVisible(w)) return TRUE;
-  if (!HasAppFrame(GetWindowLongW(w, GWL_STYLE))) return TRUE;
-  *(bool*)lp = true;
-  return FALSE;
+  const DWORD thread = GetWindowThreadProcessId(w, &pid);
+  if (pid != g_pid || !HasAppFrame(GetWindowLongW(w, GWL_STYLE))) return TRUE;
+  HookThread(thread);
+  if (IsWindowVisible(w)) EnsureAnimThread();
+  return TRUE;
 }
 
-// A process that already shows a window when the mod loads, or when its
-// animations are turned on (OnCreated is not called while they are all off),
-// gets its animation thread now, so it can answer other processes before it
-// next creates a window.
 void Wh_ModAfterInit() {
-  if (g_animThread) return;
-  bool found = false;
-  EnumWindows(FindShownAppWindow, (LPARAM)&found);
-  if (found) EnsureAnimThread();
+  if (g_anyEnabled.load()) EnumWindows(HookAppWindowThread, 0);
 }
 
 void Wh_ModSettingsChanged() {
@@ -1154,9 +1036,7 @@ void Wh_ModSettingsChanged() {
 void Wh_ModBeforeUninit() {
   g_unloading.store(true);
   Wake();
-  AcquireSRWLockExclusive(&g_ownShowLock);
-  if (g_ownShowHook) UnhookWindowsHookEx(std::exchange(g_ownShowHook, nullptr));
-  ReleaseSRWLockExclusive(&g_ownShowLock);
+  UnhookThreads();
 }
 
 void Wh_ModUninit() {
@@ -1166,12 +1046,15 @@ void Wh_ModUninit() {
   CloseHandleAndClear(g_animThread);
   CloseHandleAndClear(g_wakeEvent);
   for (Slot& a : g_slots) {
-    if (a.state.load() != kFree) {
-      // Claimed but never picked up by the thread: give the window back and
-      // release any hook that is still waiting, on events that must live on.
-      LetGo(&a);
-      continue;
-    }
+    FinishLeaving(&a);
+    // Claimed but never picked up by the thread: give the window back and
+    // release any hook that is still waiting.
+    if (a.state.load() != kFree) LetGo(&a);
+  }
+  // An app's thread can still be in a thread hook, which Windhawk doesn't know of.
+  while (g_inThreadHook.load() > 0) Sleep(1);
+  for (Slot& a : g_slots) {
+    if (a.state.load() != kFree) continue;  // a function hook may still use its events
     CloseHandleAndClear(a.gateEvent);
     CloseHandleAndClear(a.contentEvent);
   }
