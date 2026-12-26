@@ -356,6 +356,12 @@ static bool IsMinimizeCmd(int cmd) {
          cmd == SW_FORCEMINIMIZE;
 }
 
+static bool StartedMinimized() {
+  STARTUPINFOW startup = {sizeof(startup)};
+  GetStartupInfoW(&startup);
+  return (startup.dwFlags & STARTF_USESHOWWINDOW) && IsMinimizeCmd(startup.wShowWindow);
+}
+
 static LRESULT CALLBACK CloakOnRestore(int code, WPARAM wParam, LPARAM lParam) {
   if (code == HCBT_MINMAX && t_restoring && (HWND)wParam == t_restoring->target) {
     if (IsMinimizeCmd(LOWORD(lParam))) {
@@ -440,17 +446,25 @@ static void WaitForContentRelease(HWND h) {
   }
 }
 
+static bool IsOwnedBy(HWND w, HWND owner) {
+  while ((w = GetWindow(w, GW_OWNER))) {
+    if (w == owner) return true;
+  }
+  return false;
+}
+
 // When the window in front goes away, Windows focuses the next one behind it
 // but skips cloaked windows, and so one that is only cloaked for its animation.
 // Focuses that one before `h` goes, and returns true; any other choice is left
-// to Windows. A window with an owner is left alone too: its owner is next.
+// to Windows. A window with a visible owner is left alone too: its owner is next.
 static bool FocusAnimatingNext(HWND h) {
-  if (GetForegroundWindow() != h || GetWindow(h, GW_OWNER)) return false;
+  if (GetForegroundWindow() != h) return false;
+  HWND owner = GetWindow(h, GW_OWNER);
+  if (owner && IsWindowVisible(owner)) return false;
   for (HWND next = GetWindow(h, GW_HWNDNEXT); next; next = GetWindow(next, GW_HWNDNEXT)) {
     // The windows Windows skips, and those that go away with `h`.
     if (!IsWindowVisible(next) || IsIconic(next) || !IsWindowEnabled(next) ||
-        (GetWindowLongW(next, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) ||
-        GetAncestor(next, GA_ROOTOWNER) == h) {
+        (GetWindowLongW(next, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) || IsOwnedBy(next, h)) {
       continue;
     }
     const DWORD cloaked = GetCloakedFlags(next);
@@ -460,6 +474,26 @@ static bool FocusAnimatingNext(HWND h) {
     }
   }
   return false;
+}
+
+// Called right before `h` closes, hides or minimizes, whether that is animated
+// or not: the windows behind it can be animating either way.
+static void PassFocus(HWND h, bool minimize) {
+  if (!FocusAnimatingNext(h) || !minimize) return;
+  // A plain minimize would have Windows choose again, a moment later.
+  const bool bypassed = std::exchange(t_bypass, true);
+  ShowWindow(h, SW_SHOWMINNOACTIVE);
+  t_bypass = bypassed;
+}
+
+// Whether a ShowWindow command takes `h` off the screen.
+static bool GoesAway(HWND h, int cmd) {
+  return (cmd == SW_HIDE || IsMinimizeCmd(cmd)) && IsWindowVisible(h) && !IsIconic(h);
+}
+
+// PassFocus for a ShowWindow command that is not animated.
+static void PassFocusBefore(HWND h, int cmd) {
+  if (GoesAway(h, cmd)) PassFocus(h, cmd != SW_HIDE);
 }
 
 // `cloak` is the window's when the close took it over from an open or a move.
@@ -491,8 +525,7 @@ static auto RunClose(HWND h, int kind, const Settings& s, Cloak cloak, F&& callO
   if (!covered) GiveBackWindow(h, cloak);
 
   t_bypass = true;
-  // A plain minimize would have Windows choose again, a moment later.
-  if (FocusAnimatingNext(h) && kind == kMinimize) ShowWindow(h, SW_SHOWMINNOACTIVE);
+  PassFocus(h, kind == kMinimize);
   auto result = callOriginal();
   t_bypass = false;
 
@@ -505,21 +538,25 @@ static auto RunClose(HWND h, int kind, const Settings& s, Cloak cloak, F&& callO
 template <typename F>
 static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
     -> decltype(callOriginal()) {
+  auto notAnimated = [&] {
+    if (!IsOpenKind(kind)) PassFocus(h, kind == kMinimize);
+    return callOriginal();
+  };
   Cloak cloak;
   bool taken = false;
   if (Slot* opening = FindSlot(h)) {
     // Only a close, hide or minimize of a window that is still opening or
     // moving continues its animation; anything else on an animating window
     // passes.
-    if (IsOpenKind(kind) || !HoldsCloak(opening->kind)) return callOriginal();
-    if (!TakeOver(opening, h, &cloak)) return callOriginal();
+    if (IsOpenKind(kind) || !HoldsCloak(opening->kind)) return notAnimated();
+    if (!TakeOver(opening, h, &cloak)) return notAnimated();
     taken = true;
     Wake();
   }
   // A window taken over is cloaked by this mod, which the open check allows.
   if (!IsCandidate(h, s, IsOpenKind(kind) || taken)) {
     if (taken) GiveBackWindow(h, cloak);
-    return callOriginal();
+    return notAnimated();
   }
   if (!IsOpenKind(kind)) return RunClose(h, kind, s, cloak, callOriginal);
 
@@ -543,9 +580,10 @@ static auto Animated(HWND h, int kind, const Settings& s, F&& callOriginal)
   auto result = callOriginal();
   if (hook) UnhookWindowsHookEx(hook);
   const bool missed = std::exchange(t_restoring, nullptr) == a;  // shown without the cloak
-  // No restore followed, so the app was showing the window minimized
-  // (SW_SHOWDEFAULT in an app started minimized).
-  if (missed && t_minimizeRefused) result = callOriginal();
+  // No restore followed. In an app started minimized, Windows can turn a show
+  // into a minimize (SW_SHOWDEFAULT), so the refused one was meant. Otherwise
+  // the app blocked the restore (WM_QUERYOPEN), and it stays refused.
+  if (missed && t_minimizeRefused && StartedMinimized()) result = callOriginal();
   g_showsInProgress.fetch_sub(1);
   int showing = kShowing;
   if (a->state.compare_exchange_strong(showing, kClaimed)) {
@@ -648,7 +686,10 @@ BOOL WINAPI ShowWindow_Hook(HWND h, int cmd) {
   if (!HooksActive()) return ShowWindow_Original(h, cmd);
   const Settings s = GetSettings();
   const int kind = ClassifyShowCmd(h, cmd, s);
-  if (kind < 0) return ShowWindow_Original(h, cmd);
+  if (kind < 0) {
+    PassFocusBefore(h, cmd);
+    return ShowWindow_Original(h, cmd);
+  }
   return Animated(h, kind, s, [&] { return ShowWindow_Original(h, cmd); });
 }
 
@@ -702,7 +743,9 @@ static bool PostToOwnThread(HWND h, int cmd) {
   const DWORD thread = GetWindowThreadProcessId(h, &pid);
   if (!thread || pid != g_pid) return false;
   // Once one is posted, all of that thread's are, so they stay in order.
-  if (ClassifyShowCmd(h, cmd, GetSettings()) < 0 && g_ownShowThread != thread) return false;
+  if (ClassifyShowCmd(h, cmd, GetSettings()) < 0 && !GoesAway(h, cmd) && g_ownShowThread != thread) {
+    return false;
+  }
   AcquireSRWLockExclusive(&g_ownShowLock);
   if (!g_ownShowHook && !g_unloading.load()) {
     g_ownShowMsg = RegisterWindowMessageW(L"MultiWMAnimations.OwnShow");
@@ -732,7 +775,10 @@ BOOL WINAPI SetWindowPlacement_Hook(HWND h, const WINDOWPLACEMENT* wp) {
   }
   const Settings s = GetSettings();
   const int kind = ClassifyShowCmd(h, (int)wp->showCmd, s);
-  if (kind < 0) return SetWindowPlacement_Original(h, wp);
+  if (kind < 0) {
+    PassFocusBefore(h, (int)wp->showCmd);
+    return SetWindowPlacement_Original(h, wp);
+  }
   return Animated(h, kind, s, [&] { return SetWindowPlacement_Original(h, wp); });
 }
 
@@ -845,7 +891,8 @@ BOOL WINAPI SetWindowPos_Hook(HWND h, HWND after, int x, int y, int cx, int cy,
   const int kind = ClassifyShowCmd(h, hide ? SW_HIDE : SW_SHOWNA, s);
   if (kind < 0) {
     // Some window managers pass SWP_SHOWWINDOW with every move.
-    if (!hide) AnnounceMove(h, x, y, cx, cy, flags);
+    if (hide) PassFocusBefore(h, SW_HIDE);
+    else AnnounceMove(h, x, y, cx, cy, flags);
     return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
   }
   return Animated(h, kind, s,
@@ -912,9 +959,12 @@ static auto OnDestroy(HWND h, F&& callOriginal) -> decltype(callOriginal()) {
   WaitForContentRelease(h);
   const LONG style = GetWindowLongW(h, GWL_STYLE);
   if ((style & (WS_CHILD | WS_VISIBLE | WS_MINIMIZE)) != WS_VISIBLE) return callOriginal();
+  if (GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId() || !IsWindowVisible(h)) {
+    return callOriginal();
+  }
   const Settings s = GetSettings();
-  if (!s.close || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId() ||
-      !IsWindowVisible(h)) {
+  if (!s.close) {
+    PassFocus(h, false);
     return callOriginal();
   }
   return Animated(h, kClose, s, callOriginal);
@@ -938,8 +988,12 @@ static LRESULT OnSysCommand(HWND h, WPARAM wParam, F&& callOriginal) {
   if (!minimize && !(cmd == SC_RESTORE && IsIconic(h))) return callOriginal();
   if (!HooksActive()) return callOriginal();
   const Settings s = GetSettings();
-  const int kind = ClassifyShowCmd(h, minimize ? SW_MINIMIZE : SW_RESTORE, s);
-  if (kind < 0) return callOriginal();
+  const int show = minimize ? SW_MINIMIZE : SW_RESTORE;
+  const int kind = ClassifyShowCmd(h, show, s);
+  if (kind < 0) {
+    PassFocusBefore(h, show);
+    return callOriginal();
+  }
   return Animated(h, kind, s, callOriginal);
 }
 
