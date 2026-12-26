@@ -482,9 +482,9 @@ static void ApplyLook(Slot* a, const Look& k) {
   c->SetBottomRightRadiusX(rr);
   c->SetBottomRightRadiusY(rr);
 
-  // The content fills the rectangle. A move stretches it, as Hyprland and
-  // niri draw a window whose size is animating; otherwise, when the two differ
-  // in shape (an animation that took over another's), it is cropped to it.
+  // The content fills the rectangle. A move stretches it (niri also fades from
+  // the window's old image); otherwise, when the two differ in shape (an
+  // animation that took over another's), it is cropped to it.
   if (a->contentLive) {
     const double kx = w / a->srcW;
     const double ky = h / a->srcH;

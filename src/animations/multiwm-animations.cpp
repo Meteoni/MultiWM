@@ -64,6 +64,10 @@ together, and a new window animates straight into its tile.
   radius** to the same value.
 - Turn off the open and close animations of other window animation mods.
 - Windows have no shadow while they animate.
+- Nothing animates over Remote Desktop, or while **Animation effects** is off in
+  Windows' accessibility settings.
+- Apps that Titlebar For Everyone runs in don't animate: it changes a window this
+  mod needs.
 - Store apps such as Calculator keep their own animations.
 - Moves aren't animated when a normal app moves the window of an app that runs
   as administrator.
@@ -272,6 +276,7 @@ static bool HasAppFrame(LONG style) {
 }
 
 static bool IsCandidate(HWND h, const Settings& s, bool forOpen) {
+  if (g_overlayBlocked.load()) return false;
   DWORD pid = 0;
   if (!GetWindowThreadProcessId(h, &pid) || pid != g_pid) return false;
   const LONG style = GetWindowLongW(h, GWL_STYLE);

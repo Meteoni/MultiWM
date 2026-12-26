@@ -230,6 +230,11 @@ static bool CreateComposition(Overlay* o) {
          SUCCEEDED(o->target->SetRoot(o->blob)) && SUCCEEDED(g_dcomp->Commit());
 }
 
+// Set when another mod in this process (Titlebar For Everyone, for one) takes
+// WS_EX_NOREDIRECTIONBITMAP off new windows. The overlay would then be opaque
+// black over the whole monitor, so this process's windows don't animate.
+static std::atomic<bool> g_overlayBlocked{false};
+
 static bool CreateOverlay(Overlay* o) {
   if (!InitDComp()) return false;
   o->host = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT |
@@ -237,6 +242,12 @@ static bool CreateOverlay(Overlay* o) {
                             kOverlayClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
                             g_module, nullptr);
   if (!o->host) return false;
+  if (!(GetWindowLongW(o->host, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)) {
+    Wh_Log(L"Another mod changed the overlay's style; windows of this process won't animate");
+    g_overlayBlocked.store(true);
+    DestroyOverlay(o);
+    return false;
+  }
   // It covers the whole monitor. Without this the shell takes it for a fullscreen
   // app and turns on Do Not Disturb.
   SetPropW(o->host, L"NonRudeHWND", (HANDLE)TRUE);

@@ -66,10 +66,19 @@ static int ClampInt(int v, int lo, int hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
+// Animation effects can be turned off in Windows' accessibility settings. A
+// remote session would have to send every frame.
+static bool WindowsWantsAnimations() {
+  BOOL effects = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &effects, 0);
+  return effects && !GetSystemMetrics(SM_REMOTESESSION);
+}
+
 static Settings GetSettings() {
   AcquireSRWLockShared(&g_settingsLock);
   Settings s = g_settings;
   ReleaseSRWLockShared(&g_settingsLock);
+  if (!WindowsWantsAnimations()) s.open = s.close = s.moves = false;
   return s;
 }
 
