@@ -973,17 +973,26 @@ BOOL WINAPI EndPaint_Hook(HWND h, const PAINTSTRUCT* ps) {
 
 // While the mod holds a window's cloak, the app's own cloak requests are
 // recorded instead of applied, and an uncloak means "my first frame is ready".
+// An app that cloaks a window on screen is hiding it: Discord does so right before
+// it calls ShowWindow, which is then too late to animate.
 HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND h, DWORD attr, LPCVOID data, DWORD size) {
-  if (attr == DWMWA_CLOAK && data && size >= sizeof(BOOL) && !t_bypass &&
-      g_activeSlots.load(std::memory_order_relaxed) > 0) {
+  if (attr == DWMWA_CLOAK && data && size >= sizeof(BOOL) && !t_bypass) {
+    const bool cloak = *(const BOOL*)data != FALSE;
     if (Slot* a = FindSlot(h)) {
-      const bool cloak = *(const BOOL*)data != FALSE;
       a->appCloak.store(cloak ? 1 : 0);
       if (!cloak) {
         a->appUncloaked.store(true);
         Wake();
       }
       return S_OK;
+    }
+    if (cloak && HooksActive() && GetWindowThreadProcessId(h, nullptr) == GetCurrentThreadId()) {
+      const Settings s = GetSettings();
+      if (ClassifyShowCmd(h, SW_HIDE, s) == kHide && IsCandidate(h, s, false)) {
+        const Cloak byApp = {false, 1};  // it stays cloaked afterwards
+        return RunClose(h, kHide, s, byApp,
+                        [&] { return g_origDwmSetWindowAttribute(h, attr, data, size); });
+      }
     }
   }
   return g_origDwmSetWindowAttribute(h, attr, data, size);
