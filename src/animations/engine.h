@@ -362,6 +362,9 @@ static void UpdateSourceScale(Slot* a) {
     ReleaseContent(a);
     return;
   }
+  const double frameErr = std::fabs(src.cx * fh - src.cy * fw);
+  const double windowErr = std::fabs(src.cx * wh - src.cy * ww);
+  const bool windowShaped = windowErr < frameErr;
   if (a->kind == kMove) {
     // A thumbnail made for one source size shows a resized window's new size
     // unscaled until it is remade, a frame after the resize. A move's has no
@@ -369,9 +372,7 @@ static void UpdateSourceScale(Slot* a) {
     // every frame, so the resize changes nothing here. The source's shape and
     // scale are the window's own, measured once, before the move.
     if (!a->contentSize.cx) {
-      const double frameErr = std::fabs(src.cx * fh - src.cy * fw);
-      const double windowErr = std::fabs(src.cx * wh - src.cy * ww);
-      a->srcWindowShaped = windowErr < frameErr;
+      a->srcWindowShaped = windowShaped;
       a->srcSx = src.cx / (a->srcWindowShaped ? ww : fw);
       a->srcSy = src.cy / (a->srcWindowShaped ? wh : fh);
       if (!SetLayerThumb(a->ov->host, a->ov->contentLayer, a->target, {0, 0, src.cx, src.cy}, true)) {
@@ -396,9 +397,6 @@ static void UpdateSourceScale(Slot* a) {
     a->srcH = a->srcWindowShaped ? fh * E / wh : E;
     return;
   }
-  const double frameErr = std::fabs(src.cx * fh - src.cy * fw);
-  const double windowErr = std::fabs(src.cx * wh - src.cy * ww);
-  const bool windowShaped = windowErr < frameErr;
   const double sx = windowShaped ? src.cx / ww : src.cx / fw;
   const double sy = windowShaped ? src.cy / wh : src.cy / fh;
   // A composition thumbnail counts its source from the window rect, invisible

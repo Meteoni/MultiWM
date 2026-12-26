@@ -832,7 +832,11 @@ BOOL WINAPI SetWindowPos_Hook(HWND h, HWND after, int x, int y, int cx, int cy,
   const bool hide =
       (flags & SWP_HIDEWINDOW) && (!(flags & SWP_SHOWWINDOW) || IsWindowVisible(h));
   const int kind = ClassifyShowCmd(h, hide ? SW_HIDE : SW_SHOWNA, s);
-  if (kind < 0) return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
+  if (kind < 0) {
+    // Some window managers pass SWP_SHOWWINDOW with every move.
+    if (!hide) AnnounceMove(h, x, y, cx, cy, flags);
+    return SetWindowPos_Original(h, after, x, y, cx, cy, flags);
+  }
   return Animated(h, kind, s,
                   [&] { return SetWindowPos_Original(h, after, x, y, cx, cy, flags); });
 }
@@ -1057,7 +1061,7 @@ static BOOL CALLBACK FindShownAppWindow(HWND w, LPARAM lp) {
   DWORD pid = 0;
   GetWindowThreadProcessId(w, &pid);
   if (pid != g_pid || !IsWindowVisible(w)) return TRUE;
-  if ((GetWindowLongW(w, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return TRUE;
+  if (!HasAppFrame(GetWindowLongW(w, GWL_STYLE))) return TRUE;
   *(bool*)lp = true;
   return FALSE;
 }

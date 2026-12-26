@@ -102,22 +102,11 @@ static void AdvanceSpring(int curve, double* value, double* velocity, double dtS
     *velocity = e * (v * c - (g * v + w0 * w0 * x) / wd * s);
     return;
   }
-  if (std::fabs(g - w0) <= (w0 > 1.0 ? w0 : 1.0) * 0.0001) {
-    const double e = std::exp(-g * dtS);
-    const double b = v + g * x;
-    *value = 1.0 + e * (x + b * dtS);
-    *velocity = e * (v - g * b * dtS);
-    return;
-  }
-  const double root = std::sqrt(g * g - w0 * w0);
-  const double r1 = -g + root;
-  const double r2 = -g - root;
-  const double a = (v - r2 * x) / (r1 - r2);
-  const double b = x - a;
-  const double e1 = std::exp(r1 * dtS);
-  const double e2 = std::exp(r2 * dtS);
-  *value = 1.0 + a * e1 + b * e2;
-  *velocity = a * r1 * e1 + b * r2 * e2;
+  // Critically damped; neither spring is overdamped.
+  const double e = std::exp(-g * dtS);
+  const double b = v + g * x;
+  *value = 1.0 + e * (x + b * dtS);
+  *velocity = e * (v - g * b * dtS);
 }
 
 // How long the spring takes from rest to within a fraction of a pixel of a
