@@ -1150,7 +1150,8 @@ static void YieldToShows() {
 // then (File Explorer's can take 150 ms).
 static bool ShowSettled(Slot* a, long long now) {
   if (!IsWindowVisible(a->target) || IsIconic(a->target)) return false;
-  if (!a->cloakedByUs.load() && a->appCloak.load() != 1 && !a->transparent.load()) return false;
+  // An app that has asked for its uncloak by now is still cloaked: it was only noted.
+  if (!a->cloakedByUs.load() && a->appCloak.load() == -1 && !a->transparent.load()) return false;
   if (!a->visibleSince) a->visibleSince = now;
   return QpcToMs(now - a->visibleSince) >= 16.0;
 }
