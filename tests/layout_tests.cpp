@@ -1876,6 +1876,16 @@ static void RunRestorePublicationTests() {
   check(stale->restoreWindowCount == 2 &&
             CompanionSnapshot::MakeTrackedWindowHint(*workspace.Find(windows[0]), desktop, metrics.workArea).marginsDpi == 0,
         "borders from another window DPI are not published");
+
+  // An opening Store app is layered only while the animations fade it in, which
+  // leaves its borders as they are. Another extended style can change them.
+  for (const auto& [exStyle, dpi] : {std::pair<LONG_PTR, UINT>{WS_EX_LAYERED, 192}, std::pair<LONG_PTR, UINT>{WS_EX_CLIENTEDGE, 0}}) {
+    CompanionSnapshot::MeasuredFrameMargins styled{7, measuredMargins, 192};
+    styled.exStyle = exStyle;
+    CompanionSnapshot::g_publisher.frameMargins[windows[0]] = styled;
+    check(CompanionSnapshot::MakeTrackedWindowHint(*workspace.Find(windows[0]), desktop, metrics.workArea).marginsDpi == dpi,
+          "borders outlive layering, but not a style that changes them");
+  }
   CompanionSnapshot::g_publisher.frameMargins.clear();
 
   // A minimized master returns as the master, which the old next-window plan

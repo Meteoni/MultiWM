@@ -20,14 +20,16 @@ struct MeasuredFrameMargins {
   LONG_PTR exStyle = 0;
 };
 
-// Saved restored borders survive show-state, enabled-state and stacking changes.
+// Saved restored borders survive show-state, enabled-state and stacking changes, and
+// layering, which the animations use for a moment as a Store app opens.
 // Keep checking all other style bits and DPI conservatively. Cheap user-mode
 // reads; no message is sent to the window.
 static bool FrameInputsUnchanged(HWND hwnd, const MeasuredFrameMargins& measured) {
   constexpr LONG_PTR transientStyle = WS_VISIBLE | WS_MINIMIZE | WS_MAXIMIZE | WS_DISABLED;
+  constexpr LONG_PTR transientExStyle = WS_EX_TOPMOST | WS_EX_LAYERED;
   return GetDpiForWindow(hwnd) == measured.windowDpi &&
          ((GetWindowLongPtrW(hwnd, GWL_STYLE) ^ measured.style) & ~transientStyle) == 0 &&
-         ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) ^ measured.exStyle) & ~static_cast<LONG_PTR>(WS_EX_TOPMOST)) == 0;
+         ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) ^ measured.exStyle) & ~transientExStyle) == 0;
 }
 
 struct Publisher {
