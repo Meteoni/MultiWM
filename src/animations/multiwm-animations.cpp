@@ -679,7 +679,8 @@ static bool PostponeMinimize(HWND h, int cmd) {
   return t_postponed == h;
 }
 
-// Counts the threads inside a hook below, so the mod isn't unloaded under them.
+// Counts the threads inside a hook below, so the mod isn't unloaded under them. They
+// still are while the hooks after it run.
 static std::atomic<int> g_inThreadHook{0};
 struct ThreadHookScope {
   ThreadHookScope() { g_inThreadHook.fetch_add(1); }
@@ -880,10 +881,10 @@ static void HookThreadAsNeeded(DWORD id, HWND leaving = nullptr) {
 }
 
 static LRESULT CALLBACK SentMessageHook(int code, WPARAM wParam, LPARAM lParam) {
+  ThreadHookScope scope;
   const CWPSTRUCT* m = (const CWPSTRUCT*)lParam;
   // Every message sent to the thread passes here, so the others leave at once.
   if (code != HC_ACTION || !TellsOfShowOrHide(m->message)) return CallNextHookEx(nullptr, code, wParam, lParam);
-  ThreadHookScope scope;
   if (WatchOf(m->hwnd) == Watch::None && IsShow(m->message, m->wParam, m->lParam) && HooksActive() &&
       HasAppFrame(GetWindowLongW(m->hwnd, GWL_STYLE)) && !(GetWindowLongW(m->hwnd, GWL_STYLE) & WS_CHILD)) {
     WatchWindow(m->hwnd);  // it gets this message too
