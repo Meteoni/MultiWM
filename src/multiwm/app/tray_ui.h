@@ -32,7 +32,7 @@ struct TrayPreferences {
   bool showTrayIcon = true;
   bool showToasts = true;
   bool toastAtTop = false;
-  bool clickOpensMenu = false;
+  bool clickOpensMenu = true;
   int toastOffsetXDip = 0;
   int toastOffsetYDip = 0;
   std::array<std::wstring, static_cast<size_t>(TileLayout::COUNT)> customIconPaths{};
@@ -104,7 +104,7 @@ static void LoadSettings() {
   using WindhawkUtils::StringSetting;
   g_preferences.showTrayIcon = Wh_GetIntSetting(L"general.ShowTrayIcon") != 0;
   auto trayClickAction = StringSetting::make(L"general.TrayClickAction");
-  g_preferences.clickOpensMenu = _wcsicmp(trayClickAction.get(), L"context_menu") == 0;
+  g_preferences.clickOpensMenu = _wcsicmp(trayClickAction.get(), L"cycle_layout") != 0;
   g_preferences.showToasts = Wh_GetIntSetting(L"appearance.ShowToasts") != 0;
   auto position = StringSetting::make(L"appearance.FlyoutPosition");
   g_preferences.toastAtTop = _wcsicmp(position.get(), L"top") == 0;

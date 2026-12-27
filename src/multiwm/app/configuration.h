@@ -50,7 +50,7 @@ static bool TryParseLayoutSetting(PCWSTR str, TileLayout* outLayout) {
 }
 
 TileLayout ParseLayoutSetting(PCWSTR str) {
-  TileLayout layout = TileLayout::MasterStack;
+  TileLayout layout = TileLayout::Bsp;
   TryParseLayoutSetting(str, &layout);
   return layout;
 }
@@ -996,8 +996,8 @@ void LoadSettings() {
   LoadWorkspaceRules();
 
   // Behavior choices.
-  g_settings.mouseMoveBehavior = StringSettingIs(L"windowBehavior.MouseMoveBehavior", L"swap")
-      ? MouseMoveBehavior::Swap : MouseMoveBehavior::Float;
+  g_settings.mouseMoveBehavior = StringSettingIs(L"windowBehavior.MouseMoveBehavior", L"float")
+      ? MouseMoveBehavior::Float : MouseMoveBehavior::Swap;
   g_settings.bspSplitEdgePercent =
       ReadBoundedIntSetting(L"windowBehavior.BspSplitEdgePercent", L"BSP Split Edge Size", 0, 50, 25);
   g_settings.keepPinnedOnTop = Wh_GetIntSetting(L"windowBehavior.KeepPinnedOnTop") != 0;
@@ -1022,8 +1022,8 @@ void LoadSettings() {
         ReadBorderColorSetting(L"appearance.BorderColor.Pinned", L"Pinned Window Border Color");
   }
   g_settings.automaticNewWindowPosition =
-      StringSettingIs(L"general.AutomaticNewWindowPosition", L"after_focused")
-      ? AutomaticNewWindowPosition::AfterFocused : AutomaticNewWindowPosition::LastSlot;
+      StringSettingIs(L"general.AutomaticNewWindowPosition", L"last_slot")
+      ? AutomaticNewWindowPosition::LastSlot : AutomaticNewWindowPosition::AfterFocused;
   g_settings.defaultManagementMode = StringSettingIs(L"general.DefaultWindowManagementMode", L"manual")
       ? ManagementMode::Manual : ManagementMode::Automatic;
 

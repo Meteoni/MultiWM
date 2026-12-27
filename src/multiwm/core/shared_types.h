@@ -391,14 +391,14 @@ enum class AutomaticNewWindowPosition { LastSlot, AfterFocused };
 
 static std::vector<TileLayout> MakeBuiltInLayoutCycle() {
   return {
+      TileLayout::Bsp,
+      TileLayout::Dwindle,
       TileLayout::MasterStack,
       TileLayout::MasterStackH,
-      TileLayout::Dwindle,
       TileLayout::Columns,
       TileLayout::Rows,
       TileLayout::Monocle,
-      TileLayout::Floating,
-      TileLayout::Bsp};
+      TileLayout::Floating};
 }
 
 struct WorkspaceInsets {
@@ -524,7 +524,7 @@ struct SettingsState {
   // management-mode hotkey and tray menu change it, and a settings reload keeps
   // it unless this default itself changed.
   ManagementMode defaultManagementMode = ManagementMode::Automatic;
-  MouseMoveBehavior mouseMoveBehavior = MouseMoveBehavior::Float;
+  MouseMoveBehavior mouseMoveBehavior = MouseMoveBehavior::Swap;
   LONG bspSplitEdgePercent = 25;
   LONG dragPreviewFillOpacity = 25;
   LONG dragPreviewOutlineOpacity = 100;
@@ -538,8 +538,8 @@ struct SettingsState {
   std::optional<COLORREF> focusedBorderColor;
   std::optional<COLORREF> pinnedBorderColor;
   AutomaticNewWindowPosition automaticNewWindowPosition =
-      AutomaticNewWindowPosition::LastSlot;
-  TileLayout defaultLayout = TileLayout::MasterStack;
+      AutomaticNewWindowPosition::AfterFocused;
+  TileLayout defaultLayout = TileLayout::Bsp;
   std::vector<TileLayout> layoutCycle = MakeBuiltInLayoutCycle();
   std::vector<WorkspaceInitializationRule> workspaceInitializationRules;
   std::vector<WindowRule> windowRules;

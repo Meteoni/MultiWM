@@ -508,8 +508,14 @@ static void RunWinEventRoutingTests() {
   check(windowEvent(EVENT_OBJECT_LOCATIONCHANGE, tracked), "tiled window location change is forwarded");
   TestLeases()[tracked] = Placement::ConformanceLease{};
   g_wm.overflow.queue.push_back({tracked});
+  const auto savedDragAction = std::exchange(g_settings.mouseMoveBehavior, MouseMoveBehavior::Swap);
   send(EVENT_SYSTEM_MOVESIZESTART, tracked);
-  check(drain().empty(), "tracked drag start posts nothing");
+  check(postedOnly(WM_APP_MOVE_SIZE_START, reinterpret_cast<WPARAM>(tracked), reinterpret_cast<LPARAM>(tracked)),
+        "tracked drag start asks for the preview when dragging swaps");
+  g_settings.mouseMoveBehavior = MouseMoveBehavior::Float;
+  send(EVENT_SYSTEM_MOVESIZESTART, tracked);
+  check(drain().empty(), "tracked drag start posts nothing when dragging floats");
+  g_settings.mouseMoveBehavior = savedDragAction;
   check(!TestLeases().count(tracked), "drag start cancels the conformance lease");
   check(!g_wm.HasPendingOverflow(tracked), "drag start cancels queued overflow");
   check(Gestures::g_moveSize.startRects.count(tracked) == 1, "drag start records the start frame");
@@ -7280,9 +7286,10 @@ static void RunDiagnosticReportShapeTest() {
   }
   // Includes the adaptive split settings measured from saved dividers, and the
   // recent events of the test before it (RunConformanceLocationTests), and
-  // the border colors line ("off" here), and the auto-hidden taskbar line ("off").
+  // the border colors line ("off" here), and the auto-hidden taskbar line ("off"),
+  // and the two drag lines only swap has.
   // Intentional report format changes must update this value.
-  if (digest != 0x5561e9a838732675ull) {
+  if (digest != 0xd904f8acae474f1dull) {
     std::fprintf(stderr, "FAILED: diagnostic report shape changed (%016llx)\n", static_cast<unsigned long long>(digest));
     std::exit(1);
   }

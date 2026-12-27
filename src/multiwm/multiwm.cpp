@@ -54,7 +54,7 @@ continuous polling.
   - Drag a window onto a tile's edge to split, or onto its center to swap. For two windows sharing a divider, a perpendicular edge rotates their split and a parallel edge swaps them.
 
 ## Getting Started
-Drag a tiled window to **float it** or **swap it with the window underneath**. The preview fills the destination of the dragged window and outlines the destination of the other window.
+Drag a tiled window onto another to **swap them**. The preview fills the destination of the dragged window and outlines the destination of the other window. With no tile under the pointer, it returns to its own. To float a window, press Alt+F, or set Window Behavior > **Tiled Window Drag Action** to float every window you drag.
 
 Hotkeys tile, pause and float windows, change layouts, and move and resize the focused window. They are listed under **Hotkeys** at the end.
 
@@ -102,27 +102,27 @@ If another program already uses one of these shortcuts, a toast names it.
     $options:
       - manual: Manual
       - automatic: Automatic
-  - AutomaticNewWindowPosition: last_slot
+  - AutomaticNewWindowPosition: after_focused
     $name: Automatic Window Insertion Position
     $options:
-      - last_slot: Last slot / Biggest tile (BSP)
       - after_focused: After focused / Focused tile (BSP)
+      - last_slot: Last slot / Biggest tile (BSP)
   - ShowTrayIcon: true
     $name: Show Tray Icon
-  - TrayClickAction: cycle_layout
+  - TrayClickAction: context_menu
     $name: Tray Icon Click
     #! $showIf: {ShowTrayIcon: true}
     $options:
-      - cycle_layout: Switch layout
       - context_menu: Open context menu
+      - cycle_layout: Switch layout
   $name: General
 
 - windowBehavior:
-  - MouseMoveBehavior: float
+  - MouseMoveBehavior: swap
     $name: Tiled Window Drag Action
     $options:
-      - float: Float moved window
       - swap: Swap with tiled window under pointer
+      - float: Float moved window
   - BspSplitEdgePercent: 25
     $name: BSP Split Edge Size
     #! $showIf: {MouseMoveBehavior: swap}
@@ -139,7 +139,7 @@ If another program already uses one of these shortcuts, a toast names it.
   $name: Window Behavior
 
 - workspace:
-  - DefaultLayout: master_stack
+  - DefaultLayout: bsp
     $name: Default Layout
     $description: The layout each desktop starts with on each monitor, unless an Initialization Rule gives it another. 
     $options:
@@ -151,7 +151,7 @@ If another program already uses one of these shortcuts, a toast names it.
       - bsp: BSP
       - monocle: Monocle (Fullscreen)
       - floating: Floating (No tiling)
-  - LayoutCycle: [master_stack, master_stack_h, dwindle, columns, rows, monocle, floating, bsp]
+  - LayoutCycle: [bsp, dwindle, master_stack, master_stack_h, columns, rows, monocle, floating]
     $name: Layout Cycle
     $options:
       - master_stack: Master + Stack (Vertical)
