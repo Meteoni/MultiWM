@@ -28,7 +28,7 @@
 /*
 # MultiWM Companion
 
-An optional add-on for [MultiWM](https://github.com/Meteoni/MultiWM). Without it,
+An optional add-on for [MultiWM](https://windhawk.net/mods/multiwm). Without it,
 a new window first appears where the app puts it, then jumps into its tile. With
 it, the window opens in its tile directly.
 
