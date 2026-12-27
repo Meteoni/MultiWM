@@ -843,6 +843,10 @@ static bool StartSlot(Slot* a) {
   a->m = opening ? a->s.in : (a->kind == kMove ? a->s.move : a->s.out);
   a->startQpc = QpcNow();
   if (!IsWindow(h)) return false;
+  // Kept out of screenshots and recordings, which the overlay would not be. Asked only
+  // now, as Windows reports a hidden window as not protected.
+  DWORD affinity = WDA_NONE;
+  if (GetWindowDisplayAffinity(h, &affinity) && affinity != WDA_NONE) return false;
   if (!ReadFrame(a, true)) return false;
 
   MONITORINFO mi = {sizeof(mi), {}, {}, 0};
@@ -1151,7 +1155,7 @@ static void YieldToShows() {
 static bool ShowSettled(Slot* a, long long now) {
   if (!IsWindowVisible(a->target) || IsIconic(a->target)) return false;
   // An app that has asked for its uncloak by now is still cloaked: it was only noted.
-  if (!a->cloakedByUs.load() && a->appCloak.load() == -1 && !a->transparent.load()) return false;
+  if (!a->transparent.load() && !(GetCloakedFlags(a->target) & DWM_CLOAKED_APP)) return false;
   if (!a->visibleSince) a->visibleSince = now;
   return QpcToMs(now - a->visibleSince) >= 16.0;
 }

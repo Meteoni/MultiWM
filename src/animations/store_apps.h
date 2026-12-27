@@ -265,5 +265,8 @@ static void CloakLeftovers() {
   if (!timers) return;
   // Waits for the timers' calls, which take the lock.
   DeleteTimerQueueEx(timers, INVALID_HANDLE_VALUE);
-  while (!g_uncloaked.empty()) CloakLeftover(g_uncloaked.back().frame);
+  AcquireSRWLockShared(&g_uncloakedLock);
+  const std::vector<UncloakedFrame> left = g_uncloaked;
+  ReleaseSRWLockShared(&g_uncloakedLock);
+  for (const UncloakedFrame& u : left) CloakLeftover(u.frame);
 }

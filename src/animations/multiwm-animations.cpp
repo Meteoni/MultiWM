@@ -187,10 +187,7 @@ once.
 // ---------------------------------------------------------------------------
 
 static int CurveSetting(PCWSTR name, int fallback) {
-  PCWSTR value = Wh_GetStringSetting(name);
-  const int index = CurveIndex(value, fallback);
-  Wh_FreeStringSetting(value);
-  return index;
+  return CurveIndex(WindhawkUtils::StringSetting::make(name), fallback);
 }
 
 static Motion CustomMotion(PCWSTR scale, PCWSTR curve, int curveFallback, PCWSTR duration,
@@ -208,15 +205,13 @@ static void LoadSettings() {
   s.open = Wh_GetIntSetting(L"openAnimation") != 0;
   s.close = Wh_GetIntSetting(L"closeAnimation") != 0;
   s.minimizeRestore = Wh_GetIntSetting(L"minimizeRestore") != 0;
-  PCWSTR minimizeStyle = Wh_GetStringSetting(L"minimizeStyle");
-  s.viaTaskbar = wcscmp(minimizeStyle, L"taskbar") == 0;
-  Wh_FreeStringSetting(minimizeStyle);
+  s.viaTaskbar = wcscmp(WindhawkUtils::StringSetting::make(L"minimizeStyle"), L"taskbar") == 0;
   s.moves = Wh_GetIntSetting(L"windowMoves") != 0;
   s.hideAsClose = Wh_GetIntSetting(L"hideAsClose") != 0;
   s.dialogs = Wh_GetIntSetting(L"animateDialogs") != 0;
   s.maxWaitMs = ClampInt(Wh_GetIntSetting(L"maxWait"), 0, 8000);  // below AnimationProtocol::kCloakMaxAgeMs
   s.cornerRadius = ClampInt(Wh_GetIntSetting(L"cornerRadius"), 0, 64);
-  PCWSTR preset = Wh_GetStringSetting(L"preset");
+  const auto preset = WindhawkUtils::StringSetting::make(L"preset");
   if (wcscmp(preset, L"niri") == 0) {
     // niri's window-open, window-close and window-movement defaults.
     s.in = {0.5, kEaseOutExpo, 150, 0};
@@ -238,7 +233,6 @@ static void LoadSettings() {
     s.out = {0.87, kLinear, 149, 146};
     s.move = {1.0, kSpring, 0, 0};
   }
-  Wh_FreeStringSetting(preset);
   // A spring has no duration; what needs one uses its settling time.
   for (Motion* m : {&s.in, &s.out, &s.move}) {
     if (IsSpring(m->curve)) m->ms = SpringSettleMs(m->curve);
