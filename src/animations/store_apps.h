@@ -207,13 +207,29 @@ static TransitionWindow_t FindTransitionWindow() {
 
 // Frames whose cloak was left out. One that isn't destroyed after all is cloaked a
 // moment later, so that no closed app stays on screen.
+struct UncloakedFrame {
+  HWND frame;
+  HANDLE timer;
+};
 static SRWLOCK g_uncloakedLock = SRWLOCK_INIT;
-static std::vector<HWND> g_uncloaked;
-static HANDLE g_uncloakedTimers = nullptr;
+static std::vector<UncloakedFrame> g_uncloaked;
+static HANDLE g_uncloakedTimers = nullptr;  // null once the mod unloads
+
+// Takes the frame off the list, under the lock. Doesn't wait for its timer, which
+// then finds nothing to do.
+static bool RemoveUncloaked(HWND frame) {
+  const auto it = std::find_if(g_uncloaked.begin(), g_uncloaked.end(),
+                               [&](const UncloakedFrame& u) { return u.frame == frame; });
+  if (it == g_uncloaked.end()) return false;
+  // Deleting the queue deletes its timers.
+  if (g_uncloakedTimers) (void)DeleteTimerQueueTimer(g_uncloakedTimers, it->timer, nullptr);
+  g_uncloaked.erase(it);
+  return true;
+}
 
 static void CloakLeftover(HWND frame) {
   AcquireSRWLockExclusive(&g_uncloakedLock);
-  if (std::erase(g_uncloaked, frame) && IsStoreFrame(frame)) {
+  if (RemoveUncloaked(frame) && IsStoreFrame(frame)) {
     Wh_Log(L"Store apps: closed frame %p still there, cloaked now", (void*)frame);
     SetCloak(frame, true);
   }
@@ -226,28 +242,28 @@ static void CALLBACK OnUncloakedTimer(void* frame, BOOLEAN) {
 
 static bool LeaveUncloaked(HWND frame) {
   AcquireSRWLockExclusive(&g_uncloakedLock);
-  g_uncloaked.push_back(frame);
-  ReleaseSRWLockExclusive(&g_uncloakedLock);
+  RemoveUncloaked(frame);
   HANDLE timer = nullptr;
-  if (CreateTimerQueueTimer(&timer, g_uncloakedTimers, OnUncloakedTimer, frame, kClosingMs, 0, WT_EXECUTEONLYONCE)) {
-    return true;
-  }
-  AcquireSRWLockExclusive(&g_uncloakedLock);
-  std::erase(g_uncloaked, frame);
+  const bool left = g_uncloakedTimers && CreateTimerQueueTimer(&timer, g_uncloakedTimers, OnUncloakedTimer, frame,
+                                                               kClosingMs, 0, WT_EXECUTEONLYONCE);
+  if (left) g_uncloaked.push_back({frame, timer});
   ReleaseSRWLockExclusive(&g_uncloakedLock);
-  return false;
+  return left;
 }
 
 // Explorer shows the frame again itself.
 static void ForgetUncloaked(HWND frame) {
   AcquireSRWLockExclusive(&g_uncloakedLock);
-  std::erase(g_uncloaked, frame);
+  RemoveUncloaked(frame);
   ReleaseSRWLockExclusive(&g_uncloakedLock);
 }
 
 static void CloakLeftovers() {
-  if (!g_uncloakedTimers) return;
-  DeleteTimerQueueEx(g_uncloakedTimers, INVALID_HANDLE_VALUE);
-  g_uncloakedTimers = nullptr;
-  while (!g_uncloaked.empty()) CloakLeftover(g_uncloaked.back());
+  AcquireSRWLockExclusive(&g_uncloakedLock);
+  const HANDLE timers = std::exchange(g_uncloakedTimers, nullptr);
+  ReleaseSRWLockExclusive(&g_uncloakedLock);
+  if (!timers) return;
+  // Waits for the timers' calls, which take the lock.
+  DeleteTimerQueueEx(timers, INVALID_HANDLE_VALUE);
+  while (!g_uncloaked.empty()) CloakLeftover(g_uncloaked.back().frame);
 }

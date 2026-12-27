@@ -78,6 +78,8 @@ once.
   mod needs. After turning it off there, restart those apps.
 - Moves aren't animated when a normal app moves the window of an app that runs
   as administrator.
+- Nor are they when an app moves another app's window without waiting for it
+  (`SWP_ASYNCWINDOWPOS`).
 */
 // ==/WindhawkModReadme==
 
@@ -996,9 +998,11 @@ static bool RequestCover(HWND animator, UINT request, HWND h, UINT flags) {
 // A move or resize of another process's window, about to be made from this
 // one (MultiWM places tiles this way): has the copy of the mod in that process
 // cover the window first (CoverForMove). Where that copy is missing, stuck or
-// elevated, the window just moves. A dragged window follows the pointer as it
-// is.
+// elevated, the window just moves. So it does for a caller that asked not to wait
+// for the other process (SWP_ASYNCWINDOWPOS). A dragged window follows the pointer
+// as it is.
 static void AnnounceMove(HWND h, int x, int y, int cx, int cy, UINT flags) {
+  if (flags & SWP_ASYNCWINDOWPOS) return;
   if ((flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE)) return;
   if (h == g_dragged.load()) return;
   DWORD pid = 0;
@@ -1323,9 +1327,7 @@ void Wh_ModUninit() {
   CloakLeftovers();
   if (g_animThread) WaitForSingleObject(g_animThread, INFINITE);
   CloseHandleAndClear(g_animThread);
-  CloseHandleAndClear(g_wakeEvent);
   for (Slot& a : g_slots) {
-    FinishLeaving(&a);
     // Claimed but never picked up by the thread: give the window back and
     // release any hook that is still waiting.
     if (a.state.load() != kFree) LetGo(&a);
@@ -1333,7 +1335,10 @@ void Wh_ModUninit() {
   UnwatchWindows();
   // An app's thread can still be in a thread hook, which Windhawk doesn't know of.
   while (g_inThreadHook.load() > 0) Sleep(1);
+  // Only now, as those threads can still let a window go (Leave).
+  CloseHandleAndClear(g_wakeEvent);
   for (Slot& a : g_slots) {
+    FinishLeaving(&a);
     if (a.state.load() != kFree) continue;  // a function hook may still use its events
     CloseHandleAndClear(a.gateEvent);
     CloseHandleAndClear(a.contentEvent);
