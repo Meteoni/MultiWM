@@ -25,14 +25,12 @@ A possible refinement: take a move as Windows' own keyboard move when the Win ke
 is held as it arrives. That is a heuristic: events are handled a moment after
 the move, when the key may already be up, and it covers no other tool.
 
-## A window from before the companion loaded can jump once
+## A window that gets its resize border late can jump once
 
-When the companion loads into a running app, it guards the app's visible, resizable
-windows. One that is hidden then (in the tray, say) is guarded when the app next
-shows it itself. If another program shows it first, that show isn't placed, and
-MultiWM moves the window afterwards. Windows created later are guarded from the
-start, except those created without a resize border, which wait for a show by their
-own thread too.
+The companion guards a resizable window as it is first shown, whoever shows it. One
+created without a resize border is guarded only when its own thread shows it. If
+another program or thread shows it first, that show isn't placed, and MultiWM moves the
+window afterwards.
 
 ## A new window can jump when its minimum size exceeds the predicted tile
 

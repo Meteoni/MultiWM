@@ -145,33 +145,37 @@ In Manual mode shows and restores pass through unchanged;
 MultiWM itself continues managing its existing groups under Manual policy.
 
 The decision is made in the window guard (`src/companion/window_guard.h`), a
-window procedure in front of the app's own. Whichever call shows, restores
+subclass in front of the app's own window procedure. Whichever call shows, restores
 or moves a window, and whichever thread or program makes it, Windows first sends the
 window `WM_WINDOWPOSCHANGING`, on the window's own thread. The guard rewrites that
 message after the app has handled it, so one place covers every call, and nothing
 has to be known about the caller. `tests/guard_tests.cpp` checks this for 26 ways
 to show, restore or move a window, each called by the window's thread, another
-thread of the app, and another program, for each order an app may install its own
-procedure in. Three things send no usable message and are
+thread of the app, and another program, with the app's procedure installed with its
+class or on the window. Three things send no usable message and are
 left to MultiWM: a move with `SWP_NOSENDCHANGING` (how MultiWM itself places
 windows, so its placements are never steered), a `WS_VISIBLE` bit set directly or by
 `WM_SETREDRAW`, and `UpdateLayeredWindow`.
 
-The guard has to stay in front. Firefox installs its own procedure after creating the
-window and answers `WM_WINDOWPOSCHANGING` itself, so a guard below it hears nothing. A
-comctl32 subclass can't get back in front: it shares one place in the chain with every
-other subclass on the window, and an app that read its address before installing its own
-procedure would call it in a loop. So hooks on `SetWindowLongPtr` and
-`GetWindowLongPtr` take the guard off while an app sets or reads its procedure, then
-put it back. Apps only see their own procedures. The guards come off before the hooks
-do at unload. If something got past the hooks and still calls a guard, the mod's DLL
-stays loaded, passing messages on.
+The guard is a comctl32 subclass, which Windows keeps safe to remove when the mod
+unloads, but which stays below any procedure the app installs later. Firefox installs
+its own just after creating its window and answers `WM_WINDOWPOSCHANGING` itself, so a
+guard put on at creation hears nothing. The show hooks (`src/companion/show_hooks.h`)
+therefore put it on just before the first show, by when the app's is in place. For a
+first show by another thread or program, a message hook on the window's thread does the
+same (`WaitForFirstShow`). Such a hook makes every message the thread sends itself
+several microseconds slower, so it is only there while a window waits.
 
-The show hooks (`src/companion/show_hooks.h`) only put the guard on a window before its
-first show. `ShowWindow` also places a hidden window ahead of the call, and visible
+The app's procedure can still end up in front: when Firefox shows its startup
+placeholder before installing it, or when another mod subclassed the window first. The
+hook on `SetWindowPos` then keeps a held window where it is (`SteerOwnMove`), with the
+same decision as the guard, so both may run. A restore of such a window is left to
+MultiWM.
+
+`ShowWindow` also places a hidden window ahead of the call, and visible
 creation places it as creation returns. That last one is best effort: the app may
 paint before then. A window from before the mod loaded is guarded at load if it is
-visible and resizable, otherwise when its own thread next shows it.
+visible and resizable, otherwise when it is next shown.
 
 For restoration, the publisher calls `Workspace::Restore(hwnd)` on a copy and
 plans the result separately for each suspended member. This accounts for saved

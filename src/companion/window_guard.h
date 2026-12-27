@@ -1,4 +1,4 @@
-// The window guard: a window procedure in front of the app's own that places and
+// The window guard: a subclass in front of the app's own procedure that places and
 // holds the window, whoever shows or moves it.
 // Part of the MultiWM Companion mod; see the include order in src/companion/multiwm-companion.cpp.
 //
@@ -16,146 +16,12 @@
 
 namespace Companion {
 
-// --- Staying in front ---------------------------------------------------------------
-//
-// An app may install its own procedure after the guard is on, and then never call
-// the one before it: Firefox does so just after creating its window, and answers
-// WM_WINDOWPOSCHANGING itself. So the guard is no comctl32 subclass, which would end
-// up below the app's procedure for good. The hooks below keep it in front: an app
-// setting or reading its window's procedure does so with the guard off for the
-// moment, so it only ever sees its own. An app that got the guard's address and
-// called it as the one before its own would loop forever.
-
-static LRESULT CALLBACK WindowGuard(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
-
-// In 32-bit programs these are SetWindowLong and GetWindowLong, which use LONG.
-using WindowLong = decltype(GetWindowLongPtrW(nullptr, 0));
-static decltype(&GetWindowLongPtrW) g_unhookedGetWindowLongPtrW = GetWindowLongPtrW;
-static decltype(&GetWindowLongPtrA) g_unhookedGetWindowLongPtrA = GetWindowLongPtrA;
-static decltype(&SetWindowLongPtrW) g_unhookedSetWindowLongPtrW = SetWindowLongPtrW;
-static decltype(&SetWindowLongPtrA) g_unhookedSetWindowLongPtrA = SetWindowLongPtrA;
-
-// Set for good as the mod unloads: no guard goes on, and one that can't come off
-// only passes messages on.
-static std::atomic<bool> g_guardsStopped = false;
-
-// This thread is changing a window's procedure and holds g_guardedWindowsMutex.
-// Another mod's hook may run inside the change: its calls, and any message it
-// sends the window, pass through.
-static thread_local bool g_changingProcedure = false;
-
-class ProcedureChangeScope {
- public:
-  ProcedureChangeScope() : lock_(g_guardedWindowsMutex) { g_changingProcedure = true; }
-  ~ProcedureChangeScope() { g_changingProcedure = false; }
-  ProcedureChangeScope(const ProcedureChangeScope&) = delete;
-  ProcedureChangeScope& operator=(const ProcedureChangeScope&) = delete;
-
- private:
-  std::lock_guard<std::mutex> lock_;
-};
-
-// Whichever of the W and A calls sets a procedure decides whether the window takes
-// Unicode messages, so each is set and read with its own. Changing one sends the
-// window nothing. Callers hold ProcedureChangeScope.
-static WNDPROC SetProcedure(HWND hwnd, WNDPROC procedure, bool unicode) {
-  const auto set = unicode ? g_unhookedSetWindowLongPtrW : g_unhookedSetWindowLongPtrA;
-  return reinterpret_cast<WNDPROC>(set(hwnd, GWLP_WNDPROC, reinterpret_cast<WindowLong>(procedure)));
-}
-
-static WNDPROC InstalledProcedure(HWND hwnd, bool unicode) {
-  const auto get = unicode ? g_unhookedGetWindowLongPtrW : g_unhookedGetWindowLongPtrA;
-  return reinterpret_cast<WNDPROC>(get(hwnd, GWLP_WNDPROC));
-}
-
-static bool IsGuardInFront(HWND hwnd, const GuardedWindow& window) {
-  return InstalledProcedure(hwnd, window.unicode) == WindowGuard;
-}
-
-// Runs an app's `call` on its window's procedure with the guard off, then puts the
-// guard in front of what the call left. `call` gets the app's procedure, or nullptr
-// when the guard isn't in front: something got past the hooks, and is left alone.
-template <typename Call>
-static WindowLong WithGuardOff(HWND hwnd, const Call& call) {
-  {
-    ProcedureChangeScope changing;
-    const auto it = g_guardedWindows.find(hwnd);
-    if (it != g_guardedWindows.end() && IsGuardInFront(hwnd, it->second)) {
-      GuardedWindow& window = it->second;
-      SetProcedure(hwnd, window.procedure, window.unicode);
-      const WindowLong result = call(window.procedure);
-      const DWORD error = GetLastError();
-      window.unicode = IsWindowUnicode(hwnd) != FALSE;
-      window.procedure = SetProcedure(hwnd, WindowGuard, window.unicode);
-      SetLastError(error);
-      return result;
-    }
-  }
-  return call(nullptr);
-}
-
-static WindowLong GetAppProcedure(HWND hwnd, decltype(&GetWindowLongPtrW) get) {
-  return WithGuardOff(hwnd, [&](WNDPROC) { return get(hwnd, GWLP_WNDPROC); });
-}
-
-static WindowLong SetAppProcedure(HWND hwnd, WindowLong value, decltype(&SetWindowLongPtrW) set) {
-  return WithGuardOff(hwnd, [&](WNDPROC own) {
-    // The guard below itself would call itself forever.
-    const bool guard = own && reinterpret_cast<WNDPROC>(value) == WindowGuard;
-    return set(hwnd, GWLP_WNDPROC, guard ? reinterpret_cast<WindowLong>(own) : value);
-  });
-}
-
-// Apps call these all the time for other values, so those pass first.
-static WindowLong WINAPI GetWindowLongPtrWHook(HWND hwnd, int index) {
-  if (index != GWLP_WNDPROC || g_changingProcedure) return g_unhookedGetWindowLongPtrW(hwnd, index);
-  return GetAppProcedure(hwnd, g_unhookedGetWindowLongPtrW);
-}
-
-static WindowLong WINAPI GetWindowLongPtrAHook(HWND hwnd, int index) {
-  if (index != GWLP_WNDPROC || g_changingProcedure) return g_unhookedGetWindowLongPtrA(hwnd, index);
-  return GetAppProcedure(hwnd, g_unhookedGetWindowLongPtrA);
-}
-
-static WindowLong WINAPI SetWindowLongPtrWHook(HWND hwnd, int index, WindowLong value) {
-  if (index != GWLP_WNDPROC || g_changingProcedure) return g_unhookedSetWindowLongPtrW(hwnd, index, value);
-  return SetAppProcedure(hwnd, value, g_unhookedSetWindowLongPtrW);
-}
-
-static WindowLong WINAPI SetWindowLongPtrAHook(HWND hwnd, int index, WindowLong value) {
-  if (index != GWLP_WNDPROC || g_changingProcedure) return g_unhookedSetWindowLongPtrA(hwnd, index, value);
-  return SetAppProcedure(hwnd, value, g_unhookedSetWindowLongPtrA);
-}
-
-static bool InstallProcedureHooks() {
-  bool ok = WindhawkUtils::SetFunctionHook(GetWindowLongPtrW, GetWindowLongPtrWHook, &g_unhookedGetWindowLongPtrW);
-  ok &= WindhawkUtils::SetFunctionHook(GetWindowLongPtrA, GetWindowLongPtrAHook, &g_unhookedGetWindowLongPtrA);
-  ok &= WindhawkUtils::SetFunctionHook(SetWindowLongPtrW, SetWindowLongPtrWHook, &g_unhookedSetWindowLongPtrW);
-  ok &= WindhawkUtils::SetFunctionHook(SetWindowLongPtrA, SetWindowLongPtrAHook, &g_unhookedSetWindowLongPtrA);
-  return ok;
-}
-
-// The app's procedure for the message the guard was just given.
-struct AppProcedure {
-  WNDPROC procedure;
-  bool unicode;
-
-  LRESULT operator()(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) const {
-    return (unicode ? CallWindowProcW : CallWindowProcA)(procedure, hwnd, message, wparam, lparam);
-  }
-};
-
-static AppProcedure AppProcedureOf(HWND hwnd) {
-  std::optional<ProcedureChangeScope> changing;
-  if (!g_changingProcedure) changing.emplace();
-  if (const auto it = g_guardedWindows.find(hwnd); it != g_guardedWindows.end()) {
-    return {it->second.procedure, it->second.unicode};
-  }
-  // The guard came off while this message was on its way.
-  const bool unicode = IsWindowUnicode(hwnd) != FALSE;
-  const WNDPROC installed = InstalledProcedure(hwnd, unicode);
-  return {installed && installed != WindowGuard ? installed : unicode ? DefWindowProcW : DefWindowProcA, unicode};
-}
+// The guard is a comctl32 subclass, which stays below a procedure the app installs
+// later. Firefox installs its own just after creating its window and answers
+// WM_WINDOWPOSCHANGING itself, so the guard goes on just before a window's first show,
+// by when that has happened: from the show hooks (show_hooks.h), or for a show by
+// another thread or program from WaitForFirstShow. Where the app's still ends up in
+// front, SteerOwnMove holds the window.
 
 // --- Placing and holding --------------------------------------------------------------
 
@@ -176,11 +42,19 @@ static thread_local HWND g_draggedWindow = nullptr;
 // WINDOWPOS uses the DPI coordinates of the code that reads it. The conversion
 // APIs use the window's context, so skip unusual mixed-context calls rather than
 // guess. Per-monitor threads already use physical pixels, even for an unaware window.
+static bool UsesPhysicalCoordinates() {
+  return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) == DPI_AWARENESS_PER_MONITOR_AWARE;
+}
+
+static bool CanConvertScreenRect(HWND hwnd) {
+  return UsesPhysicalCoordinates() ||
+         AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), GetWindowDpiAwarenessContext(hwnd));
+}
+
 static std::optional<RECT> ConvertScreenRect(
     HWND hwnd, const RECT& rect, BOOL(WINAPI* convert)(HWND, LPPOINT)) {
-  const auto context = GetThreadDpiAwarenessContext();
-  if (GetAwarenessFromDpiAwarenessContext(context) == DPI_AWARENESS_PER_MONITOR_AWARE) return rect;
-  if (!AreDpiAwarenessContextsEqual(context, GetWindowDpiAwarenessContext(hwnd))) return std::nullopt;
+  if (UsesPhysicalCoordinates()) return rect;
+  if (!CanConvertScreenRect(hwnd)) return std::nullopt;
   POINT topLeft{rect.left, rect.top};
   POINT bottomRight{rect.right, rect.bottom};
   if (!convert(hwnd, &topLeft) || !convert(hwnd, &bottomRight)) return std::nullopt;
@@ -430,6 +304,26 @@ static void GuardPositionChanging(HWND hwnd, WINDOWPOS& position) {
   if (placed) BeginHold(hwnd, *placed, appRect);
 }
 
+// A SetWindowPos call by the window's own thread, before Windows makes the move: a
+// held window stays where it is even when the guard won't hear of the move, below a
+// procedure the app installed after its window was shown (Firefox over its startup
+// placeholder) or over another mod's subclass. A guard in front then decides again,
+// which changes nothing: the move already asks for the held frame. A show is left to
+// the guard, which reads the app's own frame from it.
+static void SteerOwnMove(WINDOWPOS& position) {
+  const HWND hwnd = position.hwnd;
+  if (g_placing || !hwnd || (position.flags & (SWP_NOSENDCHANGING | SWP_HIDEWINDOW)) ||
+      GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
+    return;
+  }
+  HeldWindow* held = FindHold(hwnd);
+  if (!held || hwnd == g_draggedWindow || IsIconic(hwnd) || IsZoomed(hwnd) || !CanConvertScreenRect(hwnd) ||
+      ((position.flags & SWP_SHOWWINDOW) && !IsWindowVisible(hwnd))) {
+    return;
+  }
+  SteerHeldMove(*held, position);
+}
+
 // WM_WINDOWPOSCHANGED of a held window. MultiWM places windows with
 // SWP_NOSENDCHANGING, which skips the steering: the held frame moves to where it
 // put the window (with holdMs zero, that ends the hold). Of the app's own moves
@@ -460,23 +354,21 @@ static void FollowPositionChanged(HWND hwnd, const WINDOWPOS& position) {
 
 // WM_SETTEXT: an app may be taking a spare UWP frame, which is placed once its
 // title is set (so title rules match), and a held window's rules may change.
-static LRESULT GuardTitleChange(const AppProcedure& app, HWND hwnd, WPARAM wparam, LPARAM lparam) {
+static LRESULT GuardTitleChange(HWND hwnd, WPARAM wparam, LPARAM lparam) {
   const bool attaching = IsCloakedUwpFrame(hwnd) && !HasTitle(hwnd);
   if (attaching) AppFrame::Forget(hwnd);
   const bool held = FindHold(hwnd) != nullptr;
   const auto matchesBefore = held ? MatchRules(hwnd) : std::vector<SharedRules::RuleMatch>{};
-  const LRESULT result = app(hwnd, WM_SETTEXT, wparam, lparam);
+  const LRESULT result = DefSubclassProc(hwnd, WM_SETTEXT, wparam, lparam);
   if (attaching && HasTitle(hwnd) && IsCloakedUwpFrame(hwnd)) PlaceAtPredictedFrame(hwnd, "UWP frame launch");
   if (held) FollowHeldTitle(hwnd, matchesBefore);
   return result;
 }
 
-static LRESULT CALLBACK WindowGuard(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-  const AppProcedure app = AppProcedureOf(hwnd);
-  if (g_guardsStopped || g_changingProcedure) return app(hwnd, message, wparam, lparam);
+static LRESULT CALLBACK WindowGuard(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, DWORD_PTR) {
   switch (message) {
     case WM_WINDOWPOSCHANGING: {
-      const LRESULT result = app(hwnd, message, wparam, lparam);
+      const LRESULT result = DefSubclassProc(hwnd, message, wparam, lparam);
       if (lparam) GuardPositionChanging(hwnd, *reinterpret_cast<WINDOWPOS*>(lparam));
       return result;
     }
@@ -484,7 +376,7 @@ static LRESULT CALLBACK WindowGuard(HWND hwnd, UINT message, WPARAM wparam, LPAR
       if (lparam) FollowPositionChanged(hwnd, *reinterpret_cast<const WINDOWPOS*>(lparam));
       break;
     case WM_GETMINMAXINFO: {
-      const LRESULT result = app(hwnd, message, wparam, lparam);
+      const LRESULT result = DefSubclassProc(hwnd, message, wparam, lparam);
       const GuardedWindow* window = FindGuardedWindow(hwnd);
       if (lparam && window && window->overridesMinimum && (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME)) {
         reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = SharedGeometry::kUnrestrictedMinimumTrackSize;
@@ -499,98 +391,160 @@ static LRESULT CALLBACK WindowGuard(HWND hwnd, UINT message, WPARAM wparam, LPAR
       g_draggedWindow = nullptr;
       break;
     case WM_SETTEXT:
-      if (!g_placing) return GuardTitleChange(app, hwnd, wparam, lparam);
+      if (!g_placing) return GuardTitleChange(hwnd, wparam, lparam);
       break;
     case WM_STYLECHANGED: {
-      const LRESULT result = app(hwnd, message, wparam, lparam);
+      const LRESULT result = DefSubclassProc(hwnd, message, wparam, lparam);
       if (!g_placing) ReleaseHoldAfterStyleChange(hwnd);
       return result;
     }
     case WM_NCDESTROY: {
       if (AppFrame::HasCompanionPlacement(hwnd)) AppFrame::Forget(hwnd);
       if (g_draggedWindow == hwnd) g_draggedWindow = nullptr;
-      // Off first: apps take their own procedure off as they handle this.
-      ProcedureChangeScope changing;
-      if (const auto it = g_guardedWindows.find(hwnd); it != g_guardedWindows.end()) {
-        if (IsGuardInFront(hwnd, it->second)) SetProcedure(hwnd, app.procedure, app.unicode);
-        g_guardedWindows.erase(it);
-      }
+      const std::lock_guard lock(g_guardedWindowsMutex);
+      g_guardedWindows.erase(hwnd);
       break;
     }
   }
-  return app(hwnd, message, wparam, lparam);
+  return DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
-// `existing`: also a window of another thread. For windows from before the mod
-// loaded.
+static bool CanBeGuarded(HWND hwnd) {
+  return !SharedRules::RejectNonTopLevel(hwnd) && !SharedRules::RejectToolOrShellWindow(hwnd) &&
+         !IsDesktopSwitcher(hwnd);
+}
+
+// --- Waiting for the first show -------------------------------------------------------
+//
+// Another thread or program can be the first to show a window. Windows tells the
+// window's own thread, where a message hook puts the guard on in time to get that very
+// message. The hook makes every message the thread sends itself several microseconds
+// slower, so a thread has it only while one of its windows waits.
+struct WaitingThread {
+  HHOOK hook = nullptr;
+  std::vector<HWND> windows;
+};
+static std::mutex g_waitingThreadsMutex;
+static std::unordered_map<DWORD, WaitingThread> g_waitingThreads;  // By thread id.
+// Threads inside FirstShowHook, which Windhawk doesn't know of, so the mod isn't
+// unloaded under them.
+static std::atomic<int> g_inFirstShowHook = 0;
+
+// `hwnd`, a window of thread `threadId`, waits no longer. Also drops windows that are
+// gone, and with the last one the hook.
+static void StopWaitingForShow(DWORD threadId, HWND hwnd) {
+  const std::lock_guard lock(g_waitingThreadsMutex);
+  const auto it = g_waitingThreads.find(threadId);
+  if (it == g_waitingThreads.end()) return;
+  std::erase_if(it->second.windows, [&](HWND window) { return window == hwnd || !IsWindow(window); });
+  if (!it->second.windows.empty()) return;
+  UnhookWindowsHookEx(it->second.hook);
+  g_waitingThreads.erase(it);
+}
+
+static bool IsWaitingForShow(HWND hwnd) {
+  const std::lock_guard lock(g_waitingThreadsMutex);
+  const auto it = g_waitingThreads.find(GetCurrentThreadId());
+  return it != g_waitingThreads.end() && std::ranges::find(it->second.windows, hwnd) != it->second.windows.end();
+}
+
+static LRESULT CALLBACK FirstShowHook(int code, WPARAM wparam, LPARAM lparam) {
+  const auto& sent = *reinterpret_cast<const CWPSTRUCT*>(lparam);
+  if (code == HC_ACTION &&
+      (sent.message == WM_SHOWWINDOW || sent.message == WM_WINDOWPOSCHANGING || sent.message == WM_NCDESTROY)) {
+    ++g_inFirstShowHook;
+    const bool shown = sent.message == WM_SHOWWINDOW ? sent.wParam != 0
+                       : sent.message == WM_WINDOWPOSCHANGING &&
+                             (reinterpret_cast<const WINDOWPOS*>(sent.lParam)->flags & SWP_SHOWWINDOW);
+    if ((shown || sent.message == WM_NCDESTROY) && IsWaitingForShow(sent.hwnd)) {
+      if (shown) AttachWindowGuard(sent.hwnd);
+      StopWaitingForShow(GetCurrentThreadId(), sent.hwnd);
+    }
+    --g_inFirstShowHook;
+  }
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+// Puts the guard on `hwnd`, a hidden window of any thread of this process, as it is
+// first shown.
+static void WaitForFirstShow(HWND hwnd) {
+  const DWORD threadId = GetWindowThreadProcessId(hwnd, nullptr);
+  if (!threadId || !CanBeGuarded(hwnd)) return;
+  StopWaitingForShow(threadId, nullptr);  // The hook of an ended thread with the same id is gone.
+  const std::lock_guard lock(g_waitingThreadsMutex);
+  WaitingThread& thread = g_waitingThreads[threadId];
+  if (!thread.hook) thread.hook = SetWindowsHookExW(WH_CALLWNDPROC, FirstShowHook, nullptr, threadId);
+  if (!thread.hook) {
+    g_waitingThreads.erase(threadId);
+  } else if (std::ranges::find(thread.windows, hwnd) == thread.windows.end()) {
+    thread.windows.push_back(hwnd);
+  }
+}
+
+static void StopWaitingForShows() {
+  {
+    const std::lock_guard lock(g_waitingThreadsMutex);
+    for (const auto& [threadId, thread] : g_waitingThreads) UnhookWindowsHookEx(thread.hook);
+    g_waitingThreads.clear();
+  }
+  while (g_inFirstShowHook) Sleep(1);
+}
+
+// `existing`: also a window of another thread, which the subclassing then waits
+// on. For windows from before the mod loaded.
 static bool AttachWindowGuard(HWND hwnd, bool existing) {
   DWORD processId = 0;
   const DWORD threadId = GetWindowThreadProcessId(hwnd, &processId);
   if (processId != GetCurrentProcessId() || (threadId != GetCurrentThreadId() && !existing)) return false;
   if (FindGuardedWindow(hwnd)) return true;
-  if (SharedRules::RejectNonTopLevel(hwnd) || SharedRules::RejectToolOrShellWindow(hwnd) || IsDesktopSwitcher(hwnd)) {
-    return false;
-  }
+  if (!CanBeGuarded(hwnd)) return false;
   const bool overridesMinimum = OverridesMinimumSize(hwnd);
-  ProcedureChangeScope changing;
-  if (g_guardsStopped) return false;
-  const auto [it, added] = g_guardedWindows.try_emplace(hwnd);
-  if (!added) return true;
-  // A message that reaches the guard on another thread waits for the lock, so
-  // the entry is complete by then.
-  GuardedWindow& window = it->second;
-  window.overridesMinimum = overridesMinimum;
-  window.unicode = IsWindowUnicode(hwnd) != FALSE;
-  window.procedure = SetProcedure(hwnd, WindowGuard, window.unicode);
-  if (window.procedure) return true;
-  g_guardedWindows.erase(it);
+  {
+    const std::lock_guard lock(g_guardedWindowsMutex);
+    const auto [it, added] = g_guardedWindows.try_emplace(hwnd);
+    if (!added) return true;
+    it->second.overridesMinimum = overridesMinimum;
+  }
+  if (WindhawkUtils::SetWindowSubclassFromAnyThread(hwnd, WindowGuard, 0)) {
+    StopWaitingForShow(threadId, hwnd);
+    return true;
+  }
+  const std::lock_guard lock(g_guardedWindowsMutex);
+  g_guardedWindows.erase(hwnd);
   return false;
 }
 
-// A resizable window from before the mod loaded. One hidden then is guarded as
-// its own thread next shows it (show_hooks.h).
+// A resizable window from before the mod loaded. One hidden then is guarded as it is
+// next shown: its thread may not be answering messages, which subclassing it waits for.
 static BOOL CALLBACK AttachExistingWindowGuard(HWND hwnd, LPARAM) {
   DWORD processId = 0;
   GetWindowThreadProcessId(hwnd, &processId);
-  if (processId == GetCurrentProcessId() && IsWindowVisible(hwnd) &&
-      (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME)) {
+  if (processId != GetCurrentProcessId() || !(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME)) return TRUE;
+  if (!IsWindowVisible(hwnd)) {
+    WaitForFirstShow(hwnd);
+  } else if (!IsHungAppWindow(hwnd)) {
     AttachWindowGuard(hwnd, true);
   }
   return TRUE;
 }
 
-// Mod unload, while the procedure hooks still keep the guards in front, so each
-// can come off. Windhawk then waits until no thread runs the mod's code.
+// Mod unload, once the hooks are gone. Sent without holding the lock, since a
+// window may be handling its destruction on its thread.
 static void DetachWindowGuards() {
-  std::vector<HWND> detached;
-  bool buried = false;
+  StopWaitingForShows();
+  std::vector<HWND> windows;
   {
-    ProcedureChangeScope changing;
-    g_guardsStopped = true;
-    for (const auto& [hwnd, window] : g_guardedWindows) {
-      if (IsGuardInFront(hwnd, window)) {
-        SetProcedure(hwnd, window.procedure, window.unicode);
-        detached.push_back(hwnd);
-      } else if (IsWindow(hwnd)) {
-        buried = true;
-      }
-    }
+    const std::lock_guard lock(g_guardedWindowsMutex);
+    for (const auto& [hwnd, window] : g_guardedWindows) windows.push_back(hwnd);
   }
-  if (buried) {
-    // Something past the hooks calls the guard as the procedure before its own.
-    // Unloading would leave it calling freed memory, so this DLL stays loaded,
-    // passing messages on.
-    HMODULE module = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                       reinterpret_cast<LPCWSTR>(WindowGuard), &module);
-    Wh_Log(L"A window guard couldn't be taken off; the mod's code stays loaded in this program");
+  for (HWND hwnd : windows) {
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == GetCurrentProcessId()) WindhawkUtils::RemoveWindowSubclassFromAnyThread(hwnd, WindowGuard);
   }
-  // A message already on its way to a guard has reached it once this one has. A
-  // hung window handles none.
-  constexpr UINT kFlushTimeoutMs = 1000;
-  for (HWND hwnd : detached) SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, kFlushTimeoutMs, nullptr);
+  // Each window's thread has left the guard, or looks its hold up again.
   const std::lock_guard lock(g_guardedWindowsMutex);
-  for (HWND hwnd : detached) g_guardedWindows.erase(hwnd);
+  g_guardedWindows.clear();
 }
 
 }  // namespace Companion

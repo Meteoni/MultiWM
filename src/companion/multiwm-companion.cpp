@@ -21,7 +21,7 @@
 // @exclude         GameBarPresenceWriter.exe
 // @exclude         backgroundTaskHost.exe
 // @exclude         SecurityHealthSystray.exe
-// @compilerOptions -ldwmapi
+// @compilerOptions -ldwmapi -lcomctl32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -31,6 +31,10 @@
 An optional add-on for [MultiWM](https://github.com/Meteoni/MultiWM). Without it,
 a new window first appears where the app puts it, then jumps into its tile. With
 it, the window opens in its tile directly.
+
+![MultiWM alone on the left, with the companion on the right](https://raw.githubusercontent.com/Meteoni/meteoni-assets/main/MultiWM/MultiWM-Companion.gif)
+
+*Left: MultiWM alone. Right: with the companion.*
 
 ## What it does
 - New windows open in the tile MultiWM will give them, with your gap, insets and
@@ -99,6 +103,7 @@ Enable logging for this mod in Windhawk to see each placement decision.
 // restored, then holding it there until MultiWM's lease ends.
 
 #include <windows.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <windhawk_utils.h>
 
@@ -131,8 +136,6 @@ Enable logging for this mod in Windhawk to see each placement decision.
 
 BOOL Wh_ModInit() {
   Companion::LoadMinimumSizeSettings();
-  Companion::g_guardsStopped = false;  // Windhawk may load this DLL again while it is still in memory.
-  if (!Companion::InstallProcedureHooks()) Wh_Log(L"Some window procedure hooks could not be installed");
   if (!Companion::InstallShowHooks()) Wh_Log(L"Some show hooks could not be installed");
   if (!WindhawkUtils::SetFunctionHook(DwmSetWindowAttribute, Companion::DwmSetWindowAttributeHook,
                                      &Companion::g_unhookedDwmSetWindowAttribute)) {
@@ -150,11 +153,7 @@ BOOL Wh_ModSettingsChanged(BOOL* reload) {
   return TRUE;
 }
 
-// The hooks are still on.
-void Wh_ModBeforeUninit() {
-  Companion::DetachWindowGuards();
-}
-
 void Wh_ModUninit() {
+  Companion::DetachWindowGuards();
   Companion::CloseSnapshotReader();
 }

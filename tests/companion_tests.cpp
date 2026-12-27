@@ -172,10 +172,7 @@ int main() {
             "minimum-size settings preserve the application's maximum");
       return reply.ptMinTrackSize.x == 1 && reply.ptMinTrackSize.y == 1;
     };
-    auto attach = [&] {
-      Companion::g_guardsStopped = false;  // As loading the mod does.
-      Companion::AttachWindowGuard(hwnd);
-    };
+    auto attach = [&] { Companion::AttachWindowGuard(hwnd); };
     attach();
     check(!minimumTrackSizeOverridden(), "the default empty opt-in list disables the override");
     Companion::DetachWindowGuards();
@@ -216,7 +213,6 @@ int main() {
     attach();
     check(minimumTrackSizeOverridden(), "opt-out removes the minimum for a nonmatching window");
     Companion::DetachWindowGuards();
-    Companion::g_guardsStopped = false;
     Companion::g_minimumSizeMatches.clear();
     Companion::g_minimumSizeOptIn = true;
   }
@@ -411,11 +407,11 @@ int main() {
     // The class argument alone decides, so an otherwise eligible window is left alone.
     positionCalls.clear();
     limits.probes = 0;
-    Companion::PlaceIfCreatedVisible(hwnd, WS_OVERLAPPEDWINDOW | WS_VISIBLE, switcherClass);
+    Companion::FollowCreation(hwnd, WS_OVERLAPPEDWINDOW | WS_VISIBLE, nullptr, switcherClass);
     check(positionCalls.empty() && limits.probes == 0, "a visible creation naming a switcher class is passed over");
   }
   positionCalls.clear();
-  Companion::PlaceIfCreatedVisible(hwnd, WS_OVERLAPPEDWINDOW | WS_VISIBLE, windowClass.lpszClassName);
+  Companion::FollowCreation(hwnd, WS_OVERLAPPEDWINDOW | WS_VISIBLE, nullptr, windowClass.lpszClassName);
   check(positionCalls.size() == 1, "a visible creation of another class is still placed");
 
   RECT current{}, currentFrame{};

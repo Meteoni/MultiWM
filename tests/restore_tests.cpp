@@ -120,7 +120,7 @@ static DWORD WINAPI RunNativeRestoreTests(void* parameter) {
     for (int path = 0; path < 5; ++path) {
       HWND hwnd = CreateWindowExW(0, L"STATIC", L"MultiWM restore test", WS_OVERLAPPEDWINDOW,
                                    100, 100, 600, 400, nullptr, nullptr, nullptr, nullptr);
-      if (!hwnd || !Companion::AttachWindowGuard(hwnd)) return 2;  // As the creation hook does.
+      if (!hwnd || !Companion::AttachWindowGuard(hwnd)) return 2;  // As the show hooks do.
       BOOL cloak = TRUE;
       if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) return 3;
       MONITORINFO info{sizeof(info)};

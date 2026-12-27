@@ -100,7 +100,7 @@ below are separate steps.
   measurements give no restore hint; minimized/maximized borders are not guessed.
   Cached restored borders survive visibility, min/max, enabled and topmost
   changes; fresh measurements reject any DPI or style/state change while sampled.
-- **Window guard.** A window procedure kept in front of the app's own rewrites
+- **Window guard.** A subclass in front of the app's own procedure rewrites
   `WM_WINDOWPOSCHANGING`, which every show, restore and move sends whoever asks for
   it, so no call needs its own handling.
   The guard suite checks 26 of them from three callers. Not covered:

@@ -2,7 +2,8 @@
 // Part of the MultiWM Companion mod; see the include order in src/companion/multiwm-companion.cpp.
 //
 // The window guard (window_guard.h) places windows whoever shows them, so these
-// only make sure it is on in time, and place a plain show a little earlier. The
+// only make sure it is on in time, place a plain show a little earlier, and hold a
+// window whose app put its own procedure in front of the guard. The
 // win32u entry points are hooked because user32 and the dialog manager call them
 // directly, so hooking ShowWindow alone misses most dialogs.
 
@@ -34,8 +35,8 @@ static bool IsRestoredShowCommand(int command) {
 }
 
 // Before a call that may show or restore `hwnd`: puts the guard on if it lacks one.
-// Creation does it for resizable windows, so this is for one that was hidden
-// when the mod loaded, came from the dialog manager, or changed its style since.
+// Not as the window is created: an app may install its own procedure after that,
+// and the guard has to be in front of it (window_guard.h).
 static void AttachBeforeShow(HWND hwnd) {
   if (!hwnd || (IsWindowVisible(hwnd) && !IsIconic(hwnd) && !IsZoomed(hwnd))) return;
   AttachWindowGuard(hwnd);
@@ -68,7 +69,9 @@ static BOOL WINAPI ShowWindowAsyncHook(HWND hwnd, int command) {
 
 static BOOL WINAPI SetWindowPosHook(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags) {
   if (flags & SWP_SHOWWINDOW) AttachBeforeShow(hwnd);
-  return g_unhookedSetWindowPos(hwnd, after, x, y, cx, cy, flags);
+  WINDOWPOS position{hwnd, after, x, y, cx, cy, flags};
+  SteerOwnMove(position);
+  return g_unhookedSetWindowPos(hwnd, after, position.x, position.y, position.cx, position.cy, position.flags);
 }
 
 static HDWP WINAPI DeferWindowPosHook(
@@ -84,14 +87,21 @@ static BOOL WINAPI SetWindowPlacementHook(HWND hwnd, const WINDOWPLACEMENT* plac
   return g_unhookedSetWindowPlacement(hwnd, placement);
 }
 
+// A window created hidden is guarded as it is first shown, whoever shows it.
 // Visible creation can show inside the kernel. Adjust as soon as creation
 // returns; apps that paint during creation may already have exposed a frame.
 // `className` is the creation's class argument when it is a Unicode string: a
 // desktop switcher (kDesktopSwitcherClasses) named there is passed over without
 // reading the window. An atom, or the ANSI path, leaves it to RejectStructurally.
-static void PlaceIfCreatedVisible(HWND hwnd, DWORD style, LPCWSTR className = nullptr) {
-  if (!hwnd || !(style & WS_VISIBLE) || (style & WS_CHILD)) return;
+static void FollowCreation(HWND hwnd, DWORD style, HWND parent, LPCWSTR className = nullptr) {
+  if (!hwnd || (style & WS_CHILD) || parent == HWND_MESSAGE) return;
   if (className && !IS_INTRESOURCE(className) && IsDesktopSwitcherClass(className)) return;
+  if (!(style & WS_VISIBLE)) {
+    // The app may have shown it while it was created, which guarded it.
+    if ((style & WS_THICKFRAME) && !IsWindowVisible(hwnd) && !FindGuardedWindow(hwnd)) WaitForFirstShow(hwnd);
+    return;
+  }
+  if (style & WS_THICKFRAME) AttachWindowGuard(hwnd);
   PlaceAtPredictedFrame(hwnd, "CreateWindowEx");
 }
 
@@ -100,9 +110,7 @@ static HWND WINAPI CreateWindowExWHook(DWORD exStyle, LPCWSTR className, LPCWSTR
                                        LPVOID param) {
   const HWND hwnd = g_unhookedCreateWindowExW(exStyle, className, windowName, style, x, y, width, height, parent,
                                               menu, instance, param);
-  // Before any program can show it.
-  if (hwnd && (style & WS_THICKFRAME)) AttachWindowGuard(hwnd);
-  PlaceIfCreatedVisible(hwnd, style, className);
+  FollowCreation(hwnd, style, parent, className);
   return hwnd;
 }
 
@@ -111,8 +119,7 @@ static HWND WINAPI CreateWindowExAHook(DWORD exStyle, LPCSTR className, LPCSTR w
                                        LPVOID param) {
   const HWND hwnd = g_unhookedCreateWindowExA(exStyle, className, windowName, style, x, y, width, height, parent,
                                               menu, instance, param);
-  if (hwnd && (style & WS_THICKFRAME)) AttachWindowGuard(hwnd);
-  PlaceIfCreatedVisible(hwnd, style);
+  FollowCreation(hwnd, style, parent);
   return hwnd;
 }
 

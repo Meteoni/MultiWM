@@ -2,10 +2,9 @@
 
 // The window guard (src/companion/window_guard.h) against every way Windows
 // offers to show, restore or move a window, from the window's own thread, from
-// another thread and from another process, and against each order apps install their
-// own window procedure in. No companion hook runs here: the guard must do it alone,
-// and the test's app calls the procedure hooks itself where Windhawk would. Test windows live on a private desktop, with a
-// stand-in snapshot, as in restore_tests.cpp.
+// another thread and from another process. No companion hook runs here, so the guard
+// must do it alone, except where a test's app calls one itself. Test windows live on
+// a private desktop, with a stand-in snapshot, as in restore_tests.cpp.
 static HANDLE WINAPI OpenTestAliveEvent(DWORD, BOOL, LPCWSTR) {
   return CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
@@ -127,9 +126,9 @@ static RECT g_firstVisible{};
 static void (*g_onAppMessage)(HWND) = nullptr;
 
 // When the app installs its procedure: with its class, or over the class's own once
-// the window exists, taking the one before it from the call that sets it (Firefox)
-// or by reading it first (SDL).
-enum class Installs { WithClass, BySetting, AfterReading };
+// the window exists (Firefox, SDL). WhileWaiting: also so, on a window no show hook
+// guards, which waits for its first show from its creation on.
+enum class Installs { WithClass, BySetting, WhileWaiting };
 static Installs g_appInstalls = Installs::WithClass;
 static WNDPROC g_beforeApp = DefWindowProcW;
 
@@ -150,13 +149,8 @@ static LRESULT CALLBACK AppProcedure(HWND hwnd, UINT message, WPARAM wparam, LPA
   return CallWindowProcW(g_beforeApp, hwnd, message, wparam, lparam);
 }
 
-static WNDPROC ReadProcedure(HWND hwnd) {
-  return reinterpret_cast<WNDPROC>(Companion::GetWindowLongPtrWHook(hwnd, GWLP_WNDPROC));
-}
-
 static WNDPROC InstallProcedure(HWND hwnd, WNDPROC procedure) {
-  return reinterpret_cast<WNDPROC>(
-      Companion::SetWindowLongPtrWHook(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(procedure)));
+  return reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(procedure)));
 }
 
 static bool PumpUntil(auto&& done, DWORD timeoutMs = 5000) {
@@ -215,19 +209,17 @@ static RECT MarginsOf(HWND hwnd) {
   return SharedGeometry::FrameMargins(window, frame);
 }
 
-// A window as an app creates it, guarded as the companion's creation hook does.
+// A window as an app creates it, guarded as the companion's hooks do before its first show.
 static HWND MakeWindow() {
   const bool withClass = g_appInstalls == Installs::WithClass;
   g_beforeApp = DefWindowProcW;
   const HWND hwnd = CreateWindowExW(0, withClass ? L"MultiWMGuardTest" : L"MultiWMGuardTestPlain", L"Guard test",
                                     WS_OVERLAPPEDWINDOW, 100, 100, 600, 400, nullptr, nullptr, GetModuleHandleW(nullptr),
                                     nullptr);
-  Companion::AttachWindowGuard(hwnd);
-  if (g_appInstalls == Installs::BySetting) g_beforeApp = InstallProcedure(hwnd, AppProcedure);
-  if (g_appInstalls == Installs::AfterReading) {
-    g_beforeApp = ReadProcedure(hwnd);
-    InstallProcedure(hwnd, AppProcedure);
-  }
+  const bool waits = g_appInstalls == Installs::WhileWaiting;
+  if (waits) Companion::WaitForFirstShow(hwnd);
+  if (!withClass) g_beforeApp = InstallProcedure(hwnd, AppProcedure);
+  if (!waits) Companion::AttachWindowGuard(hwnd);
   g_sawVisible = false;
   return hwnd;
 }
@@ -257,6 +249,8 @@ static RECT RectOf(HWND hwnd) {
 }
 
 static void CheckOperation(const Operation& operation, const char* caller, DWORD driverThread) {
+  // Once shown, a window that waited is guarded like any other.
+  if (g_appInstalls == Installs::WhileWaiting && operation.from != From::Hidden) return;
   const HWND hwnd = MakeWindow();
   const RECT margins = MarginsOf(hwnd);
   const RECT tile = SharedGeometry::AddFrameMargins(g_tile, margins);
@@ -400,118 +394,151 @@ static void CheckHolds() {
   Companion::DetachWindowGuards();
   MoveToAppRect(detached, 0);
   Check(At(RectOf(detached), kAppRect), "holds", "a detached guard no longer steers the window");
-  Check(!Companion::AttachWindowGuard(detached), "holds", "no guard goes on once the mod unloads");
   DestroyWindow(detached);
-  Companion::g_guardsStopped = false;
 }
 
-static WNDPROC RawProcedure(HWND hwnd) {
-  return reinterpret_cast<WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC));
+static LRESULT CALLBACK OtherModSubclass(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR) {
+  return DefSubclassProc(hwnd, message, wparam, lparam);
 }
 
-// As an app that isn't Unicode: keeps the title it is sent.
+static BOOL MoveByHook(HWND hwnd, UINT flags) {
+  return Companion::SetWindowPosHook(hwnd, nullptr, kAppRect.left, kAppRect.top, kAppWidth, kAppHeight,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | flags);
+}
+
+// The app's procedure ends up in front of the guard: installed over another mod's
+// subclass, whose place in the chain the guard then shares, or only once the window
+// is shown (Firefox's startup placeholder). The hooks still place and hold it.
+static void CheckBuriedGuard(bool afterShow) {
+  const char* caller = afterShow ? "app's procedure after the show" : "app's procedure over another subclass";
+  g_beforeApp = DefWindowProcW;
+  const HWND hwnd = CreateWindowExW(0, L"MultiWMGuardTestPlain", L"Guard test", WS_OVERLAPPEDWINDOW, 100, 100, 600, 400,
+                                    nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  const RECT tile = SharedGeometry::AddFrameMargins(g_tile, MarginsOf(hwnd));
+  if (!afterShow) {
+    SetWindowSubclass(hwnd, OtherModSubclass, 1, 0);
+    g_beforeApp = InstallProcedure(hwnd, AppProcedure);
+  }
+  Companion::ShowWindowHook(hwnd, SW_SHOWNA);
+  if (afterShow) g_beforeApp = InstallProcedure(hwnd, AppProcedure);
+  Check(At(RectOf(hwnd), tile) && Companion::FindHold(hwnd), caller, "it is placed and held");
+  MoveByHook(hwnd, 0);
+  Check(At(RectOf(hwnd), tile), caller, "the app's own move is held");
+  const RECT asked = Companion::FindHold(hwnd)->appRect;
+  Check(At(asked, kAppRect), caller, "the app's request is remembered");
+  MoveByHook(hwnd, SWP_NOSENDCHANGING);
+  Check(At(RectOf(hwnd), kAppRect), caller, "a move without WM_WINDOWPOSCHANGING passes");
+  MoveByHook(hwnd, 0);
+  Check(At(RectOf(hwnd), tile), caller, "the next one is held again");
+  MoveToAppRect(hwnd, 0);
+  Check(At(RectOf(hwnd), kAppRect), caller, "the guard doesn't hear of a move, so only the hook held it");
+  Companion::DetachWindowGuards();
+  MoveToAppRect(hwnd, 0);
+  SetWindowTextW(hwnd, L"Still working");
+  wchar_t title[32]{};
+  GetWindowTextW(hwnd, title, ARRAYSIZE(title));
+  Check(!wcscmp(title, L"Still working"), caller, "the window works once the guard is off");
+  DestroyWindow(hwnd);
+}
+
+// With the guard in front, the hook and the guard both decide each move.
+static void CheckHookAndGuard() {
+  const HWND hwnd = ShowNewWindow();
+  const RECT tile = SharedGeometry::AddFrameMargins(g_tile, MarginsOf(hwnd));
+  MoveByHook(hwnd, 0);
+  Check(At(RectOf(hwnd), tile) && At(Companion::FindHold(hwnd)->appRect, kAppRect), "hook and guard",
+        "deciding twice holds the window and keeps the app's request");
+  SendMessageW(hwnd, WM_ENTERSIZEMOVE, 0, 0);
+  MoveByHook(hwnd, 0);
+  SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0);
+  Check(At(RectOf(hwnd), kAppRect), "hook and guard", "a drag passes both");
+  DestroyWindow(hwnd);
+
+  const HWND hidden = MakeWindow();
+  MoveByHook(hidden, SWP_SHOWWINDOW);
+  Check(At(g_firstVisible, tile) && At(RectOf(hidden), tile) && At(Companion::FindHold(hidden)->appRect, kAppRect),
+        "hook and guard", "a show is placed once, with the app's own frame remembered");
+  DestroyWindow(hidden);
+}
+
+// The message hook stays exactly as long as a window of the thread waits.
+static void CheckWaiting() {
+  const DWORD thread = GetCurrentThreadId();
+  auto waiting = [&] {
+    const auto it = Companion::g_waitingThreads.find(thread);
+    return it == Companion::g_waitingThreads.end() ? size_t{0} : it->second.windows.size();
+  };
+  g_appInstalls = Installs::WhileWaiting;
+  Check(waiting() == 0, "waiting", "nothing is left waiting by the tests before");
+  const HWND first = MakeWindow();
+  const HWND second = MakeWindow();
+  Companion::WaitForFirstShow(second);
+  Check(waiting() == 2 && !Companion::FindGuardedWindow(first), "waiting", "each window waits once, without the guard");
+  MoveToAppRect(first, 0);
+  Check(waiting() == 2 && At(RectOf(first), kAppRect), "waiting", "a move of a hidden window passes and ends nothing");
+  Companion::ShowWindowHook(first, SW_SHOWNA);
+  Check(waiting() == 1 && Companion::FindHold(first), "waiting", "a show hook's guard ends the wait");
+  DestroyWindow(second);
+  Check(waiting() == 0 && Companion::g_waitingThreads.empty(), "waiting", "the last window destroyed takes the hook off");
+  DestroyWindow(first);
+
+  const HWND unloaded = MakeWindow();
+  Companion::DetachWindowGuards();
+  ShowWindow(unloaded, SW_SHOWNA);
+  Check(waiting() == 0 && !Companion::FindGuardedWindow(unloaded), "waiting", "unloading ends every wait");
+  DestroyWindow(unloaded);
+
+  // Another thread's window that was hidden when the mod loaded.
+  static std::atomic<HWND> other;
+  HANDLE owner = CreateThread(nullptr, 0, [](void*) -> DWORD {
+    JoinTest();
+    const HWND hwnd = CreateWindowExW(0, L"MultiWMGuardTest", L"Guard test", WS_OVERLAPPEDWINDOW, 100, 100, 600, 400,
+                                      nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    other = hwnd;
+    PumpUntil([&] { return !IsWindow(hwnd); }, 10000);
+    return 0;
+  }, nullptr, 0, nullptr);
+  PumpUntil([] { return other.load() != nullptr; });
+  const RECT tile = SharedGeometry::AddFrameMargins(g_tile, MarginsOf(other));
+  Companion::AttachExistingWindowGuard(other, 0);
+  Check(!Companion::FindGuardedWindow(other), "waiting", "a window hidden at load waits");
+  ShowWindow(other, SW_SHOWNA);
+  Check(At(RectOf(other), tile), "waiting", "another thread's first show of it is placed");
+  PostMessageW(other, WM_CLOSE, 0, 0);
+  WaitForSingleObject(owner, 5000);
+  CloseHandle(owner);
+  Check(Companion::g_waitingThreads.empty(), "waiting", "no thread is left with the hook");
+}
+
+// As an app that isn't Unicode: keeps the title it is sent. The subclass makes its
+// window a Unicode one, and Windows converts the text for the app's procedure.
 static std::string g_ansiTitle;
 static LRESULT CALLBACK AnsiProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
   if (message == WM_SETTEXT) g_ansiTitle = reinterpret_cast<const char*>(lparam);
   return CallWindowProcA(g_beforeApp, hwnd, message, wparam, lparam);
 }
 
-// As apps that tidy up: takes its procedure off as the window goes, if it is still
-// the one installed.
-static bool g_sawOwnAtDestroy = false;
-static LRESULT CALLBACK TidyProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-  if (message == WM_NCDESTROY) {
-    g_sawOwnAtDestroy = ReadProcedure(hwnd) == TidyProcedure;
-    InstallProcedure(hwnd, g_beforeApp);
-  }
-  return CallWindowProcW(g_beforeApp, hwnd, message, wparam, lparam);
-}
-
-static WNDPROC g_beforeIntruder = nullptr;
-static int g_intruderCalls = 0;
-static LRESULT CALLBACK IntruderProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-  ++g_intruderCalls;
-  return CallWindowProcW(g_beforeIntruder, hwnd, message, wparam, lparam);
-}
-
-// The guard stays in front, and an app sees its window as if there were none.
-static void CheckProcedures() {
-  g_appInstalls = Installs::BySetting;
-  HWND hwnd = MakeWindow();
-  Check(g_beforeApp == DefWindowProcW, "procedures", "setting returns the app's own previous procedure");
-  Check(ReadProcedure(hwnd) == AppProcedure, "procedures", "reading returns the app's procedure");
-  Check(RawProcedure(hwnd) == Companion::WindowGuard, "procedures", "the guard is in front");
-  Check(InstallProcedure(hwnd, Companion::WindowGuard) == AppProcedure && ReadProcedure(hwnd) == AppProcedure,
-        "procedures", "the guard is never put below itself");
-  Check(InstallProcedure(hwnd, g_beforeApp) == AppProcedure && ReadProcedure(hwnd) == DefWindowProcW, "procedures",
-        "an app can take its procedure off again");
-  SetLastError(0);
-  Check(!Companion::SetWindowLongPtrWHook(nullptr, GWLP_WNDPROC, 1) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
-        "procedures", "a call on no window fails as Windows makes it fail");
-
-  // Another thread of the app sets it.
-  HANDLE setter = CreateThread(nullptr, 0, [](void* window) -> DWORD {
-    return InstallProcedure(static_cast<HWND>(window), AppProcedure) == DefWindowProcW;
-  }, hwnd, 0, nullptr);
-  WaitForSingleObject(setter, 5000);
-  DWORD setOk = 0;
-  GetExitCodeThread(setter, &setOk);
-  CloseHandle(setter);
-  Check(setOk == TRUE && ReadProcedure(hwnd) == AppProcedure && RawProcedure(hwnd) == Companion::WindowGuard,
-        "procedures", "another thread can set it");
-  DestroyWindow(hwnd);
-
-  // A procedure set with the A call makes the window an ANSI one, guard or not.
-  hwnd = MakeWindow();
-  const HWND bare = CreateWindowExW(0, L"MultiWMGuardTestPlain", L"", WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, nullptr, nullptr,
-                                    GetModuleHandleW(nullptr), nullptr);
-  InstallProcedure(hwnd, DefWindowProcW);
-  const auto ansi = reinterpret_cast<LONG_PTR>(AnsiProcedure);
-  const LONG_PTR beforeGuarded = Companion::SetWindowLongPtrAHook(hwnd, GWLP_WNDPROC, ansi);
-  const LONG_PTR beforeBare = SetWindowLongPtrA(bare, GWLP_WNDPROC, ansi);
-  g_beforeApp = reinterpret_cast<WNDPROC>(beforeGuarded);
-  Check(beforeGuarded == beforeBare && !IsWindowUnicode(hwnd) && !IsWindowUnicode(bare), "procedures",
-        "an ANSI procedure gets the same previous one, on an ANSI window");
-  Check(Companion::GetWindowLongPtrAHook(hwnd, GWLP_WNDPROC) == ansi &&
-            Companion::GetWindowLongPtrWHook(hwnd, GWLP_WNDPROC) == GetWindowLongPtrW(bare, GWLP_WNDPROC),
-        "procedures", "the A and W calls read it as they do without the guard");
-  SetWindowTextW(hwnd, L"Unicode title");
-  wchar_t title[32]{};
-  GetWindowTextW(hwnd, title, ARRAYSIZE(title));
-  Check(g_ansiTitle == "Unicode title" && !wcscmp(title, L"Unicode title"), "procedures", "text reaches an ANSI app as ANSI");
+static void CheckAnsiWindow() {
+  const HWND hwnd = CreateWindowExW(0, L"MultiWMGuardTestPlain", L"", WS_OVERLAPPEDWINDOW, 100, 100, 600, 400, nullptr,
+                                    nullptr, GetModuleHandleW(nullptr), nullptr);
+  g_beforeApp = reinterpret_cast<WNDPROC>(SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(AnsiProcedure)));
+  Companion::AttachWindowGuard(hwnd);
+  SetWindowTextA(hwnd, "ANSI title");
+  char title[32]{};
+  GetWindowTextA(hwnd, title, ARRAYSIZE(title));
+  Check(g_ansiTitle == "ANSI title" && !strcmp(title, "ANSI title"), "ANSI", "text still reaches the app as ANSI");
   ShowWindow(hwnd, SW_SHOWNA);
-  Check(At(RectOf(hwnd), SharedGeometry::AddFrameMargins(g_tile, MarginsOf(hwnd))), "procedures", "an ANSI window is placed");
-  DestroyWindow(bare);
+  Check(At(RectOf(hwnd), SharedGeometry::AddFrameMargins(g_tile, MarginsOf(hwnd))), "ANSI", "the window is placed");
   DestroyWindow(hwnd);
-
-  hwnd = MakeWindow();
-  g_beforeApp = DefWindowProcW;
-  InstallProcedure(hwnd, TidyProcedure);
-  DestroyWindow(hwnd);
-  Check(g_sawOwnAtDestroy && !Companion::FindGuardedWindow(hwnd), "procedures", "an app finds its own procedure as the window goes");
-
-  // One that gets past the hooks ends up in front. The guard still works below it,
-  // and unloading leaves it passing messages on.
-  hwnd = MakeWindow();
-  g_beforeIntruder =
-      reinterpret_cast<WNDPROC>(SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(IntruderProcedure)));
-  Check(ReadProcedure(hwnd) == IntruderProcedure, "procedures", "one that got past the hooks is read as it is");
-  const RECT tile = SharedGeometry::AddFrameMargins(g_tile, MarginsOf(hwnd));
-  ShowWindow(hwnd, SW_SHOWNA);
-  Check(At(RectOf(hwnd), tile), "procedures", "the guard works below one that got past the hooks");
-  Companion::DetachWindowGuards();
-  g_intruderCalls = 0;
-  MoveToAppRect(hwnd, 0);
-  Check(g_intruderCalls > 0 && At(RectOf(hwnd), kAppRect), "procedures", "a guard that can't come off passes messages on");
-  DestroyWindow(hwnd);
-  Companion::g_guardsStopped = false;
-  Companion::g_guardedWindows.clear();
 }
 
 static DWORD WINAPI RunGuardTests(void* parameter) {
   g_desktop = static_cast<HDESK>(parameter);
   if (!SetThreadDesktop(g_desktop)) return 1;
   Companion::PhysicalCoordinatesScope physical;
+  // What Windhawk fills in as it applies the hooks.
+  Companion::g_unhookedSetWindowPos = SetWindowPos;
+  Companion::g_unhookedShowWindow = ShowWindow;
   WNDCLASSW windowClass{};
   windowClass.lpfnWndProc = AppProcedure;
   windowClass.hInstance = GetModuleHandleW(nullptr);
@@ -551,7 +578,7 @@ static DWORD WINAPI RunGuardTests(void* parameter) {
   workspace.tiledFrame = g_tile;
   ++g_body->generation;
 
-  constexpr Installs kOrders[] = {Installs::WithClass, Installs::BySetting, Installs::AfterReading};
+  constexpr Installs kOrders[] = {Installs::WithClass, Installs::BySetting, Installs::WhileWaiting};
   for (const Installs order : kOrders) {
     g_appInstalls = order;
     for (const Operation& operation : kOperations) CheckOperation(operation, "own thread", 0);
@@ -614,8 +641,12 @@ static DWORD WINAPI RunGuardTests(void* parameter) {
   for (const Installs order : kOrders) {
     g_appInstalls = order;
     CheckHolds();
+    CheckHookAndGuard();
   }
-  CheckProcedures();
+  CheckBuriedGuard(false);
+  CheckBuriedGuard(true);
+  CheckAnsiWindow();
+  CheckWaiting();
   Companion::g_reader.view = nullptr;
   Companion::g_reader.body.reset();
   if (g_failures) return 6;
