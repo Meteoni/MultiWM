@@ -11,7 +11,9 @@ static void WINAPI ReadTestStartupInfo(LPSTARTUPINFOW startup) { *startup = test
 #include <dwmapi.h>
 // A cloak only the shell can set, as on a window of another virtual desktop.
 static DWORD testCloak = 0;
+static bool testNoFrame = false;  // DWM has no frame for the window yet.
 static HRESULT WINAPI ReadTestWindowAttribute(HWND hwnd, DWORD attribute, PVOID value, DWORD size) {
+  if (attribute == DWMWA_EXTENDED_FRAME_BOUNDS && testNoFrame) return E_FAIL;
   if (attribute != DWMWA_CLOAKED || !testCloak) return DwmGetWindowAttribute(hwnd, attribute, value, size);
   *static_cast<DWORD*>(value) = testCloak;
   return S_OK;
@@ -1636,6 +1638,10 @@ int main() {
               Companion::FindHold(hwnd),
           "without a measurement at this DPI a window is restored to its tile with its own borders");
   }
+  body.trackedWindows[0].marginsDpi = 0;
+  testNoFrame = true;
+  check(restoresTo(appNormal) && !Companion::FindHold(hwnd), "without a frame from DWM its borders are unknown: no hint");
+  testNoFrame = false;
   // Until the window itself is at the workspace's DPI, its borders are the old ones too.
   body.trackedWindows[0].marginsDpi = workspace.dpi;
   workspace.dpi += 24;

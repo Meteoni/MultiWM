@@ -66,14 +66,18 @@ class PhysicalCoordinatesScope {
 using SharedGeometry::Height;
 using SharedGeometry::Width;
 
-// Use DWM's visible frame when available; hidden windows may have no frame yet.
-static RECT FrameOf(HWND hwnd, const RECT& windowRect) {
+// DWM's visible frame; hidden windows may have none yet.
+static std::optional<RECT> DwmFrameOf(HWND hwnd) {
   RECT frame{};
   if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
       frame.right > frame.left && frame.bottom > frame.top) {
     return frame;
   }
-  return windowRect;
+  return std::nullopt;
+}
+
+static RECT FrameOf(HWND hwnd, const RECT& windowRect) {
+  return DwmFrameOf(hwnd).value_or(windowRect);
 }
 
 // The invisible resize borders of `hwnd`, now at `windowRect`. As a window leaves its
@@ -652,7 +656,8 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
   const bool ownBordersApply =
       inputs.tracked && inputs.workspace && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == monitor &&
       (!inputs.restoreFrameMargins ||
-       (inputs.restoreMarginsDpi != inputs.workspace->dpi && GetDpiForWindow(hwnd) == inputs.workspace->dpi));
+       (inputs.restoreMarginsDpi != inputs.workspace->dpi && GetDpiForWindow(hwnd) == inputs.workspace->dpi)) &&
+      DwmFrameOf(hwnd);
   if (inputs.tracked && inputs.restoreFrameMargins && !ownBordersApply) {
     margins = *inputs.restoreFrameMargins;
     frame = SharedGeometry::RemoveFrameMargins(proposed, margins);
