@@ -14,7 +14,6 @@
 // @exclude         Widgets.exe
 // @exclude         WidgetBoard.exe
 // @exclude         SystemSettings.exe
-// @exclude         ApplicationFrameHost.exe
 // @exclude         PhoneExperienceHost.exe
 // @exclude         GameBarPresenceWriter.exe
 // @exclude         RuntimeBroker.exe
@@ -68,7 +67,8 @@ together, and a new window animates straight into its tile.
   Windows' accessibility settings.
 - Apps that Titlebar For Everyone runs in don't animate: it changes a window this
   mod needs.
-- Store apps such as Calculator keep their own animations.
+- On ARM, Store apps such as Calculator open and close with Windows' own
+  animations.
 - Moves aren't animated when a normal app moves the window of an app that runs
   as administrator.
 */
@@ -172,6 +172,7 @@ together, and a new window animates straight into its tile.
 #include "common.h"
 #include "curves.h"
 #include "panel.h"
+#include "store_apps.h"
 #include "engine.h"
 
 // ---------------------------------------------------------------------------
@@ -247,7 +248,6 @@ static void LoadSettings() {
 // ---------------------------------------------------------------------------
 
 static const wchar_t* const kExcludedClasses[] = {
-    L"ApplicationFrameWindow",
     L"Windows.UI.Core.CoreWindow",
     L"Microsoft.UI.Content.PopupWindowSiteBridge",
     L"XamlExplorerHostIslandWindow",
@@ -273,7 +273,8 @@ static bool HasAppFrame(LONG style) {
          ((style & WS_THICKFRAME) && (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)));
 }
 
-static bool IsCandidate(HWND h, const Settings& s, bool forOpen) {
+// `cloaks` are the kinds of cloak (DWM_CLOAKED_*) it may have.
+static bool IsCandidate(HWND h, const Settings& s, DWORD cloaks) {
   if (g_overlayBlocked.load()) return false;
   DWORD pid = 0;
   if (!GetWindowThreadProcessId(h, &pid) || pid != g_pid) return false;
@@ -300,9 +301,7 @@ static bool IsCandidate(HWND h, const Settings& s, bool forOpen) {
   }
   // A window cloaked by the shell lives on another virtual desktop; one that
   // is cloaked when it goes away is not on screen to begin with.
-  const DWORD cloaked = GetCloakedFlags(h);
-  if (forOpen ? (cloaked & ~(DWORD)DWM_CLOAKED_APP) != 0 : cloaked != 0) return false;
-  return true;
+  return (GetCloakedFlags(h) & ~cloaks) == 0;
 }
 
 using RtlDllShutdownInProgress_t = BOOLEAN(NTAPI*)();
@@ -332,13 +331,31 @@ static void AnimateOpen(HWND h) {
   const Settings s = GetSettings();
   const int kind = IsWindowVisible(h) ? kRestore : kOpen;
   if (!s.open || (kind == kRestore && !s.minimizeRestore)) return;
-  if (FindSlot(h) || !IsCandidate(h, s, true) || !EnsureAnimThread()) return;
+  if (FindSlot(h) || !IsCandidate(h, s, DWM_CLOAKED_APP) || !EnsureAnimThread()) return;
   Slot* a = ClaimSlot(h, kind, s);
   if (!a) return;
   // Marked before the cloak, so a window manager reacting to the cloak or the
   // show already sees the mark. GiveBackWindow clears it.
   MarkAnimationCloak(h);
   CloakForOpen(a);
+  SetTransitionsDisabled(h, true);
+  a->state.store(kShowing);
+  Wake();
+}
+
+// Explorer is about to uncloak `h`, the frame of a Store app, for the first time.
+static void AnimateStoreOpen(HWND h) {
+  const Settings s = GetSettings();
+  if (!s.open || g_unloading.load() || !IsWindowVisible(h) || IsIconic(h)) return;
+  if (FindSlot(h) || !IsCandidate(h, s, DWM_CLOAKED_SHELL)) return;
+  Slot* a = ClaimSlot(h, kOpen, s);
+  if (!a) return;
+  if (MakeTransparent(h)) a->transparent.store(true);
+  // Explorer waits a moment only. If it went on, the app is on screen already.
+  if (!a->transparent.load() || !(GetCloakedFlags(h) & DWM_CLOAKED_SHELL)) {
+    FinishSlot(a);
+    return;
+  }
   SetTransitionsDisabled(h, true);
   a->state.store(kShowing);
   Wake();
@@ -446,6 +463,7 @@ static Slot* HoldForFade(HWND h, int kind, const Settings& s, Cloak cloak) {
   if (a && EnsureAnimThread()) {
     a->cloakedByUs.store(cloak.ours);
     a->appCloak.store(cloak.app);
+    a->transparent.store(cloak.transparent);
     SetTransitionsDisabled(h, true);
     const ULONGLONG deadline = HoldDeadline(s);
     a->refs.fetch_add(1);
@@ -476,7 +494,7 @@ static Slot* AnimateAway(HWND h, int kind, const Settings& s) {
     Wake();
   }
   // A window taken over is cloaked by this mod, which the open check allows.
-  if (IsCandidate(h, s, taken)) return HoldForFade(h, kind, s, cloak);
+  if (IsCandidate(h, s, taken ? DWM_CLOAKED_APP : 0)) return HoldForFade(h, kind, s, cloak);
   if (taken) GiveBackWindow(h, cloak);
   return nullptr;
 }
@@ -493,7 +511,7 @@ static Slot* AnimateAway(HWND h, int kind, const Settings& s) {
 // not one to animate, or already animates.
 static Slot* StartMove(HWND h, const Settings& s) {
   if (!IsWindow(h) || FindSlot(h)) return nullptr;
-  if (!IsWindowVisible(h) || IsIconic(h) || IsZoomed(h) || !IsCandidate(h, s, false)) return nullptr;
+  if (!IsWindowVisible(h) || IsIconic(h) || IsZoomed(h) || !IsCandidate(h, s, 0)) return nullptr;
   Slot* a = ClaimSlot(h, kMove, s);
   if (!a) return nullptr;
   MarkAnimationCloak(h);  // so MultiWM keeps laying the window out
@@ -583,7 +601,8 @@ static void OnHiding(HWND h) {
   // A hide is announced twice; by the second time the window is leaving.
   if (!IsOnScreen(h) || IsLeaving(h) || GoesWithDestroyed(h)) return;
   const Settings s = GetSettings();
-  Slot* a = s.close && s.hideAsClose ? AnimateAway(h, kHide, s) : nullptr;
+  // A Store app's frame is hidden as it closes, and only then destroyed.
+  Slot* a = s.close && (s.hideAsClose || IsStoreFrame(h)) ? AnimateAway(h, kHide, s) : nullptr;
   FocusAnimatingNext(h);
   if (a) Leave(a);
 }
@@ -781,14 +800,14 @@ static BOOL WINAPI PostMessageA_Hook(HWND h, UINT msg, WPARAM wParam, LPARAM lPa
 
 // Asks another process's animation thread to cover its window `h`, and waits
 // until it has, 100 ms at most.
-static bool RequestCover(HWND animator, HWND h) {
+static bool RequestCover(HWND animator, UINT request, HWND h, UINT flags) {
   const ULONGLONG end = GetTickCount64() + 100;
   HANDLE pause = nullptr;
   DWORD_PTR answer = kMovePreparing;
   while (answer == kMovePreparing) {
     const ULONGLONG now = GetTickCount64();
-    if (now >= end || !SendMessageTimeoutW(animator, kMoveRequestMsg, (WPARAM)h, 0,
-                                           SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, (UINT)(end - now),
+    if (now >= end || !SendMessageTimeoutW(animator, request, (WPARAM)h, 0,
+                                           SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT | flags, (UINT)(end - now),
                                            &answer)) {
       answer = kMoveUncovered;
     } else if (answer == kMovePreparing) {
@@ -837,7 +856,7 @@ static void AnnounceMove(HWND h, int x, int y, int cx, int cy, UINT flags) {
   HWND animator = FindAnimator(pid);
   if (!animator) return;
   const long long t0 = QpcNow();
-  const bool covered = RequestCover(animator, h);
+  const bool covered = RequestCover(animator, kMoveRequestMsg, h, 0);
   Wh_Log(L"move of another process's window: %s in %.2f ms", covered ? L"covered" : L"not covered",
          QpcToMs(QpcNow() - t0));
 }
@@ -906,6 +925,84 @@ HWND WINAPI CreateWindowExA_Hook(DWORD ex, LPCSTR cls, LPCSTR name, DWORD style,
   return hwnd;
 }
 
+// The frames of Store apps are created with this instead.
+using CreateWindowInBandEx_t = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU,
+                                             HINSTANCE, LPVOID, DWORD, DWORD);
+static CreateWindowInBandEx_t CreateWindowInBandEx_Original = nullptr;
+
+HWND WINAPI CreateWindowInBandEx_Hook(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int w, int h,
+                                      HWND parent, HMENU menu, HINSTANCE inst, LPVOID param, DWORD band, DWORD type) {
+  BeforeCreate(style, parent);
+  HWND hwnd = CreateWindowInBandEx_Original(ex, cls, name, style, x, y, w, h, parent, menu, inst, param, band, type);
+  OnCreated(hwnd, style, ex);
+  return hwnd;
+}
+
+// Explorer's side of Store apps (see store_apps.h): the frame it is closing on this
+// thread, whose cloak comes next, and those it is opening, which it uncloaks from
+// another thread.
+static TransitionWindow_t TransitionWindow_Original = nullptr;
+static thread_local HWND t_closingFrame = nullptr;
+static thread_local DWORD t_closingSince = 0;
+static SRWLOCK g_openingLock = SRWLOCK_INIT;
+static std::vector<HWND> g_openingFrames;
+
+static void RememberOpening(HWND frame) {
+  AcquireSRWLockExclusive(&g_openingLock);
+  // Also drops the frames of apps that never got as far as being shown.
+  std::erase_if(g_openingFrames, [&](HWND h) { return h == frame || !IsWindow(h); });
+  g_openingFrames.push_back(frame);
+  ReleaseSRWLockExclusive(&g_openingLock);
+}
+
+static bool TakeOpening(HWND frame) {
+  AcquireSRWLockExclusive(&g_openingLock);
+  const bool opening = std::erase(g_openingFrames, frame) != 0;
+  ReleaseSRWLockExclusive(&g_openingLock);
+  return opening;
+}
+
+static HWND FrameAnimator(HWND frame) {
+  DWORD pid = 0;
+  return GetWindowThreadProcessId(frame, &pid) ? FindAnimator(pid) : nullptr;
+}
+
+static HRESULT WINAPI TransitionWindow_Hook(HWND h, DWORD transition) {
+  if (HooksActive() && IsStoreFrame(h)) {
+    if (transition == kClosingTransition && GetSettings().close && FrameAnimator(h)) {
+      t_closingFrame = h;
+      t_closingSince = GetTickCount();
+      return S_OK;  // in place of Windows' own animation
+    }
+    if (transition == kOpeningTransition && GetCloakedFlags(h) == DWM_CLOAKED_SHELL) RememberOpening(h);
+  }
+  return TransitionWindow_Original(h, transition);
+}
+
+// Has ApplicationFrameHost's copy of the mod hide the frame its own way before
+// Explorer uncloaks it. Explorer can hold a lock here, so this thread answers no
+// messages meanwhile (SMTO_BLOCK).
+static void AnnounceOpen(HWND frame) {
+  if (!GetSettings().open) return;
+  HWND animator = FrameAnimator(frame);
+  if (!animator) return;
+  const long long t0 = QpcNow();
+  const bool covered = RequestCover(animator, kOpenRequestMsg, frame, SMTO_BLOCK);
+  Wh_Log(L"Store app opening: %s in %.2f ms", covered ? L"covered" : L"not covered", QpcToMs(QpcNow() - t0));
+}
+
+// Explorer cloaks or uncloaks a frame. Returns true if that is to be left out.
+static bool OnFrameCloak(HWND frame, bool cloak) {
+  if (cloak) {
+    // Later than that, the close came to nothing and this is a desktop switch.
+    return std::exchange(t_closingFrame, nullptr) == frame && GetTickCount() - t_closingSince < kClosingMs &&
+           LeaveUncloaked(frame);
+  }
+  ForgetUncloaked(frame);
+  if (TakeOpening(frame) && HooksActive()) AnnounceOpen(frame);
+  return false;
+}
+
 // Paint tracking, used to decide when an opening window is ready. Costs one
 // atomic read while nothing is animating.
 using EndPaint_t = decltype(&EndPaint);
@@ -936,6 +1033,7 @@ BOOL WINAPI EndPaint_Hook(HWND h, const PAINTSTRUCT* ps) {
 HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND h, DWORD attr, LPCVOID data, DWORD size) {
   if (attr == DWMWA_CLOAK && data && size >= sizeof(BOOL) && !t_bypass) {
     const bool cloak = *(const BOOL*)data != FALSE;
+    if (TransitionWindow_Original && IsStoreFrame(h) && OnFrameCloak(h, cloak)) return S_OK;
     EnterCriticalSection(&g_cloakLock);
     Slot* a = FindSlot(h);
     if (a) {
@@ -949,7 +1047,7 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND h, DWORD attr, LPCVOID data, DWOR
     }
     if (cloak && HooksActive() && GetWindowThreadProcessId(h, nullptr) == GetCurrentThreadId()) {
       const Settings s = GetSettings();
-      if (IsOnScreen(h) && s.close && s.hideAsClose && IsCandidate(h, s, false)) {
+      if (IsOnScreen(h) && s.close && s.hideAsClose && IsCandidate(h, s, 0)) {
         Slot* hiding = HoldForFade(h, kHide, s, {});
         FocusAnimatingNext(h);
         const HRESULT result = g_origDwmSetWindowAttribute(h, attr, data, size);
@@ -1008,6 +1106,15 @@ BOOL Wh_ModInit() {
   WindhawkUtils::SetFunctionHook(EndPaint, EndPaint_Hook, &EndPaint_Original);
   WindhawkUtils::SetFunctionHook(DwmSetWindowAttribute, DwmSetWindowAttribute_Hook,
                                  &g_origDwmSetWindowAttribute);
+  if (IsProcess(L"ApplicationFrameHost.exe")) {
+    if (auto create = (CreateWindowInBandEx_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "CreateWindowInBandEx")) {
+      WindhawkUtils::SetFunctionHook(create, CreateWindowInBandEx_Hook, &CreateWindowInBandEx_Original);
+    }
+  } else if (IsProcess(L"explorer.exe") && (g_uncloakedTimers = CreateTimerQueue())) {
+    if (TransitionWindow_t transition = FindTransitionWindow()) {
+      WindhawkUtils::SetFunctionHook(transition, TransitionWindow_Hook, &TransitionWindow_Original);
+    }
+  }
   return TRUE;
 }
 
@@ -1042,6 +1149,7 @@ void Wh_ModBeforeUninit() {
 void Wh_ModUninit() {
   g_unloading.store(true);
   Wake();
+  CloakLeftovers();
   if (g_animThread) WaitForSingleObject(g_animThread, INFINITE);
   CloseHandleAndClear(g_animThread);
   CloseHandleAndClear(g_wakeEvent);

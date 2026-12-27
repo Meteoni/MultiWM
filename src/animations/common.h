@@ -5,9 +5,12 @@
 #include <dwmapi.h>
 #include <imm.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <utility>
 #include <vector>

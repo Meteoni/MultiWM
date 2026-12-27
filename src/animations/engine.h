@@ -3,6 +3,7 @@
 #include "common.h"
 #include "curves.h"
 #include "panel.h"
+#include "store_apps.h"
 
 // ---------------------------------------------------------------------------
 // Animation slots
@@ -57,10 +58,12 @@ struct Look {
 };
 
 // Who cloaked a window: this mod, and what the app itself last asked for
-// meanwhile (-1 nothing, 0 uncloaked, 1 cloaked).
+// meanwhile (-1 nothing, 0 uncloaked, 1 cloaked). The frame of an opening Store app
+// is transparent instead (MakeTransparent).
 struct Cloak {
   bool ours = false;
   int app = -1;
+  bool transparent = false;
 };
 
 // An animation's own state, used by the animation thread alone. A claimed slot
@@ -78,6 +81,8 @@ struct Animation {
   double srcX = 0.0, srcY = 0.0, srcW = 1.0, srcH = 1.0;
   // The source size the content thumbnail was made for.
   SIZE contentSize{};
+  bool measured = false;      // the values above are this animation's own
+  bool measureFailed = false;  // they are out of date (see ReadFrame)
   // A move's thumbnail source (see UpdateSourceScale): its shape and scale,
   // measured before the move, and drawnW/H, the size in window px of the
   // window as the app last drew it.
@@ -140,6 +145,7 @@ struct Slot : Animation {
   // Shared with the hooks.
   std::atomic<bool> cloakedByUs{false};  // see Cloak
   std::atomic<int> appCloak{-1};
+  std::atomic<bool> transparent{false};
   std::atomic<bool> appUncloaked{false};
   std::atomic<long long> lastPaint{0};
   std::atomic<bool> paintDone{false};
@@ -183,6 +189,7 @@ static Slot* ClaimSlot(HWND hwnd, int kind, const Settings& s) {
     a.requestQpc = QpcNow();
     a.cloakedByUs.store(false);
     a.appCloak.store(-1);
+    a.transparent.store(false);
     a.appUncloaked.store(false);
     a.lastPaint.store(0);
     a.paintDone.store(false);
@@ -214,7 +221,7 @@ static void UnrefSlot(Slot* a) {
 }
 
 static Cloak CloakOf(Slot* a) {
-  return {a->cloakedByUs.load(), a->appCloak.load()};
+  return {a->cloakedByUs.load(), a->appCloak.load(), a->transparent.load()};
 }
 
 // Puts the window back the way the app wants it: visible unless the app asked
@@ -224,6 +231,7 @@ static Cloak CloakOf(Slot* a) {
 static void GiveBackWindow(HWND h, const Cloak& c) {
   if (!IsWindow(h)) return;
   if (c.ours || c.app != -1) SetCloak(h, c.app == 1);
+  if (c.transparent) MakeOpaque(h);
   ClearAnimationCloak(h);
   SetTransitionsDisabled(h, false);
 }
@@ -407,11 +415,22 @@ static void UpdateSourceScale(Slot* a) {
   SIZE src = {};
   const bool sized = SUCCEEDED(g_queryThumbnailSourceSize(a->target, FALSE, &src));
   if (!sized || src.cx <= 0 || src.cy <= 0 || fw <= 0 || fh <= 0 || ww <= 0 || wh <= 0) {
+    if (a->measured) {
+      // The thumbnail still shows the window; ReadFrame measures again.
+      if (!a->measureFailed) {
+        Wh_Log(L"%s: source size %s %ldx%ld, the last one kept", KindName(a->kind), sized ? L"ok" : L"failed",
+               src.cx, src.cy);
+      }
+      a->measureFailed = true;
+      return;
+    }
     Wh_Log(L"%s: no content, source size %s %ldx%ld", KindName(a->kind), sized ? L"ok" : L"failed",
            src.cx, src.cy);
     ReleaseContent(a);
     return;
   }
+  a->measured = true;
+  a->measureFailed = false;
   const double frameErr = std::fabs(src.cx * fh - src.cy * fw);
   const double windowErr = std::fabs(src.cx * wh - src.cy * ww);
   const bool windowShaped = windowErr < frameErr;
@@ -494,6 +513,8 @@ static bool ReadFrame(Slot* a, bool force) {
     // maximized state can change during the app's ShowWindow.
     a->rWin = WindowRadius(a);
     if (a->contentLive) UpdateSourceScale(a);
+  } else if (a->contentLive && a->measureFailed) {
+    UpdateSourceScale(a);
   }
   return a->frame.right > a->frame.left && a->frame.bottom > a->frame.top;
 }
@@ -673,6 +694,11 @@ static void Retarget(Slot* a, const RECT& oldTo) {
                           oldTo.bottom - a->from.b};
   StartMotion(a, a->cur);
   a->readyQpc = 0;  // at rest again only at the new frame
+  // The mark expires (AnimationProtocol::kCloakMaxAgeMs), and a window can keep moving
+  // for longer. Not if a close took the window over: it is not this slot's to mark.
+  EnterCriticalSection(&g_cloakLock);
+  if (a->key.load()) MarkAnimationCloak(a->target);
+  LeaveCriticalSection(&g_cloakLock);
   // The spring's new rate keeps the edge that travels farthest at its speed.
   const RECT& to = a->frame;
   const double d[4] = {to.left - a->from.l, to.top - a->from.t, to.right - a->from.r,
@@ -707,7 +733,11 @@ static bool IsReady(Slot* a, long long now) {
 static bool CoverClosing(Slot* a) {
   int expected = kGateWaiting;
   if (!a->gate.compare_exchange_strong(expected, kGateCovered)) return false;
-  if (SetCloak(a->target, true)) a->cloakedByUs.store(true);
+  if (SetCloak(a->target, true)) {
+    a->cloakedByUs.store(true);
+    // Taken over while opening: the cloak hides it now.
+    if (a->transparent.load()) MakeOpaque(a->target);
+  }
   a->phase = kAnimate;
   // DWM keeps drawing a minimized window's last frame in its thumbnails (the
   // taskbar's previews need it), so a minimize goes ahead now: the app is not
@@ -755,11 +785,15 @@ static void ReleaseContent(Slot* a) {
 // ---------------------------------------------------------------------------
 
 static void FinishSlot(Slot* a) {
+  // An opening or moving window is back before its overlay goes; a closing one
+  // only goes on once its content is gone (see Slot::showingContent).
+  if (HoldsCloak(a->kind)) LetGo(a);
   ReleaseContent(a);
   SettleContentRelease(a);
   ReleaseOverlay(a->ov);
   a->ov = nullptr;
-  LetGo(a);
+  if (!HoldsCloak(a->kind)) LetGo(a);
+  if (a->transparent.load()) EndTransparency(a->target);
   if (a->startQpc) {
     Wh_Log(L"%s done: %d frames, max step %.2f ms, total %.0f ms", KindName(a->kind),
            a->frames, a->maxStepMs, QpcToMs(QpcNow() - a->requestQpc));
@@ -919,6 +953,7 @@ static int StepOpen(Slot* a, long long now, double dtMs) {
   }
   a->hiddenSince = 0;
   ReadFrame(a, false);
+  if (!a->contentLive) return Reveal(a);
   if (!a->readyQpc && IsReady(a, now)) a->readyQpc = now;
 
   if (a->phase == kWaitReady) {
@@ -981,7 +1016,7 @@ static int StepMove(Slot* a, long long now, double dtMs) {
   }
   // A resized app hands DWM its new size when it next draws.
   if (a->moved) UpdateSourceScale(a);
-  if (!a->contentLive) return kStepDone;
+  if (!a->contentLive) return Reveal(a);
   ApplyLook(a, MotionLook(a, a->rWin, 1.0));
   // The window is moved right after it is covered; one that is not (the move
   // was refused, or changed nothing) is given back as it is.
@@ -1115,7 +1150,7 @@ static void YieldToShows() {
 // then (File Explorer's can take 150 ms).
 static bool ShowSettled(Slot* a, long long now) {
   if (!IsWindowVisible(a->target) || IsIconic(a->target)) return false;
-  if (!a->cloakedByUs.load() && a->appCloak.load() != 1) return false;
+  if (!a->cloakedByUs.load() && a->appCloak.load() != 1 && !a->transparent.load()) return false;
   if (!a->visibleSince) a->visibleSince = now;
   return QpcToMs(now - a->visibleSince) >= 16.0;
 }
@@ -1149,6 +1184,8 @@ static void Prewarm() {
 // is only a hint: the request that follows decides, and a window that is not
 // moved after all is soon given back (StepMove).
 static const UINT kMoveRequestMsg = WM_APP + 1;
+// Explorer is about to show the frame of a Store app (AnnounceOpen).
+static const UINT kOpenRequestMsg = WM_APP + 3;
 // The answers to a move request. Preparing: this thread is busy, ask again.
 enum MoveAnswer { kMoveUncovered, kMoveCovered, kMovePreparing };
 // Set while this thread steps or starts animations. A request can arrive then
@@ -1156,6 +1193,7 @@ enum MoveAnswer { kMoveUncovered, kMoveCovered, kMovePreparing };
 static bool g_inSlotWork = false;
 static void CoverForMove(HWND animator, HWND h);
 static bool IsCovered(HWND h);
+static void AnimateStoreOpen(HWND h);
 
 static LRESULT CALLBACK AnimatorWndProc(HWND w, UINT msg, WPARAM wParam, LPARAM lParam) {
   if (msg == kMoveRequestMsg || msg == AnimationProtocol::kPrepareMoveMsg) {
@@ -1163,6 +1201,10 @@ static LRESULT CALLBACK AnimatorWndProc(HWND w, UINT msg, WPARAM wParam, LPARAM 
     g_inSlotWork = true;
     CoverForMove(w, (HWND)wParam);
     g_inSlotWork = false;
+    return IsCovered((HWND)wParam) ? kMoveCovered : kMoveUncovered;
+  }
+  if (msg == kOpenRequestMsg) {
+    AnimateStoreOpen((HWND)wParam);
     return IsCovered((HWND)wParam) ? kMoveCovered : kMoveUncovered;
   }
   return DefWindowProcW(w, msg, wParam, lParam);
