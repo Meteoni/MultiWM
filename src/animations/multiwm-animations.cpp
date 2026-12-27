@@ -597,13 +597,18 @@ static bool GoesWithDestroyed(HWND h) {
   return IsWindow(t_destroying) && IsOwnedBy(h, t_destroying);
 }
 
+// A window whose focus was passed on during its hide. Windows chose how to end the
+// hide while the window was still active, and would now activate it again, hidden;
+// LibreWolf then shows it again. That activation is refused (CbtHook).
+static thread_local HWND t_passedFocus = nullptr;
+
 static void OnHiding(HWND h) {
   // A hide is announced twice; by the second time the window is leaving.
   if (!IsOnScreen(h) || IsLeaving(h) || GoesWithDestroyed(h)) return;
   const Settings s = GetSettings();
   // A Store app's frame is hidden as it closes, and only then destroyed.
   Slot* a = s.close && (s.hideAsClose || IsStoreFrame(h)) ? AnimateAway(h, kHide, s) : nullptr;
-  FocusAnimatingNext(h);
+  if (FocusAnimatingNext(h)) t_passedFocus = h;
   if (a) Leave(a);
 }
 
@@ -671,6 +676,7 @@ struct ThreadHookScope {
 
 static LRESULT CALLBACK CbtHook(int code, WPARAM wParam, LPARAM lParam) {
   ThreadHookScope scope;
+  if (code == HCBT_ACTIVATE && (HWND)wParam == t_passedFocus && !IsWindowVisible(t_passedFocus)) return 1;
   if ((code == HCBT_MINMAX || code == HCBT_DESTROYWND) && HooksActive()) {
     const HWND h = (HWND)wParam;
     const int cmd = LOWORD(lParam);
@@ -707,6 +713,7 @@ static LRESULT CALLBACK SentMessageHook(int code, WPARAM wParam, LPARAM lParam) 
   if (m->message == WM_WINDOWPOSCHANGED) {
     FinishLeaving(h);
     if (t_withOwner == h) t_withOwner = nullptr;
+    if (t_passedFocus == h) t_passedFocus = nullptr;
   } else if (HooksActive()) {
     if (m->message == WM_SHOWWINDOW) {
       if (m->lParam) {
