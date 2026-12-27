@@ -19,6 +19,7 @@
 - [Virtual Desktop Indicators](https://windhawk.net/mods/virtual-desktop-indicators) for taskbar workspace markers. Original by Simon Benedict.
 - [Custom Border Width](https://windhawk.net/mods/custom-border-width) to make focused and pinned window borders easier to see. 
 - [MultiWM Companion](https://windhawk.net/mods/multiwm-companion) to let windows open in their tiles directly without a jump. 
+- [MultiWM Animations](https://windhawk.net/mods/multiwm-animations) for Hyprland-style animations when windows open, close, minimize and move.
 
 # MultiWM
 
