@@ -4,6 +4,7 @@
 // @description     Hyprland-style animations for opening, closing, minimizing and moving windows. MultiWM not required.
 // @version         1.0.0
 // @author          meteoni
+// @github          https://github.com/Meteoni
 // @include         *
 // @exclude         ShellExperienceHost.exe
 // @exclude         StartMenuExperienceHost.exe
@@ -66,7 +67,7 @@ together, and a new window animates straight into its tile.
 - Nothing animates over Remote Desktop, or while **Animation effects** is off in
   Windows' accessibility settings.
 - Apps that Titlebar For Everyone runs in don't animate: it changes a window this
-  mod needs.
+  mod needs. After turning it off there, restart those apps.
 - On ARM, Store apps such as Calculator open and close with Windows' own
   animations.
 - Moves aren't animated when a normal app moves the window of an app that runs
