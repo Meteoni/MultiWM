@@ -510,6 +510,33 @@ static void CheckWaiting() {
   Check(Companion::g_waitingThreads.empty(), "waiting", "no thread is left with the hook");
 }
 
+// Unloading waits for the threads counted as inside the message hook. A thread still is
+// while the hooks after it run, for every message, as it returns through it.
+static int g_uncountedMessages = 0;
+static int g_messagesSeen = 0;
+static LRESULT CALLBACK LaterHook(int code, WPARAM wparam, LPARAM lparam) {
+  ++g_messagesSeen;
+  if (!Companion::g_inFirstShowHook) ++g_uncountedMessages;
+  return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+static void CheckHookIsCounted() {
+  // The hook set last runs first, so this one runs after the companion's.
+  const HHOOK later = SetWindowsHookExW(WH_CALLWNDPROC, LaterHook, nullptr, GetCurrentThreadId());
+  g_appInstalls = Installs::WhileWaiting;
+  const HWND hwnd = MakeWindow();
+  const auto counted = [] { return std::exchange(g_messagesSeen, 0) > 0 && std::exchange(g_uncountedMessages, 0) == 0; };
+  g_messagesSeen = g_uncountedMessages = 0;
+  SendMessageW(hwnd, WM_NULL, 0, 0);
+  Check(counted(), "message hook", "a message it only passes on is counted until the later hooks return");
+  MoveToAppRect(hwnd, 0);
+  Check(counted(), "message hook", "so is a move that isn't a show");
+  Check(!Companion::g_inFirstShowHook, "message hook", "nothing stays counted");
+  UnhookWindowsHookEx(later);
+  DestroyWindow(hwnd);
+  Check(!Companion::g_inFirstShowHook, "message hook", "nor after the window is gone");
+}
+
 // As an app that isn't Unicode: keeps the title it is sent. The subclass makes its
 // window a Unicode one, and Windows converts the text for the app's procedure.
 static std::string g_ansiTitle;
@@ -647,6 +674,7 @@ static DWORD WINAPI RunGuardTests(void* parameter) {
   CheckBuriedGuard(true);
   CheckAnsiWindow();
   CheckWaiting();
+  CheckHookIsCounted();
   Companion::g_reader.view = nullptr;
   Companion::g_reader.body.reset();
   if (g_failures) return 6;
