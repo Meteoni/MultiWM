@@ -909,9 +909,11 @@ static void FollowMultiWmPlacement(HeldWindow& held, bool resized) {
     held = {};
     return;
   }
-  if (!(facts == held.facts) && facts.entry.leaseUntilTick) {
-    if (!KeepHolding(held, facts)) held = {};
-    if (!held.hwnd || !IsRectEmpty(&facts.entry.leaseFrame)) return;
+  // The published frame can be the one before this placement, so only the lease's
+  // size policy and end are taken from it.
+  if (!(facts == held.facts) && facts.entry.leaseUntilTick && !KeepHolding(held, facts)) {
+    held = {};
+    return;
   }
   if (resized) held.appSize.reset();
   const ULONGLONG now = GetTickCount64();

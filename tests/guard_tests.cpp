@@ -351,7 +351,9 @@ static void CheckHolds() {
   // MultiWM's own placement moves the hold with it, on a window it has taken.
   const HWND taken = ShowNewWindow();
   Track(taken, margins, false);
+  // Its published lease is still the one for the tile before.
   g_body->trackedWindows[0].leaseUntilTick = GetTickCount64() + 60000;
+  g_body->trackedWindows[0].leaseFrame = SharedGeometry::RemoveFrameMargins(tile, margins);
   ++g_body->generation;
   RECT other = tile;
   OffsetRect(&other, 60, 40);
