@@ -280,8 +280,10 @@ static void GuardPositionChanging(HWND hwnd, WINDOWPOS& position) {
   if (position.hwnd != hwnd) return;
   NoteShowState(hwnd, position);
   if (g_placing) return;
-  const bool restoring = (position.flags & kSwpStateChanged) != 0;
   const bool showing = (position.flags & SWP_SHOWWINDOW) && !IsWindowVisible(hwnd) && hwnd != g_preparedShow;
+  // A window minimized to the tray leaves both states at once, which is a show: to
+  // MultiWM it can be a new window.
+  const bool restoring = (position.flags & kSwpStateChanged) && !showing;
   if (!restoring && !showing && !FindHold(hwnd)) return;
   // Windows changes the state before it sends this, so a window going to
   // minimized or maximized already is.
@@ -299,7 +301,7 @@ static void GuardPositionChanging(HWND hwnd, WINDOWPOS& position) {
   {
     PlacementScope placing;
     placed = AdjustPositionForHint(position, restoring, &appRect);
-    if (placed && !restoring) PrepareAppFrameHandoff(hwnd, appRect);
+    if (placed && (!restoring || IsUnseen(hwnd))) PrepareAppFrameHandoff(hwnd, appRect);
   }
   if (placed) BeginHold(hwnd, *placed, appRect);
 }

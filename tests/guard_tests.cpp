@@ -68,7 +68,7 @@ static BOOL MoveLayered(HWND hwnd) {
   return moved;
 }
 
-enum class From { Hidden, Minimized, Maximized, Shown };
+enum class From { Hidden, Minimized, Maximized, Shown, Tray };  // Tray: minimized, then hidden.
 enum class Expect {
   Tile,   // The first visible frame is the tile (from Shown: the hold keeps it).
   App,    // The app's frame passes: no WM_WINDOWPOSCHANGING tells of the move.
@@ -106,6 +106,9 @@ static const Operation kOperations[] = {
     {"minimized: SC_RESTORE", From::Minimized, Expect::Tile, [](HWND h) { return PostMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0); }},
     {"maximized: ShowWindow", From::Maximized, Expect::Tile, [](HWND h) { ShowWindow(h, SW_SHOWNOACTIVATE); return BOOL{TRUE}; }},
     {"maximized: SC_RESTORE", From::Maximized, Expect::Tile, [](HWND h) { return PostMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0); }},
+    {"tray: ShowWindow", From::Tray, Expect::Tile, [](HWND h) { ShowWindow(h, SW_SHOWNOACTIVATE); return BOOL{TRUE}; }},
+    {"tray: ShowWindowAsync", From::Tray, Expect::Tile, [](HWND h) { return ShowWindowAsync(h, SW_SHOWNOACTIVATE); }},
+    {"tray: SetWindowPlacement", From::Tray, Expect::Tile, [](HWND h) { return PlaceAtAppRect(h, SW_SHOWNOACTIVATE); }},
     {"held: SetWindowPos", From::Shown, Expect::Tile, [](HWND h) { return MoveToAppRect(h, 0); }},
     {"held: SetWindowPos async", From::Shown, Expect::Tile, [](HWND h) { return MoveToAppRect(h, SWP_ASYNCWINDOWPOS); }},
     {"held: SetWindowPos without WM_WINDOWPOSCHANGING", From::Shown, Expect::App,
@@ -263,7 +266,8 @@ static void CheckOperation(const Operation& operation, const char* caller, DWORD
     g_body->flags &= ~CompanionAbi::kFlagRulesComplete;
     ++g_body->generation;
     ShowWindow(hwnd, SW_SHOWNA);
-    ShowWindow(hwnd, operation.from == From::Minimized ? SW_SHOWMINNOACTIVE : SW_MAXIMIZE);
+    ShowWindow(hwnd, operation.from == From::Maximized ? SW_MAXIMIZE : SW_SHOWMINNOACTIVE);
+    if (operation.from == From::Tray) ShowWindow(hwnd, SW_HIDE);
     g_body->flags |= CompanionAbi::kFlagRulesComplete;
     Track(hwnd, margins, true);
   }
@@ -459,6 +463,61 @@ static void CheckHookAndGuard() {
   Check(At(g_firstVisible, tile) && At(RectOf(hidden), tile) && At(Companion::FindHold(hidden)->appRect, kAppRect),
         "hook and guard", "a show is placed once, with the app's own frame remembered");
   DestroyWindow(hidden);
+}
+
+// Windows that were minimized, maximized or hidden before MultiWM started: it hasn't
+// measured their borders, and doesn't know the hidden ones.
+static void CheckUnseen() {
+  struct {
+    const char* name;
+    int state;
+    bool hidden, known;
+    bool otherScale = false;  // Measured, but at another display scale.
+  } const cases[] = {
+      {"minimized, measured at another scale", SW_SHOWMINNOACTIVE, false, true, true},
+      {"tray, measured at another scale", SW_SHOWMINNOACTIVE, true, true, true},
+      {"minimized", SW_SHOWMINNOACTIVE, false, true}, {"maximized", SW_MAXIMIZE, false, true},
+      {"hidden, known", SW_SHOWNA, true, true},       {"tray, known", SW_SHOWMINNOACTIVE, true, true},
+      {"tray, unknown", SW_SHOWMINNOACTIVE, true, false}, {"maximized and hidden, unknown", SW_MAXIMIZE, true, false},
+  };
+  g_appInstalls = Installs::WithClass;
+  for (const auto& test : cases) {
+    const HWND hwnd = MakeWindow();
+    g_body->flags &= ~CompanionAbi::kFlagRulesComplete;
+    ++g_body->generation;
+    ShowWindow(hwnd, SW_SHOWNA);
+    const RECT margins = MarginsOf(hwnd);
+    MoveToAppRect(hwnd, 0);
+    if (test.state != SW_SHOWNA) ShowWindow(hwnd, test.state);
+    if (test.hidden) ShowWindow(hwnd, SW_HIDE);
+    AppFrame::Forget(hwnd);
+    g_body->flags |= CompanionAbi::kFlagRulesComplete;
+    ++g_body->generation;
+    if (test.known) {
+      Track(hwnd, {}, true);
+      g_body->trackedWindows[0].marginsDpi = test.otherScale ? GetDpiForWindow(hwnd) + 24 : 0;
+    }
+    g_sawVisible = false;
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    const RECT tile = SharedGeometry::AddFrameMargins(g_tile, margins);
+    Check(At(g_firstVisible, tile) && At(RectOf(hwnd), tile), test.name, "its first restore goes straight to the tile");
+    if (!test.otherScale) {
+      const RECT appFrame = SharedGeometry::RemoveFrameMargins(kAppRect, margins);
+      const auto app = AppFrame::Read(hwnd);
+      Check(app && At(app->sample.frame, appFrame), test.name, "MultiWM is told the app's own frame, not the tile");
+    }
+    DestroyWindow(hwnd);
+    Untrack();
+  }
+
+  // Left minimized but visible, a window MultiWM doesn't know is one it won't tile.
+  const HWND refused = ShowNewWindow();
+  Companion::EndHold(refused);
+  MoveToAppRect(refused, 0);
+  ShowWindow(refused, SW_SHOWMINNOACTIVE);
+  ShowWindow(refused, SW_SHOWNOACTIVATE);
+  Check(At(RectOf(refused), kAppRect), "minimized, unknown", "it is left where the app had it");
+  DestroyWindow(refused);
 }
 
 // The message hook stays exactly as long as a window of the thread waits.
@@ -673,6 +732,7 @@ static DWORD WINAPI RunGuardTests(void* parameter) {
   CheckBuriedGuard(false);
   CheckBuriedGuard(true);
   CheckAnsiWindow();
+  CheckUnseen();
   CheckWaiting();
   CheckHookIsCounted();
   Companion::g_reader.view = nullptr;

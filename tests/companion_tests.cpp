@@ -1473,7 +1473,7 @@ int main() {
       workspace.hasTiledFrame = 1;
       workspace.newWindowFloats = 0;
       Companion::PlacementIntent intent = Companion::PlacementIntent::Restore;
-      bool hintExpected = scenario < 4 || (scenario >= 13 && scenario <= 17) || scenario == 21;
+      bool hintExpected = scenario < 4 || scenario == 9 || (scenario >= 13 && scenario <= 17) || scenario == 21;
       const RECT* target = scenario >= 13 ? &floatFrame : &saved;
       if (scenario >= 1 && scenario <= 11 && scenario != 4) {
         owner.desktopId = GUID{0xC002};
@@ -1567,8 +1567,12 @@ int main() {
       Companion::SetWindowPosHook(hwnd, nullptr, 210, 220, 710, 510, showFlags);
       check(positionCalls.size() == 1, "known transition preserves one positioning call");
       const auto& call = positionCalls[0];
-      check(hintExpected ? call.x == target->left - borders.left && call.y == target->top - borders.top &&
-                             call.width == Companion::Width(*target) + borders.left + borders.right
+      // MultiWM never measured the window of scenario 9, so its own borders count.
+      RECT live{};
+      GetWindowRect(hwnd, &live);
+      const RECT used = scenario == 9 ? Companion::BordersOf(hwnd, live) : borders;
+      check(hintExpected ? call.x == target->left - used.left && call.y == target->top - used.top &&
+                             call.width == Companion::Width(*target) + used.left + used.right
                          : call.x == 210 && call.y == 220 && call.width == 710 && limits.probes == 0,
             "only an applicable restore or tiled arrival rewrites the geometry");
     }
@@ -1623,12 +1627,21 @@ int main() {
   restoredTo();
   check(!AppFrame::HasCompanionPlacement(hwnd), "a restore says nothing about the app's own size");
 
-  // Without a measurement at this DPI the restored frame can't be exact, so no hint.
+  // Never measured, or measured at another DPI, the window's own borders are used.
   for (UINT marginsDpi : {0u, workspace.dpi + 24}) {
     body.trackedWindows[0].marginsDpi = marginsDpi;
-    check(restoresTo(appNormal) && !Companion::FindHold(hwnd),
-          "missing or other-DPI border measurement gives no restore hint");
+    RECT liveWindow{};
+    GetWindowRect(hwnd, &liveWindow);
+    check(restoresTo(SharedGeometry::AddFrameMargins(restoreTile, Companion::BordersOf(hwnd, liveWindow))) &&
+              Companion::FindHold(hwnd),
+          "without a measurement at this DPI a window is restored to its tile with its own borders");
   }
+  // Until the window itself is at the workspace's DPI, its borders are the old ones too.
+  body.trackedWindows[0].marginsDpi = workspace.dpi;
+  workspace.dpi += 24;
+  check(restoresTo(appNormal) && !Companion::FindHold(hwnd), "a window still at another DPI gets no restore hint");
+  workspace.dpi -= 24;
+  AppFrame::Forget(hwnd);
   body.trackedWindows[0].marginsDpi = workspace.dpi;
   for (int missing = 0; missing < 3; ++missing) {
     body.trackedCount = missing == 2 ? 0 : 1;

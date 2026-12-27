@@ -76,6 +76,15 @@ static RECT FrameOf(HWND hwnd, const RECT& windowRect) {
   return windowRect;
 }
 
+// The invisible resize borders of `hwnd`, now at `windowRect`. As a window leaves its
+// minimized state, DWM doesn't report the bottom one yet (measured on 26320); it is
+// as wide as those at the sides.
+static RECT BordersOf(HWND hwnd, const RECT& windowRect) {
+  RECT borders = SharedGeometry::FrameMargins(windowRect, FrameOf(hwnd, windowRect));
+  if (!borders.bottom) borders.bottom = borders.left;
+  return borders;
+}
+
 // --- Decision -----------------------------------------------------------------------
 
 // Explorer's virtual-desktop switchers. twinui.pcshell creates a new one on
@@ -608,8 +617,7 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
   PhysicalCoordinatesScope physical;
   RECT windowRect{};
   if (!GetWindowRect(hwnd, &windowRect)) return std::nullopt;
-  const RECT currentFrame = FrameOf(hwnd, windowRect);
-  RECT margins = SharedGeometry::FrameMargins(windowRect, currentFrame);
+  RECT margins = BordersOf(hwnd, windowRect);
   RECT frame = SharedGeometry::RemoveFrameMargins(proposed, margins);
 
   // The monitor MultiWM will assign: the one holding the frame (GetWindowPhysicalMonitor).
@@ -639,9 +647,18 @@ static std::optional<PredictedPlacement> PredictWindowPlacement(
   }
   // Known members use the borders MultiWM measured while the window was
   // restored: a hidden or minimized window's DWM bounds can be missing or stale.
-  if (inputs.tracked && inputs.restoreFrameMargins) {
+  // One it hasn't seen restored (minimized since before it started), or not since the
+  // display scale changed, uses its own, which are for the monitor and scale it is at.
+  const bool ownBordersApply =
+      inputs.tracked && inputs.workspace && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == monitor &&
+      (!inputs.restoreFrameMargins ||
+       (inputs.restoreMarginsDpi != inputs.workspace->dpi && GetDpiForWindow(hwnd) == inputs.workspace->dpi));
+  if (inputs.tracked && inputs.restoreFrameMargins && !ownBordersApply) {
     margins = *inputs.restoreFrameMargins;
     frame = SharedGeometry::RemoveFrameMargins(proposed, margins);
+  } else if (ownBordersApply) {
+    inputs.restoreFrameMargins = margins;
+    inputs.restoreMarginsDpi = inputs.workspace->dpi;
   }
   TargetKind kind = TargetKind::Tile;
   std::optional<SharedGeometry::FloatingPlacement> floating;
@@ -793,18 +810,25 @@ static void PublishAppRequest(HWND hwnd, const RECT& request, bool launch = fals
   if (!GetWindowRect(hwnd, &live)) return;
   std::optional<RECT> published;
   if (!IsWindowVisible(hwnd)) published = ReadPublishedFrameMargins(hwnd);
-  const RECT margins = published ? *published : SharedGeometry::FrameMargins(live, FrameOf(hwnd, live));
+  const RECT margins = published ? *published : BordersOf(hwnd, live);
   const AppFrame::Sample sample{SharedGeometry::RemoveFrameMargins(request, margins), GetDpiForWindow(hwnd)};
   if (!launch || AppFrame::IsUsefulLaunchFrame(sample)) AppFrame::Publish(hwnd, sample);
 }
 
+// Whether MultiWM has yet to see the window's own frame, and would take the companion's
+// tile for it: a new window, or one minimized or hidden since before MultiWM started.
+static bool IsUnseen(HWND hwnd) {
+  WindowFacts facts;
+  return ReadWindowFacts(hwnd, &facts) &&
+         (!facts.entry.hwnd || (!facts.entry.marginsDpi && !facts.entry.hasAppFrame));
+}
+
 static void PrepareAppFrameHandoff(HWND hwnd, const RECT& appRect) {
   if (AppFrame::HasCompanionPlacement(hwnd)) return;
-  WindowFacts facts;
   DWORD cloaked = 0;
   const bool reusedFrame = IsUwpFrame(hwnd) &&
       SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
-  if (!reusedFrame && ReadWindowFacts(hwnd, &facts) && !facts.entry.hwnd) PublishAppRequest(hwnd, appRect, true);
+  if (!reusedFrame && IsUnseen(hwnd)) PublishAppRequest(hwnd, appRect, true);
   AppFrame::MarkCompanionPlacement(hwnd);
 }
 
