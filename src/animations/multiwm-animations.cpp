@@ -38,6 +38,10 @@
 Animates windows when they open, close, minimize, restore and move, in the style
 of the Linux compositors Hyprland and niri.
 
+![MultiWM without animations on the left, with them on the right](https://raw.githubusercontent.com/Meteoni/meteoni-assets/main/MultiWM/MultiWM-Animations.gif)
+
+*Left: MultiWM and its companion. Right: with this mod added, in the Hyprland style.*
+
 Works on its own. With [MultiWM](https://github.com/Meteoni/MultiWM), tiles glide
 together and new windows animate straight into their tile.
 

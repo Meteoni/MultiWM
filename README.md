@@ -9,6 +9,8 @@ including floating - and simple, predictable controls.
 
 ![GIF](https://raw.githubusercontent.com/Meteoni/meteoni-assets/main/MultiWM/MultiWM.gif)
 
+*Shown with the [MultiWM Companion](#optional-multiwm-companion) and [MultiWM Animations](#optional-multiwm-animations) add-ons. Alt+E is a [Virtual Desktop Helper](https://windhawk.net/mods/virtual-desktop-helper) hotkey, and Alt+Shift+Arrow needs **Arrow Key Shortcuts** turned on.*
+
 ## Notes
 - *This repository is used to store the source code of MultiWM only. Contributions are welcome.*
 - *Source amalgamation in this project is done automatically through [WHAM](https://github.com/Meteoni/WHAM-VSCode). Download [WHAM on VSCode Marketplace.](https://marketplace.visualstudio.com/items?itemName=meteoni.windhawk-amalgamation)*
