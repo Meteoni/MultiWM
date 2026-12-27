@@ -117,6 +117,27 @@ If another program already uses one of these shortcuts, a toast names it.
       - context_menu: Open context menu
   $name: General
 
+- windowBehavior:
+  - MouseMoveBehavior: float
+    $name: Tiled Window Drag Action
+    $options:
+      - float: Float moved window
+      - swap: Swap with tiled window under pointer
+  - BspSplitEdgePercent: 25
+    $name: BSP Split Edge Size
+    #! $showIf: {MouseMoveBehavior: swap}
+    #! $min: 0
+    #! $max: 50
+    #! $format: slider
+    $description: How close to a tile's edge, as a percentage of the tile, a drop splits it instead of swapping. Set to 0 to always swap.
+  - FloatingDefaultSize: "960, 640"
+    $name: Floating Default Size (DPI-scaled pixels)
+    $description: Size of a window the first time it floats. Enter width, height (100-4000).
+  - KeepPinnedOnTop: true
+    $name: Keep Pinned Windows on Top
+    $description: Windows pinned to all desktops stay above other windows.
+  $name: Window Behavior
+
 - workspace:
   - DefaultLayout: master_stack
     $name: Default Layout
@@ -141,6 +162,71 @@ If another program already uses one of these shortcuts, a toast names it.
       - bsp: BSP
       - monocle: Monocle (Fullscreen)
       - floating: Floating (No tiling)
+  - TileGap: 6
+    $name: Window Gap (DPI-scaled pixels)
+    #! $min: 0
+    #! $max: 100
+    $description: 0-100.
+  - WorkspaceInsets: "6, 6, 6, 6"
+    $name: Insets (DPI-scaled pixels)
+    $description: Space at the left, top, right and bottom edges (0-500 each).
+  - AutoHideTaskbarSpace: false
+    $name: Also Leave Room for Auto-hidden Taskbar
+  - MasterPercent: 50
+    $name: Master Size (%)
+    #! $min: 1
+    #! $max: 99
+    #! $format: slider
+    $description: Starting screen share for the main window in Master + Stack layouts (1-99%).
+  - ReverseDwindle: false
+    $name: Reverse Dwindle
+    $description: Grow the Dwindle layout from the top-left instead of the bottom-right. BSP ignores this setting.
+  - AdaptiveDwindleSlots: 2
+    $name: Adaptive Split Depth
+    #! $min: 0
+    #! $max: 64
+    $description: How many split levels in Dwindle and BSP may move to fit windows (0-64). 0 keeps all splits fixed.
+  - AdaptiveDwindlePercentage: 15
+    $name: Adaptive Split Percentage
+    #! $min: 0
+    #! $max: 40
+    #! $format: slider
+    #! $hideIf: {AdaptiveDwindleSlots: 0}
+    $description: How far an adaptive split may move from its saved position, in percentage points (0-40). 0 disables adjustment.
+  - Overflow:
+    - WindowLimit: 0
+      $name: Auto-tiling Limit
+      #! $min: 0
+      $description: Maximum tiled windows per monitor on each desktop. 0 means unlimited.
+    - Action: float
+      $name: Overflow Action
+      $description: What happens to a window over the limit or one that can't fit. New desktops stay after their windows close.
+      $options:
+        - float: Float window
+        - new_desktop: New desktop after current
+    - TryOtherMonitors: false
+      $name: Try Other Monitors First
+    - MonitorLimits:
+      - - Monitor: disabled
+          $name: Monitor
+          $options:
+            - disabled: Rule disabled
+            - primary: Primary
+            - non_primary: Non-primary
+            - specific: Specific monitor
+        - MonitorId: ""
+          $name: Monitor ID
+          #! $showIf: {Monitor: specific}
+          $description: Paste a monitor ID from diagnostics. Blank disables this rule.
+        - Limit: 0
+          $name: Auto-tiling Limit
+          #! $min: 0
+          #! $hideIf: {Monitor: disabled}
+          $description: Limit for each matching monitor per desktop. 0 means unlimited.
+      $name: Per-Monitor Limits
+      $description: First matching rule wins. Other monitors use the main limit.
+    $name: Overflow
+    $description: Automatic mode only. Minimized and hidden windows do not count. Maximized windows count.
   - InitializationRules:
       - - Layout: ""
           $name: Initial Layout
@@ -179,292 +265,7 @@ If another program already uses one of these shortcuts, a toast names it.
           $description: Paste a monitor ID from diagnostics. Blank disables this rule.
     $name: Initialization Rules
     $description: Start specific desktops or monitors in another layout than the Default Layout. The first matching rule applies.
-  - Overflow:
-    - WindowLimit: 0
-      $name: Auto-tiling Limit
-      #! $min: 0
-      $description: Maximum tiled windows per monitor on each desktop. 0 means unlimited.
-    - Action: float
-      $name: Overflow Action
-      $description: What happens to a window over the limit or one that can't fit. New desktops stay after their windows close.
-      $options:
-        - float: Float window
-        - new_desktop: New desktop after current
-    - TryOtherMonitors: false
-      $name: Try Other Monitors First
-    - MonitorLimits:
-      - - Monitor: disabled
-          $name: Monitor
-          $options:
-            - disabled: Rule disabled
-            - primary: Primary
-            - non_primary: Non-primary
-            - specific: Specific monitor
-        - MonitorId: ""
-          $name: Monitor ID
-          #! $showIf: {Monitor: specific}
-          $description: Paste a monitor ID from diagnostics. Blank disables this rule.
-        - Limit: 0
-          $name: Auto-tiling Limit
-          #! $min: 0
-          #! $hideIf: {Monitor: disabled}
-          $description: Limit for each matching monitor per desktop. 0 means unlimited.
-      $name: Per-Monitor Limits
-      $description: First matching rule wins. Other monitors use the main limit.
-    $name: Overflow
-    $description: Automatic mode only. Minimized and hidden windows do not count. Maximized windows count.
-  - TileGap: 6
-    $name: Window Gap (DPI-scaled pixels)
-    #! $min: 0
-    #! $max: 100
-    $description: 0-100.
-  - WorkspaceInsets: "6, 6, 6, 6"
-    $name: Insets (DPI-scaled pixels)
-    $description: Space at the left, top, right and bottom edges (0-500 each).
-  - AutoHideTaskbarSpace: false
-    $name: Also Leave Room for Auto-hidden Taskbar
-  - MasterPercent: 50
-    $name: Master Size (%)
-    #! $min: 1
-    #! $max: 99
-    #! $format: slider
-    $description: Starting screen share for the main window in Master + Stack layouts (1-99%).
-  - ReverseDwindle: false
-    $name: Reverse Dwindle
-    $description: Grow the Dwindle layout from the top-left instead of the bottom-right. BSP ignores this setting.
-  - AdaptiveDwindleSlots: 2
-    $name: Adaptive Split Depth
-    #! $min: 0
-    #! $max: 64
-    $description: How many split levels in Dwindle and BSP may move to fit windows (0-64). 0 keeps all splits fixed.
-  - AdaptiveDwindlePercentage: 15
-    $name: Adaptive Split Percentage
-    #! $min: 0
-    #! $max: 40
-    #! $format: slider
-    #! $hideIf: {AdaptiveDwindleSlots: 0}
-    $description: How far an adaptive split may move from its saved position, in percentage points (0-40). 0 disables adjustment.
   $name: Workspace
-
-- appearance:
-  - ShowToasts: true
-    $name: Show Toasts
-    $description: Show layout, mode and error toasts, and say why a hotkey did nothing.
-  - FlyoutPosition: top
-    $name: Toast Position
-    #! $showIf: {ShowToasts: true}
-    $options:
-      - top: Top
-      - bottom: Bottom
-  - FlyoutOffsetX: 0
-    $name: Toast Horizontal Offset (DPI-scaled pixels)
-    #! $showIf: {ShowToasts: true}
-    $description: Move messages left or right. Positive values move right.
-  - FlyoutOffsetY: 0
-    $name: Toast Vertical Offset (DPI-scaled pixels)
-    #! $showIf: {ShowToasts: true}
-    $description: Move messages up or down. Positive values move down.
-  - DragPreview:
-    - FillOpacity: 25
-      $name: Fill Opacity (%)
-      #! $min: 0
-      #! $max: 100
-      #! $format: slider
-      $description: Opacity of the filled destination for the dragged window. Set to 0 to hide the fill.
-    - OutlineOpacity: 100
-      $name: Outline Opacity (%)
-      #! $min: 0
-      #! $max: 100
-      #! $format: slider
-      $description: Opacity of the outline for the other window. Set to 0 to hide the outline.
-    - OutlineWidth: 4
-      $name: Outline Width (DPI-scaled pixels)
-      #! $min: 1
-      #! $max: 20
-      $description: 1-20.
-    - OutlineCornerRadius: 8
-      $name: Outline Corner Radius (DPI-scaled pixels)
-      #! $min: 0
-      #! $max: 32
-      $description: 0-32.
-    - AppIconSize: 32
-      $name: App Icon Size (DPI-scaled pixels)
-      #! $min: 0
-      #! $max: 64
-      $description: Size of the app icons in the preview (0-64). Set to 0 to hide them.
-    - FadeDurationMs: 96
-      $name: Fade Duration (ms)
-      #! $min: 0
-      #! $max: 500
-      $description: How long the preview takes to fade (0-500). Set to 0 for instant changes.
-    $name: Drag Preview
-    $description: Preview a tiled window drag when Tiled Window Drag Action is set to swap.
-  - BorderColor:
-    - Enabled: true
-      $name: Color Window Borders
-    - Focused: ""
-      $name: Focused Window
-      #! $showIf: {Enabled: true}
-      $description: A color such as #0078D4. Leave blank to use your accent color.
-    - Pinned: ""
-      $name: Pinned Windows
-      #! $showIf: {Enabled: true}
-      $description: A color such as #9654BD. Leave blank to use the focused window's color with its hue turned 60 degrees.
-    $name: Border Color
-    $description: Color the border of the focused window and of windows pinned to all desktops.
-  - CustomIcons:
-      - - Layout: master_stack
-          $name: Layout
-          $options:
-            - master_stack: Master + Stack (Vertical)
-            - master_stack_h: Master + Stack (Horizontal)
-            - columns: Columns
-            - rows: Rows
-            - dwindle: Dwindle
-            - bsp: BSP
-            - monocle: Monocle
-            - floating: Floating
-        - Path: ""
-          $name: Icon File (.ico)
-          #! $format: filePath
-    $name: Custom Tray Layout Icons
-    #! $showIf: {general.ShowTrayIcon: true}
-    $description: Choose a .ico file for each layout. Blank or invalid files use the built-in icon.
-  $name: Appearance
-
-- hotkeys:
-  - TilingModifier: alt
-    $name: Modifier
-    $description: Held with every shortcut below. Alt may conflict with app menus; choose another modifier if needed.
-    $options:
-      - alt: Alt
-      - ctrl: Ctrl
-      - alt+shift: Alt + Shift
-      - ctrl+alt: Ctrl + Alt
-      - ctrl+shift: Ctrl + Shift
-  - TileKey: "T"
-    $name: Tile Workspace
-    $description: Arrange windows on the current monitor. Examples include T, Space, or F5.
-  - TileToggles: false
-    $name: Tile Workspace Toggles (Manual Mode Only)
-    $description: Pressing it again puts the windows back where they were and dims the tray icon. The next press tiles them again.
-  - PauseKey: "U"
-    $name: Pause Tiling
-    $description: Press again to resume.
-  - LayoutKey: "L"
-    $name: Cycle Layout
-  - SwapMasterKey: "M"
-    $name: Set Master Window
-    $description: Make the focused window the main window. In BSP, swap it with the largest window.
-  - PromoteWindowKey: ","
-    $name: Promote Focused Window
-    $description: Move the focused window one place earlier. In BSP, rotate its split counter-clockwise.
-  - DemoteWindowKey: "."
-    $name: Demote Focused Window
-    $description: Move the focused window one place later. In BSP, rotate its split clockwise.
-  - ManagementModeToggleKey: "R"
-    $name: Toggle Window Management Mode
-  - FloatFocusedKey: "F"
-    $name: Float Focused Window
-  - CloseWindowKey: ""
-    $name: Close Focused Window
-    $description: Close the focused window. Examples include Q or W.
-  - WindowSize:
-    - GrowKey: "="
-      $name: Grow Focused Window
-      $description: Hold to repeat.
-    - ShrinkKey: "-"
-      $name: Shrink Focused Window
-      $description: Hold to repeat.
-    - ResetKey: "0"
-      $name: Reset Focused Window Size
-      $description: Return the focused window to its default size. Floating windows are also centered.
-    - StepPercent: 5
-      $name: Step Size (%)
-      #! $min: 1
-      #! $max: 50
-      $description: Size change per step, as a percentage of the work area.
-    $name: Window Size
-  - ArrowKeys:
-    - Enabled: false
-      $name: Arrow Key Shortcuts
-      $description: Focus, move and resize windows.
-    - FocusModifier: alt
-      $name: Switch Focus
-      #! $showIf: {Enabled: true}
-      $options:
-        - "off": "Off"
-        - alt: Alt
-        - ctrl: Ctrl
-        - alt+shift: Alt + Shift
-        - ctrl+alt: Ctrl + Alt
-        - ctrl+shift: Ctrl + Shift
-        - alt+win: Alt + Win
-        - alt+shift+win: Alt + Shift + Win
-        - ctrl+alt+shift: Ctrl + Alt + Shift
-    - MoveModifier: alt+shift
-      $name: Move
-      #! $showIf: {Enabled: true}
-      $description: Hold these keys and press an arrow to move the focused window. A tiled window swaps with the next window that way.
-      $options:
-        - "off": "Off"
-        - alt: Alt
-        - ctrl: Ctrl
-        - alt+shift: Alt + Shift
-        - ctrl+alt: Ctrl + Alt
-        - ctrl+shift: Ctrl + Shift
-        - alt+win: Alt + Win
-        - alt+shift+win: Alt + Shift + Win
-        - ctrl+alt+shift: Ctrl + Alt + Shift
-    - ResizeModifier: alt+shift+win
-      $name: Resize
-      #! $showIf: {Enabled: true}
-      $description: Hold these keys and press an arrow to resize the focused window. Right and Down make it bigger; Left and Up make it smaller.
-      $options:
-        - "off": "Off"
-        - alt: Alt
-        - ctrl: Ctrl
-        - alt+shift: Alt + Shift
-        - ctrl+alt: Ctrl + Alt
-        - ctrl+shift: Ctrl + Shift
-        - alt+win: Alt + Win
-        - alt+shift+win: Alt + Shift + Win
-        - ctrl+alt+shift: Ctrl + Alt + Shift
-    $name: Arrow Keys
-    $description: Moves and resizes use the Step Size under Window Size.
-  - DiagnosticDumpKey: ""
-    $name: Write Diagnostic Report
-    $description: Saved to the Output Directory.
-  $name: Hotkeys
-  $description: Blank disables a shortcut.
-
-- diagnostics:
-  - DiagnosticsOutputPath: ""
-    $name: Output Directory
-    #! $format: folderPath
-    $description: Folder for diagnostic reports. Blank uses Documents\MultiWMDiagnostics. Reports include window titles and app paths.
-  $name: Diagnostics
-
-- windowBehavior:
-  - MouseMoveBehavior: float
-    $name: Tiled Window Drag Action
-    $options:
-      - float: Float moved window
-      - swap: Swap with tiled window under pointer
-  - BspSplitEdgePercent: 25
-    $name: BSP Split Edge Size
-    #! $showIf: {MouseMoveBehavior: swap}
-    #! $min: 0
-    #! $max: 50
-    #! $format: slider
-    $description: How close to a tile's edge, as a percentage of the tile, a drop splits it instead of swapping. Set to 0 to always swap.
-  - FloatingDefaultSize: "960, 640"
-    $name: Floating Default Size (DPI-scaled pixels)
-    $description: Size of a window the first time it floats. Enter width, height (100-4000).
-  - KeepPinnedOnTop: true
-    $name: Keep Pinned Windows on Top
-    $description: Windows pinned to all desktops stay above other windows.
-  $name: Window Behavior
 
 - rules:
   - WindowRules:
@@ -651,6 +452,205 @@ If another program already uses one of these shortcuts, a toast names it.
         Every non-blank match field in a rule must match; comma-separated values within one field are alternatives, e.g. Thunderbird.exe, Librewolf.exe."
   $name: Window Rules (old format)
   $description: Read until MultiWM 1.19. The tray menu's Convert Old Window Rules saves them in the new format to the diagnostics Output Directory.
+
+- appearance:
+  - BorderColor:
+    - Enabled: true
+      $name: Color Window Borders
+    - Focused: ""
+      $name: Focused Window
+      #! $showIf: {Enabled: true}
+      $description: A color such as #0078D4. Leave blank to use your accent color.
+    - Pinned: ""
+      $name: Pinned Windows
+      #! $showIf: {Enabled: true}
+      $description: A color such as #9654BD. Leave blank to use the focused window's color with its hue turned 60 degrees.
+    $name: Border Color
+    $description: Color the border of the focused window and of windows pinned to all desktops.
+  - DragPreview:
+    - FillOpacity: 25
+      $name: Fill Opacity (%)
+      #! $min: 0
+      #! $max: 100
+      #! $format: slider
+      $description: Opacity of the filled destination for the dragged window. Set to 0 to hide the fill.
+    - OutlineOpacity: 100
+      $name: Outline Opacity (%)
+      #! $min: 0
+      #! $max: 100
+      #! $format: slider
+      $description: Opacity of the outline for the other window. Set to 0 to hide the outline.
+    - OutlineWidth: 4
+      $name: Outline Width (DPI-scaled pixels)
+      #! $min: 1
+      #! $max: 20
+      $description: 1-20.
+    - OutlineCornerRadius: 8
+      $name: Outline Corner Radius (DPI-scaled pixels)
+      #! $min: 0
+      #! $max: 32
+      $description: 0-32.
+    - AppIconSize: 32
+      $name: App Icon Size (DPI-scaled pixels)
+      #! $min: 0
+      #! $max: 64
+      $description: Size of the app icons in the preview (0-64). Set to 0 to hide them.
+    - FadeDurationMs: 96
+      $name: Fade Duration (ms)
+      #! $min: 0
+      #! $max: 500
+      $description: How long the preview takes to fade (0-500). Set to 0 for instant changes.
+    $name: Drag Preview
+    $description: Preview a tiled window drag when Tiled Window Drag Action is set to swap.
+  - ShowToasts: true
+    $name: Show Toasts
+    $description: Show layout, mode and error toasts, and say why a hotkey did nothing.
+  - FlyoutPosition: top
+    $name: Toast Position
+    #! $showIf: {ShowToasts: true}
+    $options:
+      - top: Top
+      - bottom: Bottom
+  - FlyoutOffsetX: 0
+    $name: Toast Horizontal Offset (DPI-scaled pixels)
+    #! $showIf: {ShowToasts: true}
+    $description: Move messages left or right. Positive values move right.
+  - FlyoutOffsetY: 0
+    $name: Toast Vertical Offset (DPI-scaled pixels)
+    #! $showIf: {ShowToasts: true}
+    $description: Move messages up or down. Positive values move down.
+  - CustomIcons:
+      - - Layout: master_stack
+          $name: Layout
+          $options:
+            - master_stack: Master + Stack (Vertical)
+            - master_stack_h: Master + Stack (Horizontal)
+            - columns: Columns
+            - rows: Rows
+            - dwindle: Dwindle
+            - bsp: BSP
+            - monocle: Monocle
+            - floating: Floating
+        - Path: ""
+          $name: Icon File (.ico)
+          #! $format: filePath
+    $name: Custom Tray Layout Icons
+    #! $showIf: {general.ShowTrayIcon: true}
+    $description: Choose a .ico file for each layout. Blank or invalid files use the built-in icon.
+  $name: Appearance
+
+- hotkeys:
+  - TilingModifier: alt
+    $name: Modifier
+    $description: Held with every shortcut below. Alt may conflict with app menus; choose another modifier if needed.
+    $options:
+      - alt: Alt
+      - ctrl: Ctrl
+      - alt+shift: Alt + Shift
+      - ctrl+alt: Ctrl + Alt
+      - ctrl+shift: Ctrl + Shift
+  - TileKey: "T"
+    $name: Tile Workspace
+    $description: Arrange windows on the current monitor. Examples include T, Space, or F5.
+  - TileToggles: false
+    $name: Tile Workspace Toggles (Manual Mode Only)
+    $description: Pressing it again puts the windows back where they were and dims the tray icon. The next press tiles them again.
+  - PauseKey: "U"
+    $name: Pause Tiling
+    $description: Press again to resume.
+  - LayoutKey: "L"
+    $name: Cycle Layout
+  - SwapMasterKey: "M"
+    $name: Set Master Window
+    $description: Make the focused window the main window. In BSP, swap it with the largest window.
+  - PromoteWindowKey: ","
+    $name: Promote Focused Window
+    $description: Move the focused window one place earlier. In BSP, rotate its split counter-clockwise.
+  - DemoteWindowKey: "."
+    $name: Demote Focused Window
+    $description: Move the focused window one place later. In BSP, rotate its split clockwise.
+  - ManagementModeToggleKey: "R"
+    $name: Toggle Window Management Mode
+  - FloatFocusedKey: "F"
+    $name: Float Focused Window
+  - CloseWindowKey: ""
+    $name: Close Focused Window
+    $description: Close the focused window. Examples include Q or W.
+  - WindowSize:
+    - GrowKey: "="
+      $name: Grow Focused Window
+      $description: Hold to repeat.
+    - ShrinkKey: "-"
+      $name: Shrink Focused Window
+      $description: Hold to repeat.
+    - ResetKey: "0"
+      $name: Reset Focused Window Size
+      $description: Return the focused window to its default size. Floating windows are also centered.
+    - StepPercent: 5
+      $name: Step Size (%)
+      #! $min: 1
+      #! $max: 50
+      $description: Size change per step, as a percentage of the work area.
+    $name: Window Size
+  - ArrowKeys:
+    - Enabled: false
+      $name: Arrow Key Shortcuts
+      $description: Focus, move and resize windows.
+    - FocusModifier: alt
+      $name: Switch Focus
+      #! $showIf: {Enabled: true}
+      $options:
+        - "off": "Off"
+        - alt: Alt
+        - ctrl: Ctrl
+        - alt+shift: Alt + Shift
+        - ctrl+alt: Ctrl + Alt
+        - ctrl+shift: Ctrl + Shift
+        - alt+win: Alt + Win
+        - alt+shift+win: Alt + Shift + Win
+        - ctrl+alt+shift: Ctrl + Alt + Shift
+    - MoveModifier: alt+shift
+      $name: Move
+      #! $showIf: {Enabled: true}
+      $description: Hold these keys and press an arrow to move the focused window. A tiled window swaps with the next window that way.
+      $options:
+        - "off": "Off"
+        - alt: Alt
+        - ctrl: Ctrl
+        - alt+shift: Alt + Shift
+        - ctrl+alt: Ctrl + Alt
+        - ctrl+shift: Ctrl + Shift
+        - alt+win: Alt + Win
+        - alt+shift+win: Alt + Shift + Win
+        - ctrl+alt+shift: Ctrl + Alt + Shift
+    - ResizeModifier: alt+shift+win
+      $name: Resize
+      #! $showIf: {Enabled: true}
+      $description: Hold these keys and press an arrow to resize the focused window. Right and Down make it bigger; Left and Up make it smaller.
+      $options:
+        - "off": "Off"
+        - alt: Alt
+        - ctrl: Ctrl
+        - alt+shift: Alt + Shift
+        - ctrl+alt: Ctrl + Alt
+        - ctrl+shift: Ctrl + Shift
+        - alt+win: Alt + Win
+        - alt+shift+win: Alt + Shift + Win
+        - ctrl+alt+shift: Ctrl + Alt + Shift
+    $name: Arrow Keys
+    $description: Moves and resizes use the Step Size under Window Size.
+  - DiagnosticDumpKey: ""
+    $name: Write Diagnostic Report
+    $description: Saved to the Output Directory.
+  $name: Hotkeys
+  $description: Blank disables a shortcut.
+
+- diagnostics:
+  - DiagnosticsOutputPath: ""
+    $name: Output Directory
+    #! $format: folderPath
+    $description: Folder for diagnostic reports. Blank uses Documents\MultiWMDiagnostics. Reports include window titles and app paths.
+  $name: Diagnostics
 
 - advanced:
   - ConformanceLeaseMs: 3000
