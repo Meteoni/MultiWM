@@ -2,7 +2,7 @@
 // @id              multiwm
 // @name            MultiWM
 // @description     Lightweight, low-cortisol window manager with true per-virtual-desktop layouts. 
-// @version         1.18.1
+// @version         1.18.3
 // @author          meteoni
 // @github          https://github.com/Meteoni
 // @license         MIT
@@ -60,6 +60,8 @@ In Manual mode, turn on **Tile Workspace Toggles** to make Alt+T a toggle: press
 MultiWM colors the focused window's border, and the borders of windows pinned to all desktops in a second color. Choose the colors, or turn this off, under Appearance > **Border Color**. With the companion installed, apps can't replace these colors.
 
 A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
+
+With **Overflow Action** set to **New desktop after current**, MultiWM creates virtual desktops. They stay after their windows close, and after MultiWM is removed. Close the ones you no longer need in Task View.
 
 ## Contributing
 MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)! Pull requests are welcome!
