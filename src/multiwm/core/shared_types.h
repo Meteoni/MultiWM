@@ -134,7 +134,6 @@ struct VirtualDesktopAbiProfile {
   int getDesktopsIndex = 7;
   int switchDesktopIndex = 9;
   int createDesktopIndex = 10;
-  int moveDesktopIndex = -1;
   int removeDesktopIndex = 11;
   int animatedSwitchIndex = -1;
   int animationWaitIndex = -1;
@@ -155,7 +154,7 @@ inline bool IsPinnedDesktopId(const GUID& desktopId) {
 bool IsWindowOnCurrentDesktopSafe(HWND hwnd, BOOL* onCurrent);
 bool RegisterVirtualDesktopNotifications();
 bool GetDesktopIdsInOrder(std::vector<GUID>* desktopIds);
-bool CreateDesktopAfter(const GUID& sourceDesktop, GUID* desktopId, int* desktopNumber);
+bool CreateOverflowDesktop(const GUID& sourceDesktop, GUID* desktopId, int* desktopNumber);
 bool IsDesktopEmptyExcept(const GUID& desktopId, HWND allowedWindow = nullptr);
 bool RemoveEmptyOverflowDesktop(const GUID& desktopId, const GUID& fallbackDesktop);
 // Moves `hwnd` from `sourceDesktop` to `desktopId`; true when it is seen there

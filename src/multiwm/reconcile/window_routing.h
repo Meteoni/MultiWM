@@ -783,7 +783,7 @@ static OverflowRequestResult TryCommitOverflowDestination(
     auto position = std::find_if(order.begin(), order.end(),
         [&](const GUID& id) { return IsEqualGUID(id, request.sourceDesktop); });
     if (position == order.end()) return {OverflowOutcome::NoDestination};
-    metadata.number = static_cast<int>(position - order.begin()) + 2;
+    metadata.number = static_cast<int>(order.size()) + 1;  // Windows adds it last.
     // A desktop created by this operation starts without a custom name.
     targetKey = {GUID_NULL, source.key.monitor};
     initial = resolveOverflowLayout(targetKey);
@@ -816,7 +816,7 @@ static OverflowRequestResult TryCommitOverflowDestination(
   };
   if (!canMoveIncoming()) return {OverflowOutcome::Retry};
   if (createDesktop) {
-    const bool created = Platform::VirtualDesktop::CreateDesktopAfter(
+    const bool created = Platform::VirtualDesktop::CreateOverflowDesktop(
         request.sourceDesktop, &createdDesktop, &desktopNumber);
     desktop = createdDesktop;
     targetKey.desktopId = desktop;

@@ -288,7 +288,6 @@ static bool SelectVirtualDesktopAbiProfile(
   if (build >= 22000) {
     profile.createDesktopIndex = profile.switchDesktopIndex + 1;
     if (build >= 26100) ++profile.createDesktopIndex;
-    profile.moveDesktopIndex = profile.createDesktopIndex + 1;
     profile.removeDesktopIndex = profile.createDesktopIndex + 2;
   }
 
@@ -327,7 +326,6 @@ static std::optional<VirtualDesktopAbiProfile> PreferredManagerProfile(
   profile.animatedSwitchIndex = build >= 26100 ? 22 : 21;
   profile.animationWaitIndex = profile.animatedSwitchIndex + 2;
   profile.createDesktopIndex = build >= 26100 ? 11 : 10;
-  profile.moveDesktopIndex = profile.createDesktopIndex + 1;
   profile.removeDesktopIndex = profile.createDesktopIndex + 2;
   return profile;
 }
@@ -913,15 +911,17 @@ static std::vector<GUID>::const_iterator FindDesktopInOrder(
       [&](const GUID& id) { return IsEqualGUID(id, desktopId); });
 }
 
-bool CreateDesktopAfter(const GUID& sourceDesktop, GUID* desktopId, int* desktopNumber) {
+// The new desktop stays last, where Windows adds it. Don't move it beside the
+// source: Explorer's MoveDesktop rebuilds the desktop list without the lock that
+// creating and removing one take, so a background index update can still be
+// reading the freed list, which crashes Explorer (twinui.pcshell.dll).
+bool CreateOverflowDesktop(const GUID& sourceDesktop, GUID* desktopId, int* desktopNumber) {
   if (!desktopId || !desktopNumber) return false;
   *desktopId = {};
   *desktopNumber = 0;
   std::vector<GUID> order;
-  if (!GetDesktopIdsInOrder(&order) || !IsCurrentDesktop(sourceDesktop)) return false;
-  auto source = FindDesktopInOrder(order, sourceDesktop);
-  if (source == order.end() ||
-      (g_vd.abi.moveDesktopIndex < 0 && source + 1 != order.end())) return false;
+  if (!GetDesktopIdsInOrder(&order) || !IsCurrentDesktop(sourceDesktop) ||
+      FindDesktopInOrder(order, sourceDesktop) == order.end()) return false;
   IUnknown* const manager = g_vd.managerInternal;
   HRESULT hr = E_FAIL;
   {
@@ -939,27 +939,12 @@ bool CreateDesktopAfter(const GUID& sourceDesktop, GUID* desktopId, int* desktop
   }
   if (!GetDesktopIdsInOrder(&order) || g_vd.managerInternal != manager ||
       !IsCurrentDesktop(sourceDesktop)) return false;
-  source = FindDesktopInOrder(order, sourceDesktop);
-  auto target = FindDesktopInOrder(order, *desktopId);
-  if (source == order.end() || target == order.end()) return false;
-  if (target != source + 1) {
-    if (g_vd.abi.moveDesktopIndex < 0 || !IsDesktopEmptyExcept(*desktopId) ||
-        g_vd.managerInternal != manager || !IsCurrentDesktop(sourceDesktop)) return false;
-    const int index = static_cast<int>(source - order.begin()) + (target < source ? 0 : 1);
-    const ComRef<IVirtualDesktop> created = FindLiveDesktop(*desktopId);
-    if (!created || g_vd.managerInternal != manager) return false;
-    hr = UsesHMonitorParameter()
-        ? GetVTableFunction<HRESULT(STDMETHODCALLTYPE*)(void*, IVirtualDesktop*, HMONITOR, int)>(manager, g_vd.abi.moveDesktopIndex)(manager, created.Get(), nullptr, index)
-        : GetVTableFunction<HRESULT(STDMETHODCALLTYPE*)(void*, IVirtualDesktop*, int)>(manager, g_vd.abi.moveDesktopIndex)(manager, created.Get(), index);
-  }
-  if (!GetDesktopIdsInOrder(&order) || g_vd.managerInternal != manager) return false;
-  source = FindDesktopInOrder(order, sourceDesktop);
-  target = FindDesktopInOrder(order, *desktopId);
-  const bool inserted = source != order.end() && target != order.end() && target == source + 1;
-  if (inserted) *desktopNumber = static_cast<int>(target - order.begin()) + 1;
-  Diagnostics::RecordEvent(L"overflow desktop creation target=%08X hr=%08X inserted=%d", desktopId->Data1, hr, inserted ? 1 : 0);
+  const auto target = FindDesktopInOrder(order, *desktopId);
+  const bool listed = target != order.end();
+  if (listed) *desktopNumber = static_cast<int>(target - order.begin()) + 1;
+  Diagnostics::RecordEvent(L"overflow desktop creation target=%08X hr=%08X number=%d", desktopId->Data1, hr, *desktopNumber);
   if (IsDeadVirtualDesktopProxy(hr)) RuntimeLifecycle::RequestMaintenance(true);
-  return inserted;
+  return listed;
 }
 
 // Only callers holding the GUID returned by their own creation may use this.

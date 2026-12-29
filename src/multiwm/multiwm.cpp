@@ -64,7 +64,7 @@ MultiWM colors the focused window's border, and the borders of windows pinned to
 
 A small tray indicator shows the active workspace layout, dimmed while MultiWM isn't tiling it (paused, or in Manual mode before Alt+T), and provides quick access to layouts and management mode.
 
-With **Overflow Action** set to **New desktop after current**, MultiWM creates virtual desktops. They stay after their windows close, and after MultiWM is removed. Close the ones you no longer need in Task View.
+With **Overflow Action** set to **New desktop**, MultiWM creates virtual desktops. They stay after their windows close, and after MultiWM is removed. Close the ones you no longer need in Task View.
 
 ## Contributing
 MultiWM has a dedicated [GitHub repository](https://github.com/Meteoni/MultiWM)! Pull requests are welcome!
@@ -203,7 +203,7 @@ If another program already uses one of these shortcuts, a toast names it.
       $description: What happens to a window over the limit or one that can't fit. New desktops stay after their windows close.
       $options:
         - float: Float window
-        - new_desktop: New desktop after current
+        - new_desktop: New desktop
     - TryOtherMonitors: false
       $name: Try Other Monitors First
     - MonitorLimits:

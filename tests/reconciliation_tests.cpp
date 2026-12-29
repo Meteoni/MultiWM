@@ -8103,6 +8103,55 @@ static void RunCommandDiscoveryTests() {
   CloseDesktop(desktop);
 }
 
+// Overflow's new desktop stays last, where the shell adds it: moving it beside
+// the source desktop can crash Explorer.
+static void RunOverflowDesktopCreationTests() {
+  using Platform::VirtualDesktop::IVirtualDesktop;
+  struct ShellManager final : Platform::VirtualDesktop::IVirtualDesktopManagerInternal, IObjectArray {
+    TestDesktop desktops[4];
+    UINT count = 3;
+    UINT current = 1;
+    unsigned otherCalls = 0;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT Other() { ++otherCalls; return E_NOTIMPL; }
+    virtual HRESULT STDMETHODCALLTYPE Slot3() { return Other(); }
+    virtual HRESULT STDMETHODCALLTYPE Slot4() { return Other(); }
+    virtual HRESULT STDMETHODCALLTYPE Slot5() { return Other(); }
+    virtual HRESULT STDMETHODCALLTYPE Current(IVirtualDesktop** result) { *result = &desktops[current]; return S_OK; }
+    virtual HRESULT STDMETHODCALLTYPE Desktops(IObjectArray** result) { *result = this; return S_OK; }
+    virtual HRESULT STDMETHODCALLTYPE Slot8() { return Other(); }
+    virtual HRESULT STDMETHODCALLTYPE Slot9() { return Other(); }
+    virtual HRESULT STDMETHODCALLTYPE Create(IVirtualDesktop** result) { *result = &desktops[count++]; return S_OK; }
+    virtual HRESULT STDMETHODCALLTYPE Slot11() { return Other(); }
+    virtual HRESULT STDMETHODCALLTYPE Slot12() { return Other(); }
+    HRESULT STDMETHODCALLTYPE GetCount(UINT* result) override { *result = count; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetAt(UINT index, REFIID, void** result) override {
+      *result = static_cast<IVirtualDesktop*>(&desktops[index]);
+      return S_OK;
+    }
+  };
+  CheckCounter check;
+  ShellManager manager;
+  for (UINT i = 0; i < ARRAYSIZE(manager.desktops); ++i) manager.desktops[i].id = GUID{0xC100 + i};
+  const auto savedAbi = std::exchange(g_vd.abi, {});
+  g_vd.initialized = true;
+  g_vd.managerInternal = static_cast<Platform::VirtualDesktop::IVirtualDesktopManagerInternal*>(&manager);
+
+  GUID created{};
+  int number = 0;
+  check(Platform::VirtualDesktop::CreateOverflowDesktop(manager.desktops[1].id, &created, &number),
+        "overflow from desktop 2 of 3 creates a desktop");
+  check(IsEqualGUID(created, manager.desktops[3].id) && number == 4, "the new desktop is reported as the last one");
+  check(manager.count == 4 && manager.otherCalls == 0, "one desktop is created, and none is moved");
+
+  g_vd.managerInternal = nullptr;
+  g_vd.initialized = false;
+  g_vd.abi = savedAbi;
+  std::printf("Passed %u overflow desktop creation checks.\n", check.passed);
+}
+
 // The probe reads both tracking limits from WM_GETMINMAXINFO in frame geometry.
 // A maximum is recorded only when the app lowered it below the system default.
 // Hidden, never-shown test windows: no window manager or mod reacts to them.
@@ -8511,6 +8560,7 @@ int main() {
   RunDiagnosticReportShapeTest();
   // After the report test: these record events the report lists.
   RunCommandDiscoveryTests();
+  RunOverflowDesktopCreationTests();
   RunFloatingLeaseTests();
   RunFloatingSizeCommandTests();
   RunArrowKeyCommandTests();
