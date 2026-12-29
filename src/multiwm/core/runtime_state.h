@@ -379,6 +379,11 @@ struct WindowSession {
   bool borderColored = false;  // Given a color by MultiWM.
   std::optional<std::chrono::steady_clock::time_point> borderRewriteDue;  // Its final rewrite.
 
+  // The monitors changed and MultiWM hasn't placed it since. Windows moves
+  // windows around then, so until MultiWM has placed it, or the user drags it,
+  // the monitor it is on doesn't change its workspace.
+  bool heldByDisplayChange = false;
+
   // MultiWM stopped managing it: if it comes back, it is discovered afresh, as
   // GlazeWM treats a managed-again window as new. `onTop` stays, so
   // ApplyKeepOnTop can still undo what MultiWM set.
@@ -397,8 +402,22 @@ struct WindowSession {
     kept.onTop = onTop;
     kept.leavingTop = leavingTop;
     kept.borderColored = borderColored;
+    kept.heldByDisplayChange = heldByDisplayChange;
     *this = std::move(kept);
   }
+};
+
+// A workspace whose monitor was disconnected, and where its windows went
+// (Reconcile::ApplyDisplayChange). Kept until that monitor is connected again.
+struct DisplayMove {
+  DesktopMonitorKey home;
+  DesktopMonitorKey host;
+  // The host had no windows, so the two workspaces traded places: `home` holds
+  // the host's own, empty one. Otherwise the windows joined the host's workspace.
+  bool whole = false;
+  // `home`'s workspace as it was, without the windows that were closed or moved
+  // elsewhere since (Reconcile::LeaveSavedArrangements).
+  Workspace saved;
 };
 
 namespace RuntimeLifecycle {
@@ -454,6 +473,14 @@ struct WmRuntime {
     bool retryAfterPlatformRecovery = false;  // Last pass was deferred until COM recovers.
     bool forceMonitorReconcile = false;       // Display topology changed.
   } lifecycle;
+
+  // The monitors the workspaces were last brought in line with, and the
+  // workspaces away from theirs (Reconcile::FollowDisplays). Outlives a settings
+  // reload, as the workspaces do.
+  struct Displays {
+    std::vector<Model::MonitorId> connected;
+    std::vector<DisplayMove> moves;  // Oldest first.
+  } displays;
 
   // The virtual desktop the model was last reconciled against.
   struct DesktopTracking {
@@ -567,8 +594,14 @@ struct WmRuntime {
   // MultiWM stopped managing `hwnd`, which still exists.
   void StoppedManaging(HWND hwnd) {
     if (const auto entry = windows.find(hwnd); entry != windows.end()) entry->second.ForgetRuleRuns();
+    EndDisplayHold(hwnd);
     ruleRuns.pendingEvents.erase(hwnd);
     std::erase(ruleRuns.masterOnRestore, hwnd);
+  }
+
+  // The monitor `hwnd` is on says again which workspace it belongs to.
+  void EndDisplayHold(HWND hwnd) {
+    if (const auto entry = windows.find(hwnd); entry != windows.end()) entry->second.heldByDisplayChange = false;
   }
 
   // A settings reload: every managed window runs its Discovered actions again.
@@ -605,8 +638,8 @@ struct WmRuntime {
   }
 
   // Ends one WM session: kills every actor timer and drops all queued and
-  // per-session work. Keeps the thread identity, COM state and management mode,
-  // which outlive a settings reload.
+  // per-session work. Keeps the thread identity, COM state, management mode and
+  // `displays`, which outlive a settings reload.
   void ResetSession() {
     for (UINT_PTR* timer : {&timers.lifecycle, &timers.discoveryRetry, &timers.overflow,
                             &timers.maintenance, &timers.conformance, &timers.titleChanges,

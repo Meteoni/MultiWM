@@ -654,6 +654,7 @@ enum class Scope {
   Move,       // The window is seen on `key`'s desktop and monitor.
   Forget,     // The window is destroyed.
   StaleSave,  // The window moves to `key`; then a copy loaded before that is saved where it was.
+  Displays,   // The connected monitors become those in the bits of `key`.
 };
 
 struct RepoOp {
@@ -669,6 +670,7 @@ std::string Describe(const RepoOp& step) {
     case Scope::Move: return "move " + w + " to " + KeyName(step.key);
     case Scope::Forget: return "destroy " + w;
     case Scope::StaleSave: return "move " + w + " to " + KeyName(step.key) + ", then save an old copy of where it was";
+    case Scope::Displays: return step.key == 3 ? "connect both monitors" : "leave only monitor " + std::to_string(step.key);
   }
   return "?";
 }
@@ -687,12 +689,32 @@ Workspace LoadAt(int key) {
   return ws;
 }
 
+// The monitors in the bits of `mask`: 1 for the first, 2 for the second.
+std::vector<Model::MonitorId> Monitors(int mask) {
+  std::vector<Model::MonitorId> monitors;
+  for (int m = 0; m < 2; ++m) {
+    if (mask & (1 << m)) monitors.push_back(KeyAt(m).monitor);
+  }
+  return monitors;
+}
+
+int ConnectedMask() {
+  int mask = 0;
+  for (const Model::MonitorId& monitor : g_wm.displays.connected) mask |= monitor == KeyAt(0).monitor ? 1 : 2;
+  return mask;
+}
+
+bool IsConnected(int key) { return ConnectedMask() & (1 << (key % 2)); }
+
 bool IsAdmission(Kind kind) {
   return kind == Kind::Admit || kind == Kind::AdmitAfter || kind == Kind::AdmitFloating ||
          kind == Kind::AdmitMinimized || kind == Kind::AdmitMaximized;
 }
 
 bool RepoApplicable(const RepoOp& step) {
+  if (step.scope == Scope::Displays) return step.key != ConnectedMask();
+  // Nothing happens on a monitor that isn't there.
+  if (step.scope != Scope::Forget && !IsConnected(step.key)) return false;
   const std::vector<int> owners = step.op.window >= 0 ? OwnerIndexes(WindowAt(step.op.window)) : std::vector<int>{};
   const bool foreign = std::ranges::find(owners, step.key) == owners.end();
   switch (step.scope) {
@@ -705,6 +727,7 @@ bool RepoApplicable(const RepoOp& step) {
     case Scope::Forget: return !owners.empty();
     case Scope::StaleSave:  // Pins never move.
       return owners.size() == 1 && foreign && !LoadAt(owners.front()).Find(WindowAt(step.op.window))->pinned;
+    case Scope::Displays: break;
   }
   return false;
 }
@@ -724,6 +747,7 @@ std::vector<RepoOp> EnumerateRepo(int windows) {
       offer({Scope::StaleSave, {Kind::Close, w}, k});
     }
   }
+  for (int mask = 1; mask <= 3; ++mask) offer({Scope::Displays, {Kind::Close}, mask});
   return steps;
 }
 
@@ -741,6 +765,42 @@ bool KeepsItself(const WindowRecord& a, const WindowRecord& b) {
                                a.floatingFrame->dpi == b.floatingFrame->dpi)) &&
          a.constraints.valid == b.constraints.valid && a.constraints.minWidth == b.constraints.minWidth &&
          a.constraints.minHeight == b.constraints.minHeight;
+}
+
+// The monitors change to `mask`, from the workspaces in `before`. Windows stay on
+// their desktop and move to a connected monitor. With both connected before, the
+// other monitor coming straight back undoes it all.
+void CheckDisplayChange(int mask, const Workspace (&before)[kKeys], int windows, Verdict& verdict) {
+  const bool wereBoth = ConnectedMask() == 3;
+  std::vector<std::vector<int>> owners;
+  for (int w = 0; w < windows; ++w) owners.push_back(OwnerIndexes(WindowAt(w)));
+  Reconcile::ApplyDisplayChange(Monitors(mask));
+  for (int w = 0; w < windows; ++w) {
+    const std::vector<int> now = OwnerIndexes(WindowAt(w));
+    verdict.Require(now.size() == owners[w].size(), "a display change neither loses nor invents windows");
+    if (now.empty() || owners[w].empty()) continue;
+    verdict.Require(now.front() / 2 == owners[w].front() / 2, "a display change leaves windows on their desktop");
+    verdict.Require(IsConnected(now.front()) || LoadAt(now.front()).Find(WindowAt(w))->pinned,
+                    "windows are on a connected monitor");
+  }
+  if (!wereBoth || !verdict.failure.empty()) return;
+
+  const WorkspaceRepository away = g_workspaces;
+  const auto displays = g_wm.displays;
+  Reconcile::ApplyDisplayChange(Monitors(3));
+  for (int k = 0; k < kKeys; ++k) {
+    const Workspace back = LoadAt(k);
+    verdict.Require(back.Layout() == before[k].Layout(), "a monitor's round trip keeps each layout");
+    verdict.Require(back.TiledWindows() == before[k].TiledWindows(), "a monitor's round trip keeps the window order");
+    verdict.Require(PlanAll(back) == PlanAll(before[k]), "a monitor's round trip moves no tile");
+    for (const auto& [hwnd, was] : before[k].Records()) {
+      const WindowRecord* is = back.Find(hwnd);
+      verdict.Require(is && KeepsItself(was, *is), "a monitor's round trip keeps each window as it was");
+    }
+  }
+  verdict.Require(g_wm.displays.moves.empty(), "nothing is away once every monitor is back");
+  g_workspaces = away;
+  g_wm.displays = displays;
 }
 
 // Applies `step` and checks it. False when it doesn't apply.
@@ -802,6 +862,10 @@ bool ApplyRepo(const RepoOp& step, int windows, Verdict& verdict) {
       touched = {source, step.key};
       break;
     }
+    case Scope::Displays:
+      CheckDisplayChange(step.key, before, windows, verdict);
+      for (int k = 0; k < kKeys; ++k) CheckState(LoadAt(k), verdict);
+      return true;
   }
 
   // The rest of the graph.
@@ -839,6 +903,7 @@ void ResetRepository(int run) {
   g_settings = SettingsState{};
   g_settings.automaticNewWindowPosition =
       run % 2 ? AutomaticNewWindowPosition::AfterFocused : AutomaticNewWindowPosition::LastSlot;
+  g_wm.displays = {.connected = Monitors(3)};
   for (int k = 0; k < kKeys; ++k) {
     Workspace ws;
     ws.SetLayout(kLayouts[(run + k * 3) % std::size(kLayouts)]);
@@ -906,11 +971,256 @@ void RunRepositoryChecks(int windows, int runs, int length) {
               windows, kKeys, seconds);
 }
 
+// --- Display changes ---------------------------------------------------------
+// What users see when a monitor is replaced, unplugged and plugged back in, on
+// one desktop (Reconcile::ApplyDisplayChange). Monitor IDs only, no hardware.
+
+DesktopMonitorKey On(const wchar_t* monitor) { return {GUID{0x7A7F68BB}, {monitor}}; }
+
+void Connect(std::initializer_list<const wchar_t*> monitors) {
+  std::vector<Model::MonitorId> connected;
+  for (const wchar_t* monitor : monitors) connected.push_back({monitor});
+  Reconcile::ApplyDisplayChange(connected);
+}
+
+void StartConnected(std::initializer_list<const wchar_t*> monitors) {
+  g_workspaces = WorkspaceRepository{};
+  g_wm.displays = {};
+  g_wm.windows.clear();
+  for (const wchar_t* monitor : monitors) g_wm.displays.connected.push_back({monitor});
+}
+
+Workspace Load(const wchar_t* monitor) {
+  Workspace workspace;
+  g_workspaces.Load(On(monitor), &workspace);
+  return workspace;
+}
+
+// A BSP workspace of windows `first`, `first + 1` and `first + 2`: the first
+// above the second, and the third on the right, narrower than half.
+Workspace ThreeTiles(int first) {
+  Workspace workspace;
+  workspace.SetLayout(TileLayout::Bsp);
+  workspace.AdmitTiled(NewRecord(first));
+  workspace.AdmitTiled(NewRecord(first + 2));
+  workspace.AdmitTiled(NewRecord(first + 1), WindowAt(first));
+  workspace.StepTiledSize(kAreas[0], kGap, workspace.TiledIndex(WindowAt(first + 2)), false, 10);
+  return workspace;
+}
+
+void RunDisplayChangeChecks() {
+  int checks = 0;
+  auto check = [&](bool passed, const char* message) {
+    if (!passed) Fail(message, "  display change scenario\n");
+    ++checks;
+  };
+  g_settings = SettingsState{};
+  const Workspace tiles = ThreeTiles(0);
+  const std::vector<HWND> order = tiles.TiledWindows();
+  auto sameTiles = [](const Workspace& a, const Workspace& b) {
+    return a.Layout() == b.Layout() && a.TiledWindows() == b.TiledWindows() && PlanAll(a) == PlanAll(b);
+  };
+  check(order == std::vector{WindowAt(0), WindowAt(1), WindowAt(2)}, "seed three BSP tiles");
+
+  // One monitor replaced by another and back, as when a laptop's screen gives way
+  // to an external one.
+  StartConnected({L"A"});
+  g_workspaces.Save(On(L"A"), tiles);
+  Connect({L"B"});
+  check(sameTiles(Load(L"B"), tiles), "a replacement monitor takes over the tiles, splits included");
+  check(Load(L"A").RecordCount() == 0, "nothing stays behind on the monitor that is gone");
+  Connect({L"A"});
+  check(sameTiles(Load(L"A"), tiles), "the tiles are the same once the first monitor is back");
+
+  StartConnected({L"A"});
+  Workspace floating;
+  floating.SetLayout(TileLayout::Floating);
+  floating.AdmitTiled(NewRecord(0));
+  g_workspaces.Save(On(L"A"), floating);
+  Workspace ownOfB;
+  ownOfB.SetLayout(TileLayout::Columns);
+  g_workspaces.Save(On(L"B"), ownOfB);
+  Connect({L"B"});
+  check(Load(L"B").Layout() == TileLayout::Floating && !Load(L"B").Find(WindowAt(0))->pendingFloatingPlacement,
+        "a Floating workspace stays Floating, its windows where they are");
+  Connect({L"A", L"B"});
+  check(Load(L"A").Layout() == TileLayout::Floating && Load(L"A").HasRecord(WindowAt(0)) &&
+            Load(L"B").Layout() == TileLayout::Columns && Load(L"B").RecordCount() == 0,
+        "back home, each monitor has its own layout again");
+
+  // What the user changes meanwhile stays changed.
+  StartConnected({L"A", L"B"});
+  g_workspaces.Save(On(L"A"), tiles);
+  Connect({L"B"});
+  Workspace changed = Load(L"B");
+  changed.SwapTiled(WindowAt(0), WindowAt(2));
+  g_workspaces.Save(On(L"B"), changed);
+  Connect({L"A", L"B"});
+  check(sameTiles(Load(L"A"), changed), "a swap made on the other monitor is kept");
+
+  // Windows minimizes the windows of a monitor it loses, and restores them later.
+  StartConnected({L"A", L"B"});
+  g_workspaces.Save(On(L"A"), tiles);
+  Connect({L"B"});
+  Workspace minimized = Load(L"B");
+  for (HWND hwnd : order) minimized.Suspend(hwnd, SuspensionReason::Minimized);
+  g_workspaces.Save(On(L"B"), minimized);
+  Connect({L"A", L"B"});
+  check(sameTiles(Load(L"A"), tiles), "tiles minimized with their monitor return to their places");
+
+  // Both monitors have windows.
+  const Workspace others = ThreeTiles(3);
+  for (const bool afterFocused : {false, true}) {
+    g_settings.automaticNewWindowPosition =
+        afterFocused ? AutomaticNewWindowPosition::AfterFocused : AutomaticNewWindowPosition::LastSlot;
+    StartConnected({L"B", L"A"});
+    g_workspaces.Save(On(L"A"), tiles);
+    Workspace columns;
+    columns.SetLayout(TileLayout::Columns);
+    columns.AdmitTiled(NewRecord(3));
+    columns.AdmitTiled(NewRecord(4));
+    columns.RememberFocusedWindow(WindowAt(3));
+    g_workspaces.Save(On(L"B"), columns);
+    Connect({L"B"});
+    std::vector<HWND> expected{WindowAt(3), WindowAt(4)};
+    expected.insert(afterFocused ? expected.begin() + 1 : expected.end(), order.begin(), order.end());
+    check(Load(L"B").TiledWindows() == expected, "windows join another monitor's in their order, where new ones go");
+  }
+  g_settings = SettingsState{};
+  StartConnected({L"B", L"A"});
+  g_workspaces.Save(On(L"A"), tiles);
+  g_workspaces.Save(On(L"B"), others);
+  Connect({L"B"});
+  check(Load(L"B").ActiveCount() == 6, "both workspaces' windows are tiled together");
+  Workspace joinedB = Load(L"B");
+  joinedB.Float(WindowAt(1));  // As when it no longer fits.
+  g_workspaces.Save(On(L"B"), joinedB);
+  Connect({L"B", L"A"});
+  check(sameTiles(Load(L"A"), tiles) && sameTiles(Load(L"B"), others),
+        "each monitor has its own tiles again, a window floated for lack of room included");
+
+  // A window closed, and one the user moved away, don't come back.
+  Connect({L"B"});
+  Reconcile::ForgetWindow(WindowAt(0));
+  DesktopMonitorKey elsewhere = On(L"B");
+  elsewhere.desktopId.Data1 = 0xFCF9659D;
+  Reconcile::MigrateManagedWindow(WindowAt(1), elsewhere);
+  Connect({L"B", L"A"});
+  check(Load(L"A").TiledWindows() == std::vector{WindowAt(2)} && g_workspaces.OwnerOf(WindowAt(1)) == elsewhere &&
+            !g_workspaces.IsTracked(WindowAt(0)),
+        "a returning monitor takes back neither closed windows nor ones the user moved");
+
+  // Nor does it take one dragged to a third monitor.
+  StartConnected({L"B", L"A", L"C"});
+  g_workspaces.Save(On(L"A"), tiles);
+  g_workspaces.Save(On(L"B"), others);
+  Connect({L"B", L"C"});
+  Reconcile::MigrateManagedWindow(WindowAt(1), On(L"C"));
+  Connect({L"B", L"A", L"C"});
+  check(g_workspaces.OwnerOf(WindowAt(1)) == On(L"C") && Load(L"A").ActiveCount() == 2,
+        "a window the user moved to another monitor stays there");
+
+  // Monitors failing one after the other, back in either order. The first one's
+  // windows join the second's, and leave with them.
+  for (const bool firstBackFirst : {true, false}) {
+    StartConnected({L"B", L"A", L"C"});
+    g_workspaces.Save(On(L"A"), tiles);
+    g_workspaces.Save(On(L"B"), others);
+    Workspace onC;
+    onC.AdmitTiled(NewRecord(6));
+    g_workspaces.Save(On(L"C"), onC);
+    Connect({L"B", L"C"});
+    check(Load(L"B").ActiveCount() == 6, "the first monitor's windows join the second's");
+    Connect({L"C"});
+    check(Load(L"C").ActiveCount() == 7, "every window is on the last monitor");
+    if (firstBackFirst) Connect({L"C", L"A"});
+    else Connect({L"C", L"B"});
+    Connect({L"C", L"A", L"B"});
+    check(sameTiles(Load(L"A"), tiles) && sameTiles(Load(L"B"), others) && Load(L"C").ActiveCount() == 1,
+          "every monitor gets its own windows back");
+  }
+  StartConnected({L"A"});
+  g_workspaces.Save(On(L"A"), tiles);
+  Connect({L"B"});
+  Connect({L"C"});
+  check(sameTiles(Load(L"C"), tiles) && Load(L"B").RecordCount() == 0, "tiles follow from replacement to replacement");
+  Connect({L"C", L"A"});
+  check(sameTiles(Load(L"A"), tiles) && Load(L"C").RecordCount() == 0, "and return to the monitor they came from");
+
+  // A monitor plugged into another port has another ID, but the same model in it.
+  const wchar_t* const dell = L"IFACE:\\\\?\\DISPLAY#DEL40A3#4&1&0&UID1#{E6F0}";
+  const wchar_t* const dellMoved = L"IFACE:\\\\?\\DISPLAY#DEL40A3#4&1&0&UID2#{E6F0}";
+  const wchar_t* const dellThird = L"IFACE:\\\\?\\DISPLAY#DEL40A3#4&1&0&UID3#{E6F0}";
+  const wchar_t* const lenovo = L"IFACE:\\\\?\\DISPLAY#LEN8AD7#4&1&0&UID3#{E6F0}";
+  const wchar_t* const lenovoMoved = L"IFACE:\\\\?\\DISPLAY#LEN8AD7#4&1&0&UID1#{E6F0}";
+  for (const bool hostHasWindows : {false, true}) {
+    StartConnected({L"B", dell});
+    g_workspaces.Save(On(dell), tiles);
+    if (hostHasWindows) g_workspaces.Save(On(L"B"), others);
+    DesktopMonitorKey unused = On(dell);  // A desktop with a layout and no windows.
+    unused.desktopId.Data1 = 0xFCF9659D;
+    g_workspaces.Save(unused, ownOfB);
+    Connect({L"B"});
+    Connect({L"B", lenovo});
+    check(Load(L"B").ActiveCount() == (hostHasWindows ? 6u : 3u), "another model takes nothing back");
+    Connect({L"B", lenovo, dellMoved});
+    check(sameTiles(Load(dellMoved), tiles) && Load(L"B").RecordCount() == (hostHasWindows ? 3u : 0u) &&
+              g_wm.displays.moves.empty(),
+          "a monitor back on another port gets its tiles back");
+    unused.monitor.deviceId = dellMoved;
+    check(g_workspaces.LayoutOf(unused) == TileLayout::Columns, "and its layouts on the other desktops");
+    Connect({L"B"});
+    Connect({L"B", dell});
+    check(sameTiles(Load(dell), tiles), "and again on its first port");
+  }
+  StartConnected({dell, lenovo});
+  g_workspaces.Save(On(dell), tiles);
+  g_workspaces.Save(On(lenovo), others);
+  Connect({lenovoMoved, dellMoved});
+  check(sameTiles(Load(dellMoved), tiles) && sameTiles(Load(lenovoMoved), others),
+        "two monitors that swap ports keep their own tiles");
+
+  StartConnected({dell, L"A"});
+  g_workspaces.Save(On(dell), tiles);
+  g_workspaces.Save(On(L"A"), others);
+  Connect({L"C", dellMoved});
+  check(sameTiles(Load(dellMoved), tiles) && sameTiles(Load(L"C"), others),
+        "a monitor on another port doesn't stand in for one replaced at the same time");
+  // The host of another monitor's windows changes port: they stay on it.
+  StartConnected({L"A", dell});
+  g_workspaces.Save(On(L"A"), tiles);
+  Connect({dell});
+  Connect({dellMoved});
+  check(sameTiles(Load(dellMoved), tiles), "tiles stay with their stand-in as it changes port");
+  Connect({dellMoved, L"A"});
+  check(sameTiles(Load(L"A"), tiles) && Load(dellMoved).RecordCount() == 0, "and return from it");
+
+  // Two of one model: the one still connected isn't the one that is back, but of
+  // two that are away, either could be.
+  StartConnected({dell, dellMoved});
+  g_workspaces.Save(On(dell), others);
+  g_workspaces.Save(On(dellMoved), tiles);
+  Connect({dell});
+  Connect({dell, dellThird});
+  check(sameTiles(Load(dellThird), tiles) && sameTiles(Load(dell), others), "the only one of its model away is the one back");
+  StartConnected({L"B", dell, dellMoved});
+  g_workspaces.Save(On(dell), others);
+  g_workspaces.Save(On(dellMoved), tiles);
+  Connect({L"B"});
+  Connect({L"B", dellThird});
+  check(Load(dellThird).RecordCount() == 0 && Load(L"B").ActiveCount() == 6, "nothing is guessed between two of one model");
+  Connect({L"B", dell, dellMoved});
+  check(sameTiles(Load(dell), others) && sameTiles(Load(dellMoved), tiles), "and each still gets its own back on its port");
+  StartConnected({});
+  std::printf("Passed %d display change checks.\n", checks);
+}
+
 }  // namespace
 
 int main() {
   const char* deepSetting = std::getenv("MULTIWM_DEEP_CHECKS");
   const bool deep = deepSetting && std::strcmp(deepSetting, "1") == 0;
+  RunDisplayChangeChecks();
   RunExhaustiveChecks(3, deep ? 5 : 4);
   RunRandomChecks(4, deep ? 30000 : 2000, deep ? 150 : 80);
   RunRepositoryChecks(4, deep ? 5000 : 400, deep ? 150 : 80);

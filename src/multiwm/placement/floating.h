@@ -31,7 +31,8 @@ struct FloatingTarget {
 // floating lease, as a tile is placed (PlaceUnderLease). The one place that
 // settles whether the window still waits for a placement:
 //  - placed, or adjusted by the app: it waits no more, and the frame it ends up
-//    with is remembered, captured at `dpi`;
+//    with is remembered, captured at `dpi`. A window placed because the monitors
+//    changed keeps the frame it had, to return to when its monitor is back;
 //  - not answered or refused: it waits for `owed`, which the lease retries;
 //  - refused with no lease (leases off, or a retry after it ended), or MultiWM
 //    may not move it: it waits no more. Nothing else would give up a refusal,
@@ -65,8 +66,10 @@ static PlacementResult PlaceFloatingWindow(
     case PlacementResult::Success:
     case PlacementResult::AdjustedByWindow:
       workspace.ClearPendingFloatingPlacement(hwnd);
-      workspace.RememberFloatingGeometry(
-          hwnd, IsRectEmpty(&observation.observed) ? target.frame : observation.observed, dpi);
+      if (!g_wm.Window(hwnd).heldByDisplayChange || !workspace.Find(hwnd)->floatingFrame) {
+        workspace.RememberFloatingGeometry(
+            hwnd, IsRectEmpty(&observation.observed) ? target.frame : observation.observed, dpi);
+      }
       ++Diagnostics::g_runtime.counters.floatingGeometryRepairs;
       break;
     case PlacementResult::AccessDenied:

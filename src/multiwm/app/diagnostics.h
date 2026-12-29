@@ -961,6 +961,11 @@ static void DumpPlatformHealth(ReportBuilder& report) {
                   id.deviceId.c_str());
     }
   }
+  for (const DisplayMove& move : g_wm.displays.moves) {
+    report.Line(L"  Away from its monitor: desktop=%08X whole=%d windows=%zu monitorId: %ls now on: %ls",
+                move.home.desktopId.Data1, move.whole ? 1 : 0, move.saved.RecordCount(),
+                move.home.monitor.deviceId.c_str(), move.host.monitor.deviceId.c_str());
+  }
   report.Line(
       L"Virtual desktop API: initialized=%d abiResolved=%d Explorer=%lu.%lu usesHMonitor=%d",
       g_vd.initialized ? 1 : 0, g_vd.abiResolved ? 1 : 0,

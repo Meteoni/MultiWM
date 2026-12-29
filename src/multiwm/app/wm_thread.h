@@ -232,6 +232,9 @@ static void ToggleWindowManagementMode() {
 static void HandleMoveSizeEndMessage(HWND hwnd) {
   DragPreview::End(hwnd);
   ++Diagnostics::g_runtime.counters.moveSizeEndMessages;
+  // The user's drag says where the window belongs, also as the monitors change.
+  Reconcile::FollowDisplays();
+  g_wm.EndDisplayHold(hwnd);
   // Check desktop ownership before repairing the monitor so a pin stays in
   // its original workspace even if its view-change notification hasn't settled.
   Reconcile::ReconcileKnownWindows(

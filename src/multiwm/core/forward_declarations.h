@@ -50,6 +50,11 @@ static void FollowInitiallyPlacedWindow();
 static void ProcessWindowOverflow();
 // Defined in reconcile/reconcile.h.
 static void EnumerateCurrentMonitors(std::vector<HMONITOR>& monitors);
+// Defined in reconcile/display_change.h.
+static bool FollowDisplays();
+static void LeaveSavedArrangements(HWND hwnd);
+static void ReturnStrayFloatingWindows(const GUID& desktop);
+static void ReleaseHeldWindows(const GUID& desktop);
 }  // namespace Reconcile
 
 namespace Commands {

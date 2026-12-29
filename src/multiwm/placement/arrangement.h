@@ -337,7 +337,9 @@ static bool FloatAutomaticOverflowWindow(
   const DWORD processId = record->pid;
   const bool monitorFixed = record->automaticOverflowMonitorFixed;
   const uint64_t generation = record->tilingGeneration;
-  const bool route = AutomaticOverflowRoutes();
+  // A window that lost its place because its monitor went floats where it is,
+  // rather than on another desktop, so it can return with the monitor.
+  const bool route = AutomaticOverflowRoutes() && !g_wm.Window(hwnd).heldByDisplayChange;
   const bool announce = LayoutPolicyOf(workspace.Layout()).announcesSpaceFloats && reason != SpaceFloatReason::CountLimit;
   if (!(route ? workspace.Float(hwnd) : FloatWindowAfterFailure(workspace, hwnd))) return false;
   if (route) {

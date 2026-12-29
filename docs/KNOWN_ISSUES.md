@@ -25,6 +25,24 @@ A possible refinement: take a move as Windows' own keyboard move when the Win ke
 is held as it arrives. That is a heuristic: events are handled a moment after
 the move, when the key may already be up, and it covers no other tool.
 
+## What a monitor change can still mix up
+
+MultiWM moves whole workspaces when a monitor is lost or connected
+(reconcile/display_change.h), but Windows documents no order for what it does
+meanwhile, and names monitors by their connection:
+
+- Windows minimizes a lost monitor's windows (a Display setting, on by default). If
+  it does so before the monitor leaves the list MultiWM reads, or restores them only
+  after MultiWM has arranged the returned monitor, BSP places them again one by one.
+- With several monitors left, a floating window or, once its hold ended, a tiled one
+  that Windows moves late can end up in another monitor's workspace.
+- Floating windows keep the position Windows gives them, unless that is on another
+  monitor than their workspace's.
+- A monitor plugged into another port gets another ID, and is known by its model. It
+  counts as new when two missing monitors share that model, when it had no windows as
+  it went, or when Windows gives no model. Settings that name a MonitorId always need
+  the exact one.
+
 ## A window that gets its resize border late can jump once
 
 The companion guards a resizable window as it is first shown, whoever shows it. One

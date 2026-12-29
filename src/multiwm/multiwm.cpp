@@ -728,6 +728,7 @@ If another program already uses one of these shortcuts, a toast names it.
 // Turning observed OS state into model changes, and user commands.
 #include "reconcile/window_rule_commands.h"
 #include "reconcile/reconcile.h"
+#include "reconcile/display_change.h"
 #include "reconcile/window_routing.h"
 #include "commands/commands.h"
 

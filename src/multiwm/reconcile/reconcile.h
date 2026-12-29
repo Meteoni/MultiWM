@@ -144,6 +144,8 @@ static bool ReconcileTrackedSnapshotOwnership(
     // A pin that just got a real desktop is still owned until the desktop pass.
     const WindowRecord* record = g_workspaces.RecordOf(hwnd);
     if (!record || record->pinned) continue;
+    // Moved here by Windows as the monitors changed (reconcile/display_change.h).
+    if (g_wm.Window(hwnd).heldByDisplayChange && IsEqualGUID(g_workspaces.OwnerOf(hwnd)->desktopId, windowDesktop)) continue;
     if (RuntimeLifecycle::IsManualMode() &&
         !IsEqualGUID(g_workspaces.OwnerOf(hwnd)->desktopId, windowDesktop)) {
       ForgetWindow(hwnd);
@@ -341,6 +343,7 @@ static bool AdoptSnapshotGeometryIfEligible(
 // known order and inactive records, then saves and arranges. Everything else
 // finds windows through DiscoverWorkspaceWindows.
 static bool AdoptMonitorWindows(HMONITOR monitor) {
+  FollowDisplays();
   DesktopMonitorKey key{};
   if (!Platform::Monitors::GetCurrentWorkspaceKey(monitor, &key)) return false;
   Platform::Monitors::WorkspaceMetrics metrics;
@@ -462,6 +465,7 @@ static bool MigrateManagedWindow(HWND hwnd, const DesktopMonitorKey& targetKey) 
 
   g_workspaces.Save(sourceKey, source);
   g_workspaces.Save(targetKey, target);
+  LeaveSavedArrangements(hwnd);
   Placement::MarkArrangeDue(sourceKey);
   Placement::MarkArrangeDue(targetKey);
   ++Diagnostics::g_runtime.counters.workspaceMigrations;
@@ -476,6 +480,7 @@ static bool MigrateManagedWindow(HWND hwnd, const DesktopMonitorKey& targetKey) 
 static void ForgetWindow(HWND hwnd) {
   const auto owner = g_workspaces.UpdateOwner(hwnd, [&](Workspace& workspace) { return workspace.Forget(hwnd); });
   if (owner) Placement::MarkArrangeDue(*owner);
+  LeaveSavedArrangements(hwnd);
   Gestures::ClearMoveSizeSamples(hwnd);
   // At once, not at the next discovery sweep: the same pass may admit it again.
   g_wm.StoppedManaging(hwnd);
@@ -483,7 +488,8 @@ static void ForgetWindow(HWND hwnd) {
 
 // Brings the workspace that owns `hwnd` in line with the desktop and monitor
 // the window is on, as far as `scope` asks: marks or unmarks a pin, moves the
-// window, or in Manual mode forgets it when it changed desktop.
+// window, or in Manual mode forgets it when it changed desktop. A window held
+// since a display change keeps its monitor (WindowSession::heldByDisplayChange).
 static void ReconcileWindowOwnership(HWND hwnd, ReconcileScope scope) {
   if (!HasReconcileScope(scope, ReconcileScope::Desktop | ReconcileScope::Monitor)) return;
 
@@ -506,7 +512,7 @@ static void ReconcileWindowOwnership(HWND hwnd, ReconcileScope scope) {
     observedKey.desktopId = desktopId;
   }
 
-  if (HasReconcileScope(scope, ReconcileScope::Monitor)) {
+  if (HasReconcileScope(scope, ReconcileScope::Monitor) && !g_wm.Window(hwnd).heldByDisplayChange) {
     HMONITOR monitor = Platform::Windows::GetWindowPhysicalMonitor(hwnd);
     Model::MonitorId monitorId;
     if (monitor && Model::MonitorId::FromHMonitor(monitor, &monitorId)) observedKey.monitor = std::move(monitorId);
@@ -565,8 +571,10 @@ static void ReconcileWindowParticipation(HWND hwnd) {
   // In Manual mode, minimizing is an explicit departure from the managed group.
   // Forget the logical member entirely; restoring the HWND won't re-admit it
   // because Manual discovery remains closed. Maximization is intentionally
-  // different: suspend it so restore returns to the exact saved slot/weight.
-  if (RuntimeLifecycle::IsManualMode() && physicalReason == SuspensionReason::Minimized) {
+  // different: suspend it so restore returns to the exact saved slot/weight. So
+  // is a window Windows minimized as its monitor went.
+  if (RuntimeLifecycle::IsManualMode() && physicalReason == SuspensionReason::Minimized &&
+      !g_wm.Window(hwnd).heldByDisplayChange) {
     ForgetWindow(hwnd);
     return;
   }
@@ -851,6 +859,7 @@ static WorkspaceDiscovery DiscoverWorkspaceWindows(
 // `rememberArrivalFrames`: see DiscoverWorkspaceWindows.
 static void DiscoverCurrentWorkspaceOnMonitor(HMONITOR monitor, bool rememberArrivalFrames = false) {
   if (!monitor) return;
+  FollowDisplays();
 
   GUID currentDesktop{};
   if (!Platform::VirtualDesktop::InitializeVirtualDesktopAPI() || !Platform::VirtualDesktop::GetCurrentDesktopId(&currentDesktop)) {
@@ -884,6 +893,7 @@ static void EnumerateCurrentMonitors(std::vector<HMONITOR>& monitors) {
 static void HandleVirtualDesktopChanged() {
   InterlockedExchange(&g_vd.changeQueued, 0);
   ++Diagnostics::g_runtime.counters.virtualDesktopChangesProcessed;
+  FollowDisplays();
 
   GUID currentDesktop{};
   if (!Platform::VirtualDesktop::InitializeVirtualDesktopAPI() || !Platform::VirtualDesktop::GetCurrentDesktopId(&currentDesktop)) {
@@ -1181,6 +1191,7 @@ static void ReconcileSettledKnownWindows(const std::vector<HWND>& dirtyWindows, 
 // work; nothing it already committed is lost. WM thread only.
 static void ReconcileDeferredLifecycle() {
   ++Diagnostics::g_runtime.counters.lifecycleReconciles;
+  FollowDisplays();  // This is the pass it schedules.
   RuntimeLifecycle::CancelActorTimer(g_wm.timers.lifecycle);
 
   std::vector<HWND> dirtyWindows;
@@ -1233,12 +1244,14 @@ static void ReconcileDeferredLifecycle() {
   // A now-active window's queued rule can change its first restored frame.
   RunPendingRuleEvents();
   if (!snapshotStillCurrent()) return;
+  ReturnStrayFloatingWindows(currentDesktop);
   DiscoverAndArrangeMonitors(currentDesktop, monitors, snapshots, suspendedSnapshots);
   ScheduleDiscoveryRetries(dirtyWindows);
 
   // 5. Discovery/placement can itself take time. Do not consume pending work for
   // a pass overtaken by another switch.
   if (!snapshotStillCurrent()) return;
+  ReleaseHeldWindows(currentDesktop);
   g_wm.lifecycle.rearrangeDesktop = false;
   g_wm.lifecycle.retryAfterPlatformRecovery = false;
   if (g_wm.desktop.pendingSwitchToasts) {
@@ -1255,8 +1268,14 @@ static void ReconcileDeferredLifecycle() {
   // retargets that single shell icon to another monitor.
   TrayUi::RefreshDisplayedMonitor();
 }
+// While the monitors are changing, `hwnd`'s state is Windows' doing: the settled
+// pass sees to it, with every other window's.
 static void ReconcileManagedWindowStateNow(
     HWND hwnd, ReconcileScope scope = ReconcileScope::Participation) {
+  if (FollowDisplays()) {
+    ScheduleLifecycleReconcile(hwnd);
+    return;
+  }
   ReconcileKnownWindows(scope, hwnd);
   if (g_wm.ruleRuns.pendingEvents.contains(hwnd)) {
     const auto owner = g_workspaces.OwnerOf(hwnd);
@@ -1402,7 +1421,9 @@ static void ProcessWindowLifecycleEvent(DWORD event, HWND hwnd) {
       break;
 
     case EVENT_SYSTEM_MINIMIZESTART:
-      if (RuntimeLifecycle::IsManualMode()) {
+      // Windows minimizes the windows of a monitor it loses: that isn't the user's.
+      if (RuntimeLifecycle::IsManualMode()) FollowDisplays();
+      if (RuntimeLifecycle::IsManualMode() && !g_wm.Window(hwnd).heldByDisplayChange) {
         // Minimize is an explicit exit from an inert Manual group. Act on
         // the event itself so a very fast minimize/restore cannot outrun the
         // settled IsIconic() check and accidentally retain membership.
@@ -1423,6 +1444,11 @@ static void ProcessWindowLifecycleEvent(DWORD event, HWND hwnd) {
       // A native drag remains authoritative until MOVESIZEEND reconciles monitor
       // ownership for this HWND. Never probe or migrate underneath the user.
       if (Gestures::IsMoveSizeGestureInProgress(hwnd)) break;
+      // Nor on the word of a window Windows moves as the monitors change.
+      if (Platform::WindowEvents::HasTrackedMonitorOwnershipMismatch(hwnd) && FollowDisplays()) {
+        ScheduleLifecycleReconcile(hwnd);
+        break;
+      }
       if ((!Platform::WindowEvents::HasTrackedMonitorOwnershipMismatch(hwnd) ||
            Placement::HasActiveConformanceLease(hwnd)) &&
           Placement::HandleTiledWindowLocationChange(hwnd)) {

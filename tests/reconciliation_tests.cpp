@@ -5913,6 +5913,132 @@ static void RunDueArrangementTests() {
   std::printf("Passed %u due arrangement checks.\n", check.passed);
 }
 
+// The first window event after the monitors changed, whichever it is, moves the
+// workspaces and reassigns no window; until MultiWM places a window or the user
+// drags it, the monitor it is on doesn't count (reconcile/display_change.h). The
+// lost monitor is a made-up one: the workspace on it moves to this one. One
+// invisible test window, in Manual mode, with other windows reported on another
+// desktop, so the settled passes touch nothing else.
+static void RunDisplayChangeTests() {
+  CheckCounter check;
+  FloatingWindowFixture f(check);
+  const HWND hwnd = f.hwnd;
+  const auto savedDisplays = g_wm.displays;
+  f.SetWindowDesktop(GUID{0xE15E});
+  f.SetWindowDesktop(f.key.desktopId, hwnd);
+  DesktopMonitorKey lost = f.key;
+  lost.monitor.deviceId = L"IFACE:LOST";
+  // `hwnd` is alone on the lost monitor, which MultiWM still believes connected.
+  auto loseMonitor = [&](TileLayout layout) {
+    Reconcile::ForgetWindow(hwnd);
+    f.Seed(layout);
+    const Workspace workspace = f.Load();
+    g_workspaces.Save(f.key, Workspace{});
+    g_workspaces.Save(lost, workspace);
+    g_wm.displays = {.connected = {lost.monitor}};
+    g_wm.lifecycle.arrangeDue.clear();
+    FloatingWindowFixture::ClearLeases();
+  };
+  auto held = [&] { return g_wm.Window(hwnd).heldByDisplayChange; };
+  auto stateHere = [&] {
+    const WindowRecord* record = g_workspaces.OwnerOf(hwnd) == f.key ? g_workspaces.RecordOf(hwnd) : nullptr;
+    return record ? std::optional(record->state) : std::nullopt;
+  };
+
+  Reconcile::FollowDisplays();
+  check(!Reconcile::FollowDisplays(), "the same monitors are no change");
+
+  loseMonitor(TileLayout::Columns);
+  const RECT before = FloatingWindowFixture::Frame(hwnd);
+  Reconcile::ProcessWindowLifecycleEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd);
+  check(stateHere() == ManageState::Tiled && f.Load().Layout() == TileLayout::Columns && held(),
+        "a window's move brings its whole workspace to the monitor that is left");
+  check(EqualRect(&before, std::array{FloatingWindowFixture::Frame(hwnd)}.data()) && IsArrangeDue(f.key) &&
+            g_wm.timers.lifecycle,
+        "and leaves placing it to the settled pass");
+  Reconcile::ReconcileDeferredLifecycle();
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), f.workArea, 4) && !held(),
+        "which gives it its tile and ends its hold");
+
+  // Windows minimizes a lost monitor's windows. In Manual mode a minimize is the
+  // user leaving the group, but not this one.
+  loseMonitor(TileLayout::Columns);
+  ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+  Reconcile::ProcessWindowLifecycleEvent(EVENT_SYSTEM_MINIMIZESTART, hwnd);
+  Reconcile::ReconcileDeferredLifecycle();
+  check(stateHere() == ManageState::Suspended && held(), "a window minimized with its monitor stays managed");
+  ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+  Reconcile::ProcessWindowLifecycleEvent(EVENT_SYSTEM_MINIMIZEEND, hwnd);
+  Reconcile::ReconcileDeferredLifecycle();
+  check(stateHere() == ManageState::Tiled && !held(), "and is tiled once it is restored");
+  ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+  Reconcile::ProcessWindowLifecycleEvent(EVENT_SYSTEM_MINIMIZESTART, hwnd);
+  check(!g_workspaces.IsTracked(hwnd), "a later minimize is the user's again");
+  ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+  // Held, its workspace on another monitor than it is on.
+  loseMonitor(TileLayout::Columns);
+  g_wm.displays = savedDisplays;
+  Reconcile::FollowDisplays();
+  auto hold = [&] { g_wm.windows[hwnd].heldByDisplayChange = true; };
+  hold();
+  Reconcile::ReconcileKnownWindows(Reconcile::ReconcileScope::Monitor, hwnd);
+  Reconcile::ReconcileTrackedSnapshotOwnership(f.key, {hwnd});
+  check(g_workspaces.OwnerOf(hwnd) == lost, "where Windows put a held window doesn't change its workspace");
+  RuntimeLifecycle::HandleMoveSizeEndMessage(hwnd);
+  check(g_workspaces.OwnerOf(hwnd) == f.key && !held(), "the user's drag does");
+
+  // Floating windows: off every monitor, one returns to its remembered frame.
+  // Placed meanwhile, it still remembers the frame it had.
+  Reconcile::ForgetWindow(hwnd);
+  f.Seed(TileLayout::Floating);
+  check(f.Place(hwnd, Placement::FloatingPlacementIntent::CenterWithFloatingSize), "give it a floating frame");
+  const RECT remembered = g_workspaces.RecordOf(hwnd)->floatingFrame->rect;
+  hold();
+  FloatingWindowFixture::ClearLeases();
+  FloatingWindowFixture::AppMove(hwnd, f.workArea.left + 30, f.workArea.top + 30, 400, 300);
+  const RECT putByWindows = FloatingWindowFixture::Frame(hwnd);
+  Reconcile::ReconcileDeferredLifecycle();
+  check(EqualRect(&putByWindows, std::array{FloatingWindowFixture::Frame(hwnd)}.data()) && !held(),
+        "a floating window on its workspace's monitor stays where Windows put it");
+  hold();
+  FloatingWindowFixture::AppMove(hwnd, -30000, -30000, 400, 300);
+  Reconcile::ReconcileDeferredLifecycle();
+  check(Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), remembered, 4) && !held(),
+        "one off its workspace's monitor returns to its remembered frame");
+  hold();
+  Workspace moved = f.Load();
+  check(Placement::PlaceFloatingWindowByHint(
+            f.key, moved, hwnd,
+            {.intent = Placement::FloatingPlacementIntent::PreserveAnchor, .anchor = {f.center.x + 90, f.center.y + 60}}) &&
+            !Layout::RectsNear(FloatingWindowFixture::Frame(hwnd), remembered, 4) &&
+            EqualRect(&moved.Find(hwnd)->floatingFrame->rect, &remembered),
+        "a held window's placement doesn't replace the frame it remembers");
+
+  // One that finds no room floats here rather than on another desktop.
+  const auto savedHook = Platform::WindowEvents::g_hooks.hideDestroy;
+  Platform::WindowEvents::g_hooks.hideDestroy = reinterpret_cast<HWINEVENTHOOK>(1);
+  g_wm.managementMode = ManagementMode::Automatic;
+  g_settings.overflowCreateDesktop = true;
+  std::vector<SpaceFloat> localFloats;
+  Workspace full;
+  full.SetLayout(TileLayout::Columns);
+  full.AdmitTiled(FloatingWindowFixture::Record(hwnd));
+  check(Placement::FloatAutomaticOverflowWindow(f.key, full, hwnd, SpaceFloatReason::CountLimit, localFloats) &&
+            localFloats.size() == 1 && !g_wm.HasPendingOverflow(hwnd),
+        "a held window past the limit isn't sent to another desktop");
+  Platform::WindowEvents::g_hooks.hideDestroy = savedHook;
+  g_wm.managementMode = ManagementMode::Manual;
+
+  Reconcile::ForgetWindow(hwnd);
+  RuntimeLifecycle::CancelActorTimer(g_wm.timers.lifecycle);
+  g_wm.lifecycle.dirtyWindows.clear();
+  g_wm.lifecycle.arrangeDue.clear();
+  g_wm.lifecycle.rearrangeDesktop = false;
+  g_wm.displays = savedDisplays;
+  std::printf("Passed %u display change event checks.\n", check.passed);
+}
+
 // Where a window goes when it becomes floating by admission or by its// workspace's layout: a new window in the Floating layout is centered; a window
 // a floating rule admits is centered once it can be placed, even when it was
 // admitted minimized; switching to the Floating layout, or rolling a switch
@@ -8571,6 +8697,7 @@ int main() {
   RunHiddenArrivalTests();
   RunFloatingArrivalTests();
   RunDueArrangementTests();
+  RunDisplayChangeTests();
   RunPinnedWindowTests();
   RunKeepPinnedOnTopTests();
   RunFloatingPlacementTests();

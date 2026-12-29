@@ -315,6 +315,24 @@ void Workspace::UpdateWindowTraits(const WindowRecord& live) {
   record->topmost = live.topmost;
 }
 
+void Workspace::AdoptObservations(const WindowRecord& live) {
+  RuntimeLifecycle::AssertWmThread(L"Workspace::AdoptObservations");
+  WindowRecord* record = FindMutable(live.hwnd);
+  if (!record) return;
+  WindowRecord adopted = live;
+  adopted.state = record->state;
+  adopted.suspensionReason = record->suspensionReason;
+  adopted.settling = record->settling;
+  adopted.tilingGeneration = record->tilingGeneration;
+  adopted.minimumGrowthGeneration = record->minimumGrowthGeneration;
+  adopted.alwaysFloating = record->alwaysFloating;
+  adopted.automaticOverflowMonitorFixed = record->automaticOverflowMonitorFixed;
+  adopted.pendingFloatingPlacement = record->pendingFloatingPlacement;
+  adopted.lastFocusSequence = std::max(record->lastFocusSequence, live.lastFocusSequence);
+  *record = std::move(adopted);
+  DebugValidateMutation(L"Workspace::AdoptObservations");
+}
+
 bool Workspace::ActivateTiled(HWND hwnd) {
   RuntimeLifecycle::AssertWmThread(L"Workspace::ActivateTiled");
   WindowRecord* record = FindMutable(hwnd);

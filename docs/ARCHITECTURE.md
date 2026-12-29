@@ -34,7 +34,7 @@ except the sibling `shared/`, `companion/` and `animations/` roots.
 | `model/` | `Model` | `Workspace` (membership, order, saved ratios) and `WorkspaceRepository` (all workspaces, who owns which window) |
 | `layout/` | `Layout` | Pure rectangle math, planning with minimum sizes, learning ratios from resize gestures. No Win32 calls. |
 | `placement/` | `Placement` | Applying a plan to real windows, floating geometry, conformance leases, and committing or rolling back user layout mutations (`placement/user_layout_mutation.h`) |
-| `reconcile/` | `Reconcile` | Turning observed OS state into model changes: discovery, moving windows between workspaces, rules' Move actions, overflow |
+| `reconcile/` | `Reconcile` | Turning observed OS state into model changes: discovery, moving windows between workspaces, monitors coming and going, rules' Move actions, overflow |
 | `commands/` | `Commands`, `Gestures` | Hotkey/tray commands and interpreting user drags and resizes |
 | `platform/` | `Platform::*` | The only code that talks to Windows: windows, monitors, WinEvent hooks, private virtual-desktop COM |
 | `app/` | `Configuration`, `TrayUi`, `Diagnostics`, `RuntimeLifecycle`, `CompanionSnapshot`, `DragPreview`, `Overlay`, `WindowBorders` | Settings loading, tray icon and the toasts' text and theme, diagnostic reports, the WM thread and its message loop, publishing the companion snapshot, the drag session and what its preview shows (`DragPreview`, WM thread), drawing every overlay (`Overlay`, see below), and the focused and pinned windows' border colors (`WindowBorders`, WM thread) |
@@ -323,6 +323,7 @@ Several memories survive changes, each with its own rule for when it goes:
 | A suspended window's slot | `LayoutState::slots`, in place among the tiled windows' | `Restore` | Its size resets on a layout change |
 | An overflow desktop's slot sizes | `LayoutState::inheritedSizes` | New slots there | Any layout change |
 | Pushed Dwindle dividers | `LayoutState::dwindlePushes` | Springing back after a size step | Lapses once the divider's window leaves its slot |
+| A lost monitor's workspaces | `WmRuntime::displays` | Returning them when it is back (`reconcile/display_change.h`) | A window's place in them, once it is closed or moved elsewhere; all of a workspace's, once it has returned |
 | The layout a pause came from | `LayoutState::pausedLayout` | Resuming, tiling again, the dimmed tray icon | Any `SetLayout`, including choosing Floating |
 
 ## Where to start for common changes
@@ -333,6 +334,7 @@ Several memories survive changes, each with its own rule for when it goes:
 | Change the drag preview or toasts | `app/drag_preview.h` (what to show during a drag), `app/tray_ui.h` (toast text and theme), `app/overlay.h` (drawing, fades, the overlay thread) |
 | Change the BSP layout | `model/bsp_tree.h` (the stored split tree: insertion, removal), `layout/bsp_layout.h` (its rectangles), `Workspace::SyncBspTree` (keeping it in step with membership, and the tiled windows in its order) |
 | Change what happens when a window appears | `reconcile/reconcile.h` (admission helpers near the top) |
+| Change what happens when a monitor is connected or lost | `reconcile/display_change.h`; its rules are at the top, and the model suite checks them without monitors |
 | Change a window rule's effect | `shared/window_rules.h` (commands, events and matching, shared with the companion), `app/configuration.h` (`LoadWindowRules`), `platform/native_windows.h` (`FindMatchingWindowRule`, for properties) and `reconcile/window_rule_commands.h` (actions on their events) |
 | Add a hotkey or tray command | `core/shared_types.h` (the `HK_` ID, the key in `SettingsState`, its `kHotkeyBindings` entry; a `WM_APP_` message for a tray command), `src/multiwm/multiwm.cpp` (the setting), `commands/commands.h` (the command), `app/wm_thread.h` (dispatch; a tray message also goes in `IsUserCommandMessage`), `app/tray_ui.h` (a menu item), and a `Counters` field in `core/runtime_state.h` with its row in `app/diagnostics.h` (update the report shape digest in `tests/reconciliation_tests.cpp`) |
 | Investigate a bug report | `app/diagnostics.h`: the report lists counters, workspaces and recent events |

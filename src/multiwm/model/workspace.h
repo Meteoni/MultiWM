@@ -346,6 +346,10 @@ class Workspace {
   // Takes over from `live`, a fresh observation of its window, what the window
   // is and allows: its process, whether it moves, resizes and stays on top.
   void UpdateWindowTraits(const WindowRecord& live);
+  // Takes over what `live`, its window's record in another workspace, knows
+  // about the window: its limits, sizes, frames, focus and whether it is pinned.
+  // Its state, slot, rules and any floating placement it waits for stay as here.
+  void AdoptObservations(const WindowRecord& live);
   // Stores the floating frame (physical pixels, captured at `dpi`) to restore
   // when floated again. Returns false for an empty frame or an unchanged value.
   bool RememberFloatingGeometry(HWND hwnd, const RECT& frame, UINT dpi);
