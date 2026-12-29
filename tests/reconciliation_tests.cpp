@@ -7264,6 +7264,16 @@ static void RunDiagnosticReportShapeTest() {
   CloseHandle(handle);
   DeleteFileW(file.c_str());
 
+  // The report names the connected monitors. Any model counts as the one the
+  // digest was recorded with.
+  constexpr std::string_view kBeforeModel = "\\\\?\\DISPLAY#";
+  constexpr std::string_view kRecordedModel = "LEN8AD7";
+  for (size_t at = bytes.find(kBeforeModel); at != std::string::npos; at = bytes.find(kBeforeModel, at)) {
+    at += kBeforeModel.size();
+    const size_t end = bytes.find('#', at);
+    if (end != std::string::npos) bytes.replace(at, end - at, kRecordedModel);
+  }
+
   uint64_t digest = 1469598103934665603ull;
   size_t lines = 0;
   bool inRun = false;
