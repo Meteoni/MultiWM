@@ -418,7 +418,7 @@ void CheckState(const Workspace& ws, Verdict& verdict) {
   if (!verdict.failure.empty()) return;
 
   // Round trips: none of these may move a tile. In BSP a minimized window
-  // gives its space to its neighbour (README), as a closed one does.
+  // gives its space to its neighbour (docs/USAGE.md), as a closed one does.
   for (HWND hwnd : tiled) {
     for (SuspensionReason reason : {SuspensionReason::Minimized, SuspensionReason::Maximized}) {
       if (reason == SuspensionReason::Minimized && ws.Layout() == TileLayout::Bsp) continue;

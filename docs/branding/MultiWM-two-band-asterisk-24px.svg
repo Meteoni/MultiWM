@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 24 24">
+<title>MultiWM 24px</title>
+<defs>
+<linearGradient id="r0" gradientUnits="userSpaceOnUse" x1="9.97" y1="2.29" x2="20.03" y2="19.71">
+<stop stop-color="#22B8DB"/>
+<stop offset="1" stop-color="#0C97BE"/>
+</linearGradient>
+<linearGradient id="r1" gradientUnits="userSpaceOnUse" x1="4.42" y1="5.60" x2="17.58" y2="28.40">
+<stop stop-color="#0F86B3"/>
+<stop offset="1" stop-color="#086A94"/>
+</linearGradient>
+<clipPath id="cR">
+<rect x="7.0" y="4.0" width="16.0" height="14.0" rx="1.5" />
+</clipPath>
+<clipPath id="cF">
+<rect x="3" y="10" width="14" height="12" rx="1.5" />
+</clipPath>
+<clipPath id="cA">
+<rect x="7.0" y="4.0" width="16.0" height="14.0" rx="1.5" />
+<rect x="3" y="10" width="14" height="12" rx="1.5" />
+</clipPath>
+<clipPath id="cG">
+<rect x="3.2" y="10.2" width="13.6" height="11.6" rx="1.3" />
+</clipPath>
+<linearGradient id="navy" gradientUnits="userSpaceOnUse" x1="5.65" y1="8.47" x2="14.35" y2="23.53">
+<stop stop-color="#2F6096"/>
+<stop offset="1" stop-color="#12305C"/>
+</linearGradient>
+<linearGradient id="ring" gradientUnits="userSpaceOnUse" x1="5.65" y1="8.47" x2="14.35" y2="23.53">
+<stop stop-color="#99E1F8"/>
+<stop offset="1" stop-color="#4FBDEB"/>
+</linearGradient>
+<linearGradient id="b" gradientUnits="userSpaceOnUse" x1="2.74" y1="0.99" x2="10.26" y2="14.01">
+<stop stop-color="#0C86E4"/>
+<stop offset="1" stop-color="#073C92"/>
+</linearGradient>
+<filter id="s0" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+<feGaussianBlur stdDeviation="0.750"/>
+</filter>
+<filter id="s1" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB">
+<feGaussianBlur stdDeviation="0.200"/>
+</filter>
+</defs>
+<g id="back" clip-path="url(#cR)">
+<rect x="7.0" y="4.0" width="16.0" height="14.0" rx="1.5" fill="url(#r0)"/>
+<rect x="2.0" y="7.0" width="18.0" height="20.0" rx="1.5" fill="url(#r1)"/>
+</g>
+<g id="frontShadow">
+<g clip-path="url(#cR)" fill="#03204A">
+<rect x="3" y="10.5" width="14" height="12" rx="1.5" opacity="0.42" filter="url(#s0)"/>
+<rect x="3" y="10.15" width="14" height="12" rx="1.5" opacity="0.32" filter="url(#s1)"/>
+</g>
+</g>
+<g id="front">
+<g clip-path="url(#cG)">
+<rect x="3" y="10" width="14" height="12" fill="#18222F"/>
+<g clip-path="url(#cR)">
+<rect x="7.0" y="4.0" width="16.0" height="14.0" rx="1.5" fill="url(#r0)"/>
+<rect x="2.0" y="7.0" width="18.0" height="20.0" rx="1.5" fill="url(#r1)"/>
+</g>
+<rect x="3" y="10" width="14" height="12" fill="url(#navy)" opacity="0.68"/>
+</g>
+<path fill="url(#ring)" fill-rule="evenodd" d="M4.5 10h11.0a1.5 1.5 0 0 1 1.5 1.5v9.0a1.5 1.5 0 0 1 -1.5 1.5h-11.0a1.5 1.5 0 0 1 -1.5 -1.5v-9.0a1.5 1.5 0 0 1 1.5 -1.5zM4.5 11h11.0a0.5 0.5 0 0 1 0.5 0.5v9.0a0.5 0.5 0 0 1 -0.5 0.5h-11.0a0.5 0.5 0 0 1 -0.5 -0.5v-9.0a0.5 0.5 0 0 1 0.5 -0.5z"/>
+</g>
+<g id="badgeShadow">
+<g clip-path="url(#cA)" fill="#03204A">
+<rect x="1" y="2.5" width="11" height="11" rx="1.5" opacity="0.42" filter="url(#s0)"/>
+<rect x="1" y="2.15" width="11" height="11" rx="1.5" opacity="0.32" filter="url(#s1)"/>
+</g>
+</g>
+<g id="badge">
+<rect x="1" y="2" width="11" height="11" rx="1.5" fill="url(#b)"/>
+<g fill="#fff">
+<rect x="5.65" y="3.5" width="1.7" height="8" rx="0.20" transform="rotate(0 6.5 7.5)"/>
+<rect x="5.65" y="3.5" width="1.7" height="8" rx="0.20" transform="rotate(60 6.5 7.5)"/>
+<rect x="5.65" y="3.5" width="1.7" height="8" rx="0.20" transform="rotate(120 6.5 7.5)"/>
+</g>
+</g>
+</svg>
